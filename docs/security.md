@@ -4,8 +4,9 @@ The daemon runs as the invoking user. That Unix account is the trust boundary.
 A same-UID peer can create, attach to, and end any of its sessions and can type
 arbitrary shell commands as that user. A different UID must be denied by the
 private socket directory and peer credentials. Root can bypass the boundary.
-The daemon exposes no network listener. A future remote adapter will rely on
-SSH authentication and the account selected by SSH.
+The daemon exposes no network listener. Remote desktop sessions use the local
+OpenSSH client and a `teatime proxy` under the authenticated remote account.
+The client uses OpenSSH host verification and batch authentication.
 
 The socket parent must be owned by the daemon UID, private, and a real directory.
 A per-socket advisory lease prevents concurrent daemons from replacing each
@@ -22,6 +23,7 @@ secrets in its environment. A child is an ordinary same-user program.
 Frame sizes are checked before allocation. Connection count, session count,
 parser scrollback, terminal size, PTY input and subscriber queues are bounded.
 The model synthesizes display output from parsed state. Clipboard, title and
-hyperlink escape requests are discarded and the CLI renders only from a
-same-UID daemon. Further terminal escape and parser auditing, fuzzing and
-operation under hostile terminal output are required before remote exposure.
+hyperlink escape requests are discarded. Graphical clipboard access is driven
+by user interaction. Further terminal escape and parser auditing, fuzzing and
+operation under hostile terminal output are required before offering a network
+listener outside SSH.
