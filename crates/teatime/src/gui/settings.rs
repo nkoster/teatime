@@ -7,7 +7,9 @@ use eframe::egui::{
 
 use super::terminal::rgb;
 use crate::{
+    action::{Action, Direction, SplitDirection},
     config::{Config, Cursor, Interface, Remote, Scheme, Theme, Toolbar},
+    keybind::BindingEntry,
     storage::Paths,
 };
 
@@ -59,6 +61,9 @@ pub struct Settings {
     remote_host: String,
     socket: String,
     font: String,
+    prefix: String,
+    bind_keys: String,
+    bind_action: usize,
     feedback: Option<String>,
 }
 
@@ -83,6 +88,9 @@ impl Settings {
                 .as_ref()
                 .map(|path| path.to_string_lossy().into_owned())
                 .unwrap_or_default(),
+            prefix: config.keybindings.prefix.clone(),
+            bind_keys: String::new(),
+            bind_action: 0,
             feedback: None,
         }
     }
@@ -180,15 +188,7 @@ impl Settings {
                             ui.label("Toolbar and tabs");
                             toolbar(ui, &mut config.appearance.toolbar);
                         }
-                        Page::Shortcuts => {
-                            ui.label("Use Ctrl, Shift or Alt with a key, or a function key.");
-                            for (name, value) in [("Settings", &mut config.shortcuts.settings), ("New tab", &mut config.shortcuts.new_tab),
-                                ("New window", &mut config.shortcuts.new_window), ("Close window", &mut config.shortcuts.close_window),
-                                ("Copy", &mut config.shortcuts.copy),
-                                ("Paste", &mut config.shortcuts.paste), ("Fullscreen", &mut config.shortcuts.fullscreen)] {
-                                ui.horizontal(|ui| { ui.label(name); ui.text_edit_singleline(value); });
-                            }
-                        }
+                        Page::Shortcuts => self.shortcuts_page(ui, config, paths),
                         Page::Terminal => {
                             ui.checkbox(&mut config.terminal.confirm_multiline_paste, "Confirm multiline paste");
                             ui.label("Terminal capabilities are negotiated with the session server.");
@@ -256,6 +256,119 @@ impl Settings {
                 .as_ref()
                 .map(|path| path.to_string_lossy().into_owned())
                 .unwrap_or_default();
+        }
+        if previous.keybindings.prefix != live.keybindings.prefix {
+            self.prefix = live.keybindings.prefix.clone();
+        }
+    }
+
+    fn shortcuts_page(&mut self, ui: &mut Ui, config: &mut Config, paths: &Paths) {
+        ui.label("Configure a prefix key (e.g. Ctrl+B) and custom action bindings.");
+        ui.horizontal(|ui| {
+            ui.label("Prefix key");
+            ui.add(
+                egui::TextEdit::singleline(&mut self.prefix)
+                    .hint_text("Ctrl+B")
+                    .desired_width(120.),
+            );
+            if ui.button("Apply prefix").clicked() {
+                let mut candidate = config.clone();
+                candidate.keybindings.prefix = self.prefix.trim().to_owned();
+                match candidate.validate() {
+                    Ok(()) => {
+                        *config = candidate;
+                        self.feedback = Some("Prefix key updated.".into());
+                    }
+                    Err(error) => self.feedback = Some(error.to_string()),
+                }
+            }
+        });
+        ui.add(
+            egui::Slider::new(&mut config.keybindings.prefix_timeout_ms, 200..=10_000)
+                .text("Prefix timeout (ms)"),
+        );
+
+        ui.add_space(10.);
+        ui.label(RichText::new("Add or override binding").strong());
+        let catalog = selectable_actions();
+        ui.horizontal_wrapped(|ui| {
+            ui.add(
+                egui::TextEdit::singleline(&mut self.bind_keys)
+                    .hint_text("e.g. Ctrl+Shift+D or Prefix V")
+                    .desired_width(180.),
+            );
+            let current_label = catalog[self.bind_action % catalog.len()].0;
+            egui::ComboBox::from_id_salt("binding-action")
+                .selected_text(current_label)
+                .show_ui(ui, |ui| {
+                    for (idx, (label, _)) in catalog.iter().enumerate() {
+                        ui.selectable_value(&mut self.bind_action, idx, *label);
+                    }
+                });
+            if ui.button("Add binding").clicked() {
+                let keys = self.bind_keys.trim().to_owned();
+                let action = catalog[self.bind_action % catalog.len()].1.clone();
+                let mut candidate = config.clone();
+                candidate.keybindings.bindings.retain(|b| b.keys != keys);
+                candidate.keybindings.bindings.push(BindingEntry {
+                    keys,
+                    action,
+                    enabled: true,
+                });
+                match candidate.validate() {
+                    Ok(()) => {
+                        *config = candidate;
+                        self.bind_keys.clear();
+                        self.feedback = Some("Binding saved.".into());
+                    }
+                    Err(error) => self.feedback = Some(error.to_string()),
+                }
+            }
+        });
+
+        if !config.keybindings.bindings.is_empty() {
+            ui.add_space(10.);
+            ui.label(RichText::new("Custom bindings").strong());
+            let mut remove = None;
+            for (idx, binding) in config.keybindings.bindings.iter().enumerate() {
+                ui.horizontal(|ui| {
+                    ui.monospace(&binding.keys);
+                    ui.label(binding.action.name());
+                    if ui.small_button("Remove").clicked() {
+                        remove = Some(idx);
+                    }
+                });
+            }
+            if let Some(idx) = remove {
+                config.keybindings.bindings.remove(idx);
+            }
+        }
+
+        ui.add_space(12.);
+        ui.label(RichText::new("Active bindings").strong());
+        match config.active_bindings(Some(paths)) {
+            Ok(active) => {
+                egui::Grid::new("active-bindings-grid")
+                    .striped(true)
+                    .spacing([14., 4.])
+                    .show(ui, |ui| {
+                        ui.strong("Keys");
+                        ui.strong("Action");
+                        ui.strong("Args");
+                        ui.strong("Source");
+                        ui.end_row();
+                        for binding in active {
+                            ui.monospace(binding.expanded_keys());
+                            ui.monospace(binding.action.name());
+                            ui.monospace(binding.action.args_display());
+                            ui.small(binding.source.to_string());
+                            ui.end_row();
+                        }
+                    });
+            }
+            Err(error) => {
+                ui.colored_label(ui.visuals().error_fg_color, error.to_string());
+            }
         }
     }
 
@@ -657,4 +770,91 @@ pub fn mark(ui: &mut Ui, size: f32) -> egui::Response {
         Color32::from_rgb(16, 33, 27),
     );
     response
+}
+
+fn selectable_actions() -> Vec<(&'static str, Action)> {
+    vec![
+        (
+            "pane.split (right)",
+            Action::PaneSplit {
+                direction: SplitDirection::Right,
+                host: None,
+            },
+        ),
+        (
+            "pane.split (down)",
+            Action::PaneSplit {
+                direction: SplitDirection::Down,
+                host: None,
+            },
+        ),
+        (
+            "pane.focus (left)",
+            Action::PaneFocus {
+                direction: Direction::Left,
+            },
+        ),
+        (
+            "pane.focus (right)",
+            Action::PaneFocus {
+                direction: Direction::Right,
+            },
+        ),
+        (
+            "pane.focus (up)",
+            Action::PaneFocus {
+                direction: Direction::Up,
+            },
+        ),
+        (
+            "pane.focus (down)",
+            Action::PaneFocus {
+                direction: Direction::Down,
+            },
+        ),
+        ("pane.focus_next", Action::PaneFocusNext),
+        (
+            "pane.move (left)",
+            Action::PaneMove {
+                direction: Direction::Left,
+            },
+        ),
+        (
+            "pane.move (right)",
+            Action::PaneMove {
+                direction: Direction::Right,
+            },
+        ),
+        (
+            "pane.move (up)",
+            Action::PaneMove {
+                direction: Direction::Up,
+            },
+        ),
+        (
+            "pane.move (down)",
+            Action::PaneMove {
+                direction: Direction::Down,
+            },
+        ),
+        ("pane.balance", Action::PaneBalance),
+        ("pane.zoom", Action::PaneZoom),
+        ("pane.go_to", Action::PaneGoTo { index: None }),
+        ("pane.move_to_new_tab", Action::PaneMoveToNewTab),
+        ("pane.close", Action::PaneClose { kill: false }),
+        ("client.tab.new", Action::TabNew { host: None }),
+        ("client.tab.close", Action::TabClose),
+        ("client.tab.rename", Action::TabRename { title: None }),
+        ("client.tab.next", Action::TabNext),
+        ("client.tab.previous", Action::TabPrevious),
+        ("client.find.open", Action::FindOpen),
+        ("client.sidebar.toggle", Action::SidebarToggle),
+        ("client.config.reload", Action::ConfigReload),
+        ("client.settings.open", Action::SettingsOpen),
+        ("client.window.new", Action::WindowNew),
+        ("client.window.close", Action::WindowClose),
+        ("client.window.fullscreen", Action::WindowFullscreen),
+        ("clipboard.copy", Action::ClipboardCopy),
+        ("clipboard.paste", Action::ClipboardPaste),
+    ]
 }
