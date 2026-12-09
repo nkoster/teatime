@@ -1,7 +1,7 @@
 use std::{
-    fs::{self, DirBuilder},
+    fs::{self, DirBuilder, File},
     io,
-    os::unix::fs::{DirBuilderExt, MetadataExt},
+    os::unix::fs::{DirBuilderExt, MetadataExt, symlink},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::atomic::{AtomicU32, Ordering},
@@ -9,8 +9,8 @@ use std::{
 };
 
 use teatime_protocol::{
-    ANSI_DISPLAY, ErrorCode, FrameReader, Incoming, MAX_REQUEST, Message, Name, SessionInfo, Size,
-    VERSION, write_frame,
+    ANSI_DISPLAY, ErrorCode, FrameReader, Incoming, MAX_INPUT, MAX_REQUEST, MAX_SESSIONS, Message,
+    Name, SessionInfo, Size, VERSION, write_frame,
 };
 use tokio::{
     io::AsyncWriteExt,
@@ -18,6 +18,7 @@ use tokio::{
         UnixStream,
         unix::{OwnedReadHalf, OwnedWriteHalf},
     },
+    task::JoinSet,
     time::{sleep, timeout},
 };
 
@@ -32,6 +33,10 @@ struct Daemon {
 
 impl Daemon {
     async fn start() -> Self {
+        Self::start_with_shell(Path::new("/bin/sh")).await
+    }
+
+    async fn start_with_shell(shell: &Path) -> Self {
         let directory = loop {
             let path = std::env::temp_dir().join(format!(
                 "teatime-test-{}-{}",
@@ -45,7 +50,11 @@ impl Daemon {
             }
         };
         let socket = directory.join("control.sock");
-        let child = daemon_command(&socket, &directory).spawn().unwrap();
+        let child = daemon_command(&socket, &directory)
+            .env("SHELL", directory.join(shell))
+            .stderr(File::create(directory.join("daemon.log")).unwrap())
+            .spawn()
+            .unwrap();
         let mut daemon = Self {
             child,
             directory,
@@ -90,6 +99,26 @@ impl Daemon {
             .pid
     }
 
+    async fn wait_until_missing(&self, name: &Name) {
+        timeout(WAIT, async {
+            while self.list().await.iter().any(|entry| &entry.name == name) {
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    async fn wait_for_file(&self, name: &str) {
+        timeout(WAIT, async {
+            while !self.directory.join(name).exists() {
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("missing marker {name}"));
+    }
+
     async fn shutdown(&mut self) {
         signal(self.child.id(), libc::SIGTERM).unwrap();
         let deadline = Instant::now() + WAIT;
@@ -122,6 +151,11 @@ impl Drop for Daemon {
                 let _ = self.child.kill();
                 let _ = self.child.wait();
             }
+        }
+        if std::thread::panicking()
+            && let Ok(log) = fs::read_to_string(self.directory.join("daemon.log"))
+        {
+            eprintln!("{log}");
         }
         let _ = fs::remove_dir_all(&self.directory);
     }
@@ -519,4 +553,332 @@ async fn detached_shell_output_reaches_fresh_snapshot() {
     }
     let (display, _peer) = Display::attach(&daemon, &name, Size::DEFAULT).await;
     assert!(display.contents().contains("saved-output"));
+}
+
+#[tokio::test]
+async fn partial_attached_frame_expires_and_session_can_be_reattached() {
+    let daemon = Daemon::start().await;
+    let name = "partial".parse::<Name>().unwrap();
+    let pid = daemon.create(&name).await;
+    let (_, mut peer) = Display::attach(&daemon, &name, Size::DEFAULT).await;
+    peer.writer.write_all(b"\0\0\0\x05\x08\0").await.unwrap();
+    assert_eq!(
+        daemon.list().await,
+        vec![SessionInfo {
+            name: name.clone(),
+            pid
+        }]
+    );
+    timeout(WAIT, async {
+        while let Some(message) = peer.reader.read().await.unwrap() {
+            assert!(matches!(message, Message::Update { .. }));
+        }
+    })
+    .await
+    .unwrap();
+    let (mut display, mut replacement) = Display::attach(&daemon, &name, Size::DEFAULT).await;
+    replacement
+        .input(b"printf '\\nframe-%s\\n' recovered\r")
+        .await;
+    display.until(&mut replacement, "frame-recovered").await;
+}
+
+#[tokio::test]
+async fn failed_exec_releases_name_and_pty_before_retry() {
+    let mut daemon = Daemon::start_with_shell(Path::new("shell")).await;
+    let name = "retry".parse::<Name>().unwrap();
+    #[cfg(target_os = "linux")]
+    let descriptors = descriptor_count(daemon.child.id());
+    for _ in 0..24 {
+        assert_error(
+            daemon.request(Message::New(name.clone())).await,
+            ErrorCode::System,
+        );
+    }
+    assert!(daemon.list().await.is_empty());
+    #[cfg(target_os = "linux")]
+    wait_for_descriptor_count(daemon.child.id(), descriptors).await;
+    symlink("/bin/sh", daemon.directory.join("shell")).unwrap();
+    let pid = daemon.create(&name).await;
+    daemon.shutdown().await;
+    assert_reaped(pid);
+}
+
+#[tokio::test]
+async fn closed_slave_is_reaped_even_with_live_shell() {
+    let mut daemon = Daemon::start().await;
+    let name = "closed".parse::<Name>().unwrap();
+    let pid = daemon.create(&name).await;
+    let (_, mut peer) = Display::attach(&daemon, &name, Size::DEFAULT).await;
+    // Keep the shell alive after closing every slave descriptor it owns.
+    peer.input(b"exec sleep 30 0<&- 1>&- 2>&-\r").await;
+    timeout(WAIT, async {
+        loop {
+            match peer.receive().await {
+                Message::Update { .. } | Message::Snapshot { .. } => {}
+                other => {
+                    assert_error(other, ErrorCode::System);
+                    break;
+                }
+            }
+        }
+    })
+    .await
+    .unwrap();
+    daemon.wait_until_missing(&name).await;
+    assert_reaped(pid);
+    let replacement = daemon.create(&name).await;
+    daemon.shutdown().await;
+    assert_reaped(replacement);
+}
+
+#[tokio::test]
+async fn slow_display_peer_is_evicted_while_shell_output_keeps_advancing() {
+    let daemon = Daemon::start().await;
+    let name = "slow".parse::<Name>().unwrap();
+    let pid = daemon.create(&name).await;
+    let size = Size::new(120, 300).unwrap();
+    let (_, mut slow) = Display::attach(&daemon, &name, size).await;
+    slow.input(b"yes 0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ | head -n 40000; printf '\\033[2J\\033[Houtput-%s\\n' continued; touch output-done\r").await;
+    // Do not drain any display messages until the PTY has finished producing output.
+    daemon.wait_for_file("output-done").await;
+    timeout(WAIT, async {
+        loop {
+            match slow.reader.read().await {
+                Ok(Some(_)) => {}
+                Ok(None) => break,
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::UnexpectedEof | io::ErrorKind::ConnectionReset
+                    ) =>
+                {
+                    break;
+                }
+                Err(error) => panic!("invalid display stream: {error}"),
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(daemon.list().await[0].pid, pid);
+    let (mut display, mut peer) = Display::attach(&daemon, &name, size).await;
+    display.until(&mut peer, "output-continued").await;
+}
+
+#[tokio::test]
+async fn blocked_pty_input_is_bounded_and_kill_still_reaps() {
+    let daemon = Daemon::start().await;
+    let name = "blocked".parse::<Name>().unwrap();
+    let pid = daemon.create(&name).await;
+    let (_, mut peer) = Display::attach(&daemon, &name, Size::DEFAULT).await;
+    peer.input(b"stty -icanon -echo min 1 time 0; touch input-blocked; kill -STOP $$\r")
+        .await;
+    daemon.wait_for_file("input-blocked").await;
+    let frame = Message::Input(vec![b'x'; MAX_INPUT]).encode().unwrap();
+    timeout(WAIT, async {
+        for _ in 0..64 {
+            if peer.writer.write_all(&frame).await.is_err() {
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    timeout(WAIT, async {
+        loop {
+            match peer.receive().await {
+                Message::Update { .. } => {}
+                other => {
+                    assert_error(other, ErrorCode::Capacity);
+                    break;
+                }
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(daemon.request(Message::Kill(name)).await, Message::Ok);
+    assert_reaped(pid);
+}
+
+#[tokio::test]
+async fn concurrent_lifecycle_and_attachment_churn() {
+    let mut daemon = Daemon::start().await;
+    let name = "racing".parse::<Name>().unwrap();
+    #[cfg(target_os = "linux")]
+    let descriptors = descriptor_count(daemon.child.id());
+    for _ in 0..16 {
+        let mut contenders = race(&daemon, |_| Message::New(name.clone()));
+        let mut created = 0;
+        while let Some(result) = contenders.join_next().await {
+            match result.unwrap().0 {
+                Message::Ok => created += 1,
+                other => assert_error(other, ErrorCode::Exists),
+            }
+        }
+        assert_eq!(created, 1);
+        let pid = daemon.list().await[0].pid;
+
+        let mut contenders = race(&daemon, |i| Message::Attach {
+            name: name.clone(),
+            size: Size::new(24 + i, 80 + i).unwrap(),
+        });
+        let mut attached = None;
+        while let Some(result) = contenders.join_next().await {
+            let (response, peer) = result.unwrap();
+            match response {
+                Message::Snapshot { seq: 0, .. } => assert!(attached.replace(peer).is_none()),
+                other => assert_error(other, ErrorCode::Attached),
+            }
+        }
+        let mut attached = attached.expect("one attachment should win");
+        attached
+            .send(Message::Resize(Size::new(40, 100).unwrap()))
+            .await;
+        drop(attached);
+
+        let mut contenders = race(&daemon, |_| Message::Kill(name.clone()));
+        let mut killed = 0;
+        while let Some(result) = contenders.join_next().await {
+            match result.unwrap().0 {
+                Message::Ok => killed += 1,
+                other => assert_error(other, ErrorCode::Missing),
+            }
+        }
+        assert!(killed >= 1);
+        assert_reaped(pid);
+        assert!(daemon.list().await.is_empty());
+    }
+    #[cfg(target_os = "linux")]
+    wait_for_descriptor_count(daemon.child.id(), descriptors).await;
+    daemon.shutdown().await;
+}
+
+#[tokio::test]
+async fn shutdown_at_session_capacity_reaps_shells_with_partial_frames_in_flight() {
+    let mut daemon = Daemon::start().await;
+    let mut pids = Vec::new();
+    for i in 0..MAX_SESSIONS {
+        let name = format!("capacity-{i}").parse::<Name>().unwrap();
+        let pid = daemon.create(&name).await;
+        pids.push(pid);
+        #[cfg(target_os = "linux")]
+        assert_no_inherited_pty(pid);
+    }
+    let overflow = "overflow".parse::<Name>().unwrap();
+    assert_error(
+        daemon.request(Message::New(overflow)).await,
+        ErrorCode::Capacity,
+    );
+
+    let mut handshake = Peer::open(&daemon.socket).await;
+    handshake.writer.write_all(b"\0\0").await.unwrap();
+    let name = "capacity-0".parse::<Name>().unwrap();
+    let (_, mut attached) = Display::attach(&daemon, &name, Size::DEFAULT).await;
+    attached
+        .writer
+        .write_all(b"\0\0\0\x05\x08\0")
+        .await
+        .unwrap();
+    timeout(Duration::from_secs(3), daemon.shutdown())
+        .await
+        .unwrap();
+    for pid in pids {
+        assert_reaped(pid);
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn kill_stops_a_live_foreground_job_that_ignores_hangup() {
+    let daemon = Daemon::start().await;
+    let name = "foreground".parse::<Name>().unwrap();
+    let shell = daemon.create(&name).await;
+    let (_, mut peer) = Display::attach(&daemon, &name, Size::DEFAULT).await;
+    peer.input(b"sh -c 'trap \"\" HUP; echo $$ > fg-pid; exec sleep 30'\r")
+        .await;
+    let job = timeout(WAIT, async {
+        loop {
+            if let Ok(value) = fs::read_to_string(daemon.directory.join("fg-pid"))
+                && let Ok(pid) = value.trim().parse::<u32>()
+            {
+                break pid;
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_ne!(job, shell);
+    signal(job, 0).unwrap();
+    assert_eq!(daemon.request(Message::Kill(name)).await, Message::Ok);
+    assert_reaped(shell);
+    timeout(WAIT, async {
+        loop {
+            match fs::read_to_string(format!("/proc/{job}/stat")) {
+                Ok(stat)
+                    if stat
+                        .rsplit_once(") ")
+                        .is_some_and(|(_, fields)| fields.starts_with(['Z', 'X'])) =>
+                {
+                    break;
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => break,
+                Ok(_) => sleep(Duration::from_millis(10)).await,
+                Err(error) => panic!("could not read foreground job state: {error}"),
+            }
+        }
+    })
+    .await
+    .unwrap();
+}
+
+fn race(daemon: &Daemon, request: impl Fn(u16) -> Message) -> JoinSet<(Message, Peer)> {
+    let mut tasks = JoinSet::new();
+    for i in 0..8 {
+        let path = daemon.socket.clone();
+        let request = request(i);
+        tasks.spawn(async move {
+            let mut peer = Peer::connect(&path).await;
+            peer.send(request).await;
+            (peer.receive().await, peer)
+        });
+    }
+    tasks
+}
+
+#[cfg(target_os = "linux")]
+fn descriptor_count(pid: u32) -> usize {
+    fs::read_dir(format!("/proc/{pid}/fd")).unwrap().count()
+}
+
+#[cfg(target_os = "linux")]
+fn assert_no_inherited_pty(pid: u32) {
+    let path = PathBuf::from(format!("/proc/{pid}/fd"));
+    let slave = fs::read_link(path.join("0")).unwrap();
+    assert!(slave.starts_with("/dev/pts/"), "{slave:?}");
+    for entry in fs::read_dir(path).unwrap() {
+        if let Ok(target) = fs::read_link(entry.unwrap().path())
+            && (target.starts_with("/dev/pts/") || target == Path::new("/dev/ptmx"))
+        {
+            assert_eq!(target, slave, "shell inherited a foreign PTY descriptor");
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+async fn wait_for_descriptor_count(pid: u32, baseline: usize) {
+    timeout(WAIT, async {
+        while descriptor_count(pid) > baseline {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| {
+        panic!(
+            "descriptor count {} did not return to baseline {baseline}",
+            descriptor_count(pid)
+        )
+    });
 }
