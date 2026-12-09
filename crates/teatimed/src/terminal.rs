@@ -148,4 +148,30 @@ mod tests {
             .is_ok()
         );
     }
+
+    #[test]
+    fn terminal_retains_bounded_history_and_recovers_after_long_sequences() {
+        let mut terminal = Terminal::new(Size::DEFAULT);
+        for i in 0..256 {
+            let size = Size::new(1 + i % 120, 1 + i % 300).unwrap();
+            terminal.resize(size);
+            terminal.advance(b"\x1b[?1049h\x1b[65535;65535H", false);
+            terminal.advance("界\u{301}\x1b[65535P\x1b[65535L".as_bytes(), false);
+            terminal.advance(b"\x1b[?1049l", false);
+            terminal.advance(&b"history\r\n".repeat(256), false);
+            terminal.advance(b"\x1b]2;", false);
+            for _ in 0..16 {
+                terminal.advance(&[b'x'; 8192], false);
+            }
+            terminal.advance(b"\x07", false);
+            assert!(terminal.0.screen().scrollback_len() <= SCROLLBACK);
+            assert!(terminal.snapshot().len() < teatime_protocol::MAX_RESPONSE);
+        }
+        terminal.resize(Size::DEFAULT);
+        terminal.advance(b"\x1b[2J\x1b[Hstill-rendering\x1b[5n", false);
+        let mut display = vt100::Parser::new(Size::DEFAULT.rows(), Size::DEFAULT.cols(), 0);
+        display.process(terminal.snapshot().as_bytes());
+        assert_eq!(display.screen().contents(), "still-rendering");
+        assert_eq!(terminal.replies(), "\x1b[0n");
+    }
 }
