@@ -1,8 +1,8 @@
 use std::fmt::Write as _;
 
-use teatime_protocol::{RESET_ANSI_MODES, Size};
+use teatime_protocol::{MAX_HISTORY, RESET_ANSI_MODES, Size};
 
-const SCROLLBACK: usize = 128;
+const SCROLLBACK: usize = MAX_HISTORY as usize;
 const MAX_REPLY_BYTES: usize = 4096;
 
 pub struct Terminal(vt100::Parser<Replies>);
@@ -44,6 +44,24 @@ impl Terminal {
 
     pub fn replies(&mut self) -> String {
         std::mem::take(&mut self.0.callbacks_mut().0)
+    }
+
+    pub fn history(&mut self, lines: u16) -> String {
+        let screen = self.0.screen_mut();
+        let (rows, cols) = screen.size();
+        let mut remaining = usize::from(lines).min(screen.scrollback_len());
+        let mut text = String::new();
+        while remaining != 0 {
+            screen.set_scrollback(remaining);
+            let count = remaining.min(usize::from(rows.get()));
+            for line in screen.rows(0, cols.get()).take(count) {
+                text.push_str(&line);
+                text.push('\n');
+            }
+            remaining -= count;
+        }
+        screen.set_scrollback(0);
+        text
     }
 }
 
