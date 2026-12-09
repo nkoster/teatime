@@ -105,7 +105,7 @@ fn cli_edits_and_validates_the_same_versioned_configuration() {
     assert!(fixture.call(&["config", "validate"]).status.success());
     let json: serde_json::Value =
         serde_json::from_slice(&fixture.call(&["config", "show"]).stdout).unwrap();
-    assert_eq!(json["version"], 1);
+    assert_eq!(json["version"], 2);
     assert_eq!(json["appearance"]["toolbar"], "right");
     let file = fixture.0.join("juniper.json");
     assert!(
@@ -115,6 +115,43 @@ fn cli_edits_and_validates_the_same_versioned_configuration() {
             .success()
     );
     assert!(file.is_file());
+
+    // `config bindings --json` lists built-in multiplexer actions and user overrides with line numbers.
+    let bindings_out = fixture.call(&["config", "bindings", "--json"]);
+    assert!(bindings_out.status.success(), "{bindings_out:?}");
+    let bindings: serde_json::Value = serde_json::from_slice(&bindings_out.stdout).unwrap();
+    let entries = bindings.as_array().unwrap();
+    assert!(entries.iter().any(|b| b["action"] == "pane.split"));
+    assert!(entries.iter().any(|b| b["action"] == "pane.send_key"));
+    assert!(
+        entries
+            .iter()
+            .any(|b| b["action"] == "client.sidebar.toggle")
+    );
+
+    assert!(
+        fixture
+            .call(&[
+                "config",
+                "set",
+                "keybindings.bindings",
+                "[{\"keys\":\"Alt+S\",\"action\":\"client.sidebar.toggle\"}]"
+            ])
+            .status
+            .success()
+    );
+    let updated_out = fixture.call(&["config", "bindings", "--json"]);
+    assert!(updated_out.status.success());
+    let updated: serde_json::Value = serde_json::from_slice(&updated_out.stdout).unwrap();
+    let custom = updated
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|b| b["keys"] == "Alt+S")
+        .expect("custom binding present");
+    assert_eq!(custom["action"], "client.sidebar.toggle");
+    assert_eq!(custom["source"]["kind"], "file");
+    assert!(custom["source"]["line"].as_u64().unwrap() > 1);
 }
 
 #[tokio::test]
