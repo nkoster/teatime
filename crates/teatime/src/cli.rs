@@ -127,6 +127,7 @@ Subcommands:
   (none)                    Open graphical settings
   show                      Print the effective configuration as JSON
   validate                  Validate the current configuration file
+  bindings                  List active keybindings with action, arguments and source
   paths                     Show XDG configuration, state, cache and runtime paths
   set KEY JSON              Update a setting, e.g. appearance.toolbar '\"left\"'
   import-theme FILE         Import a Teatime JSON theme
