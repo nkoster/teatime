@@ -4,14 +4,17 @@ use std::{
     io,
     path::Path,
     process::ExitStatus,
-    sync::{Arc, Mutex, MutexGuard, PoisonError},
+    sync::{
+        Arc, Mutex, MutexGuard, PoisonError,
+        atomic::{AtomicU16, Ordering},
+    },
     task::Poll,
     time::Duration,
 };
 
 use teatime_protocol::{
     ANSI_DISPLAY, ErrorCode, FrameReader, HISTORY, Incoming, MAX_SESSIONS, Message, Name,
-    SessionInfo, Size, VERSION, invalid, write_frame,
+    SERVER_CONTROL, ServerStatus, SessionInfo, Size, VERSION, invalid, write_frame,
 };
 use teatime_unix::verify_peer;
 use tokio::{
@@ -50,14 +53,39 @@ struct Sessions {
     tasks: JoinSet<io::Result<ExitStatus>>,
 }
 
-#[derive(Default)]
 struct Registry {
     state: Mutex<Sessions>,
     spawn: tokio::sync::Mutex<()>,
     spawned: Notify,
+    started: Instant,
+    connections: AtomicU16,
+    stop: watch::Sender<bool>,
 }
 
 impl Registry {
+    fn new(stop: watch::Sender<bool>) -> Self {
+        Self {
+            state: Mutex::default(),
+            spawn: tokio::sync::Mutex::new(()),
+            spawned: Notify::new(),
+            started: Instant::now(),
+            connections: AtomicU16::new(0),
+            stop,
+        }
+    }
+
+    fn status(&self) -> ServerStatus {
+        let session_count = u16::try_from(self.lock().sessions.len()).unwrap_or(u16::MAX);
+        ServerStatus {
+            pid: std::process::id(),
+            uptime_secs: self.started.elapsed().as_secs(),
+            session_count,
+            max_sessions: MAX_SESSIONS as u16,
+            connection_count: self.connections.load(Ordering::Relaxed),
+            max_connections: MAX_CONNECTIONS as u16,
+        }
+    }
+
     fn lock(&self) -> MutexGuard<'_, Sessions> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -103,12 +131,28 @@ impl Registry {
 
 type Shared = Arc<Registry>;
 
+struct ConnectionGuard(Shared);
+
+impl ConnectionGuard {
+    fn enter(registry: Shared) -> Self {
+        registry.connections.fetch_add(1, Ordering::Relaxed);
+        Self(registry)
+    }
+}
+
+impl Drop for ConnectionGuard {
+    fn drop(&mut self) {
+        self.0.connections.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 pub async fn serve(path: &Path) -> io::Result<()> {
     let mut interrupt = signal(SignalKind::interrupt())?;
     let mut terminate = signal(SignalKind::terminate())?;
     let mut hangup = signal(SignalKind::hangup())?;
     let socket = Socket::bind(path).await?;
-    let registry = Shared::default();
+    let (stop_tx, mut stop_rx) = watch::channel(false);
+    let registry = Arc::new(Registry::new(stop_tx));
     let (shutdown, _) = watch::channel(false);
     let mut connections = JoinSet::new();
     let mut connection_id = 0u64;
@@ -120,6 +164,7 @@ pub async fn serve(path: &Path) -> io::Result<()> {
             _ = interrupt.recv() => break,
             _ = terminate.recv() => break,
             _ = hangup.recv() => break,
+            _ = stop_rx.wait_for(|requested| *requested) => break,
             _ = registry.spawned.notified() => {}
             Some(_) = registry.reap() => {}
             Some(result) = connections.join_next(), if !connections.is_empty() => {
@@ -140,6 +185,7 @@ pub async fn serve(path: &Path) -> io::Result<()> {
                     let registry = registry.clone();
                     let stopping = shutdown.subscribe();
                     connections.spawn(async move {
+                        let _guard = ConnectionGuard::enter(registry.clone());
                         if let Err(error) = connection(id, stream, registry, stopping).await {
                             tracing::debug!(connection = id, %error, "connection closed");
                         }
@@ -291,7 +337,7 @@ async fn connection(
             max,
             capabilities,
         } if min <= VERSION && max >= VERSION && capabilities & ANSI_DISPLAY != 0 => {
-            Ok(capabilities & (ANSI_DISPLAY | HISTORY))
+            Ok(capabilities & (ANSI_DISPLAY | HISTORY | SERVER_CONTROL))
         }
         Message::Hello { .. } => Err(Fault::new(
             ErrorCode::Incompatible,
@@ -344,6 +390,15 @@ async fn connection(
             _ = shutdown.changed() => return Ok(()),
             result = history(&registry, &name, lines) => result.map(Message::HistoryText),
         },
+        Message::Status if capabilities & SERVER_CONTROL != 0 => {
+            Ok(Message::ServerStatus(registry.status()))
+        }
+        Message::Shutdown if capabilities & SERVER_CONTROL != 0 => {
+            send(&mut writer, Message::Ok).await?;
+            tracing::info!(connection = id, "shutdown requested by client");
+            registry.stop.send_replace(true);
+            return Ok(());
+        }
         Message::Attach { name, size } => match lookup(&registry, &name) {
             Ok(entry) => {
                 return tokio::select! {
@@ -356,7 +411,7 @@ async fn connection(
         },
         _ => Err(Fault::new(
             ErrorCode::Invalid,
-            "expected New, List, Attach, Kill or negotiated History",
+            "expected New, List, Attach, Kill or negotiated History/Status/Shutdown",
         )),
     };
     send(&mut writer, response.unwrap_or_else(Fault::message)).await
@@ -475,7 +530,8 @@ mod tests {
 
     #[tokio::test]
     async fn session_task_failure_releases_registry_entry_and_notifies_waiters() {
-        let registry = Registry::default();
+        let (stop, _) = watch::channel(false);
+        let registry = Registry::new(stop);
         let name = "failed".parse::<Name>().unwrap();
         let (finished, mut result) = watch::channel(None);
         {
