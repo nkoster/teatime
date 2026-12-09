@@ -2,9 +2,12 @@ use std::{
     env,
     fs::File,
     io,
-    os::fd::{AsRawFd, FromRawFd, RawFd},
+    os::{
+        fd::{AsRawFd, FromRawFd, RawFd},
+        unix::process::ExitStatusExt,
+    },
     path::Path,
-    process::Stdio,
+    process::{ExitStatus, Stdio},
     ptr,
 };
 
@@ -13,7 +16,7 @@ use teatime_unix::{PollFile, cvt};
 use tokio::process::{Child, Command};
 
 pub struct Pty {
-    pub master: PollFile,
+    pub master: Master,
     pub child: Child,
     pub pid: libc::pid_t,
 }
@@ -22,7 +25,7 @@ impl Pty {
     // Call on the blocking pool with the server's spawn lock held.
     pub fn spawn(size: Size) -> io::Result<Self> {
         let (master, slave) = open(size)?;
-        let master = PollFile::new(master)?;
+        let master = Master(PollFile::new(master)?);
         let shell = env::var_os("SHELL")
             .filter(|path| Path::new(path).is_absolute())
             .unwrap_or_else(|| "/bin/sh".into());
@@ -59,7 +62,7 @@ impl Pty {
         // SAFETY: The descriptor is owned by master and size is valid for this ioctl.
         unsafe {
             cvt(libc::ioctl(
-                self.master.file().as_raw_fd(),
+                self.master.0.file().as_raw_fd(),
                 libc::TIOCSWINSZ,
                 &size,
             ))?;
@@ -67,19 +70,63 @@ impl Pty {
         Ok(())
     }
 
-    /// The caller must still own the unreaped child. The terminal describes the
-    /// foreground group and setsid gives the leader a group with its own PID.
-    pub fn kill_groups(&self) {
+    pub async fn terminate(&mut self) -> io::Result<ExitStatus> {
+        self.signal_termination();
+        self.child.wait().await
+    }
+
+    fn signal_termination(&mut self) {
+        if self.child.id().is_none() {
+            return;
+        }
         // SAFETY: The master is open and both positive IDs name process groups
-        // we own or which are foreground on this controlling terminal.
+        // whose identities we check. An unreaped leader pins its own PID.
         unsafe {
-            let foreground = libc::tcgetpgrp(self.master.file().as_raw_fd());
-            if foreground > 0 && foreground != self.pid {
+            let foreground = libc::tcgetpgrp(self.master.0.file().as_raw_fd());
+            if foreground > 0 && foreground != self.pid && libc::getsid(foreground) == self.pid {
                 libc::kill(-foreground, libc::SIGKILL);
             }
             libc::kill(-self.pid, libc::SIGKILL);
         }
+        let _ = self.child.start_kill();
     }
+}
+
+impl Drop for Pty {
+    fn drop(&mut self) {
+        self.signal_termination();
+    }
+}
+
+pub struct Master(PollFile);
+
+impl Master {
+    pub async fn read(&self, buffer: &mut [u8]) -> io::Result<usize> {
+        pty_io(self.0.read(buffer).await)
+    }
+
+    pub fn try_read(&self, buffer: &mut [u8]) -> io::Result<usize> {
+        pty_io(self.0.try_read(buffer))
+    }
+
+    pub async fn write(&self, bytes: &[u8]) -> io::Result<usize> {
+        pty_io(self.0.write(bytes).await)
+    }
+}
+
+fn pty_io(result: io::Result<usize>) -> io::Result<usize> {
+    // Some Unix PTY masters report EIO instead of returning zero after slave closure.
+    match result {
+        Err(error) if error.raw_os_error() == Some(libc::EIO) => Ok(0),
+        result => result,
+    }
+}
+
+pub fn status_code(status: ExitStatus) -> i32 {
+    status
+        .code()
+        .or_else(|| status.signal().map(|signal| 128 + signal))
+        .unwrap_or(1)
 }
 
 fn winsize(size: Size) -> libc::winsize {
