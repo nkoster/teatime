@@ -9,8 +9,8 @@ use std::{
 };
 
 use teatime_protocol::{
-    ANSI_DISPLAY, ErrorCode, FrameReader, Incoming, MAX_INPUT, MAX_REQUEST, MAX_SESSIONS, Message,
-    Name, SessionInfo, Size, VERSION, write_frame,
+    ANSI_DISPLAY, ErrorCode, FrameReader, HISTORY, Incoming, MAX_INPUT, MAX_REQUEST, MAX_SESSIONS,
+    Message, Name, SessionInfo, Size, VERSION, write_frame,
 };
 use tokio::{
     io::AsyncWriteExt,
@@ -556,6 +556,47 @@ async fn detached_shell_output_reaches_fresh_snapshot() {
 }
 
 #[tokio::test]
+async fn negotiated_history_reads_retained_rows_without_taking_the_attachment() {
+    let daemon = Daemon::start().await;
+    let name = "history".parse::<Name>().unwrap();
+    daemon.create(&name).await;
+    let size = Size::new(4, 80).unwrap();
+    let (mut display, mut attached) = Display::attach(&daemon, &name, size).await;
+    attached.input(b"printf '\\033[2J\\033[H'; i=0; while [ \"$i\" -lt 12 ]; do printf 'history-%02d\\n' \"$i\"; i=$((i+1)); done; printf '%s' complete\r").await;
+    display.until(&mut attached, "history-11").await;
+    display.until(&mut attached, "complete").await;
+
+    let request = || Message::History {
+        name: name.clone(),
+        lines: 3,
+    };
+    assert_error(daemon.request(request()).await, ErrorCode::Invalid);
+    let mut history = Peer::open(&daemon.socket).await;
+    history
+        .send(Message::Hello {
+            min: VERSION,
+            max: VERSION,
+            capabilities: ANSI_DISPLAY | HISTORY,
+        })
+        .await;
+    assert_eq!(
+        history.receive().await,
+        Message::Welcome {
+            version: VERSION,
+            capabilities: ANSI_DISPLAY | HISTORY
+        }
+    );
+    history.send(request()).await;
+    assert_eq!(
+        history.receive().await,
+        Message::HistoryText("history-06\nhistory-07\nhistory-08\n".into())
+    );
+
+    attached.input(b"printf '\\nview-%s\\n' stays\r").await;
+    display.until(&mut attached, "view-stays").await;
+}
+
+#[tokio::test]
 async fn partial_attached_frame_expires_and_session_can_be_reattached() {
     let daemon = Daemon::start().await;
     let name = "partial".parse::<Name>().unwrap();
@@ -824,7 +865,13 @@ async fn kill_stops_a_live_foreground_job_that_ignores_hangup() {
                 {
                     break;
                 }
-                Err(error) if error.kind() == io::ErrorKind::NotFound => break,
+                // procfs can find the entry at open and lose the process before read.
+                Err(error)
+                    if error.kind() == io::ErrorKind::NotFound
+                        || error.raw_os_error() == Some(libc::ESRCH) =>
+                {
+                    break;
+                }
                 Ok(_) => sleep(Duration::from_millis(10)).await,
                 Err(error) => panic!("could not read foreground job state: {error}"),
             }
