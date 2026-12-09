@@ -1,4 +1,13 @@
-use std::{collections::BTreeMap, io, path::Path, sync::Arc, time::Duration};
+use std::{
+    collections::BTreeMap,
+    future::{pending, poll_fn},
+    io,
+    path::Path,
+    process::ExitStatus,
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
+    task::Poll,
+    time::Duration,
+};
 
 use teatime_protocol::{
     ANSI_DISPLAY, ErrorCode, FrameReader, Incoming, MAX_SESSIONS, Message, Name, SessionInfo, Size,
@@ -9,9 +18,9 @@ use tokio::{
     io::AsyncWrite,
     net::UnixStream,
     signal::unix::{SignalKind, signal},
-    sync::{Mutex, mpsc, oneshot, watch},
-    task::JoinSet,
-    time::{sleep, timeout},
+    sync::{Notify, mpsc, oneshot, watch},
+    task::{Id, JoinSet},
+    time::{Instant, sleep, timeout, timeout_at},
 };
 
 use crate::{
@@ -29,17 +38,70 @@ const IO_TIMEOUT: Duration = Duration::from_secs(5);
 #[derive(Clone)]
 struct Entry {
     pid: u32,
+    task: Id,
     commands: mpsc::Sender<Command>,
-    finished: watch::Receiver<Option<bool>>,
+    stop: watch::Sender<()>,
+    finished: watch::Sender<Option<bool>>,
+}
+
+#[derive(Default)]
+struct Sessions {
+    sessions: BTreeMap<Name, Entry>,
+    tasks: JoinSet<io::Result<ExitStatus>>,
 }
 
 #[derive(Default)]
 struct Registry {
-    sessions: BTreeMap<Name, Entry>,
-    tasks: JoinSet<()>,
+    state: Mutex<Sessions>,
+    spawn: tokio::sync::Mutex<()>,
+    spawned: Notify,
 }
 
-type Shared = Arc<Mutex<Registry>>;
+impl Registry {
+    fn lock(&self) -> MutexGuard<'_, Sessions> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    async fn reap(&self) -> Option<bool> {
+        poll_fn(|cx| {
+            let mut state = self.lock();
+            let joined = match state.tasks.poll_join_next_with_id(cx) {
+                Poll::Ready(Some(joined)) => joined,
+                Poll::Ready(None) => return Poll::Ready(None),
+                Poll::Pending => return Poll::Pending,
+            };
+            let id = joined
+                .as_ref()
+                .map_or_else(|error| error.id(), |(id, _)| *id);
+            let entry = state
+                .sessions
+                .iter()
+                .find_map(|(name, entry)| (entry.task == id).then(|| name.clone()))
+                .and_then(|name| state.sessions.remove_entry(&name));
+            drop(state);
+            let Some((name, entry)) = entry else {
+                tracing::error!(task = %id, "finished session missing from registry");
+                return Poll::Ready(Some(false));
+            };
+            let success = matches!(joined, Ok((_, Ok(_))));
+            entry.finished.send_replace(Some(success));
+            let pid = entry.pid;
+            match joined {
+                Ok((_, Ok(status))) => {
+                    tracing::info!(session = %name, pid, %status, "session exited")
+                }
+                Ok((_, Err(error))) => {
+                    tracing::error!(session = %name, pid, %error, "session cleanup failed")
+                }
+                Err(error) => tracing::error!(session = %name, pid, %error, "session task failed"),
+            }
+            Poll::Ready(Some(success))
+        })
+        .await
+    }
+}
+
+type Shared = Arc<Registry>;
 
 pub async fn serve(path: &Path) -> io::Result<()> {
     let mut interrupt = signal(SignalKind::interrupt())?;
@@ -58,6 +120,8 @@ pub async fn serve(path: &Path) -> io::Result<()> {
             _ = interrupt.recv() => break,
             _ = terminate.recv() => break,
             _ = hangup.recv() => break,
+            _ = registry.spawned.notified() => {}
+            Some(_) = registry.reap() => {}
             Some(result) = connections.join_next(), if !connections.is_empty() => {
                 if let Err(error) = result {
                     tracing::error!(%error, "connection task failed");
@@ -71,7 +135,7 @@ pub async fn serve(path: &Path) -> io::Result<()> {
                     if connections.len() >= MAX_CONNECTIONS {
                         continue;
                     }
-                    connection_id += 1;
+                    connection_id = connection_id.wrapping_add(1);
                     let id = connection_id;
                     let registry = registry.clone();
                     let stopping = shutdown.subscribe();
@@ -83,7 +147,7 @@ pub async fn serve(path: &Path) -> io::Result<()> {
                 }
                 Err(error) => {
                     tracing::warn!(%error, "socket accept failed");
-                    retry_accept.as_mut().reset(tokio::time::Instant::now() + Duration::from_millis(100));
+                    retry_accept.as_mut().reset(Instant::now() + Duration::from_millis(100));
                 }
             }
         }
@@ -95,13 +159,9 @@ pub async fn serve(path: &Path) -> io::Result<()> {
             tracing::error!(%error, "connection task failed during shutdown");
         }
     }
-    let mut tasks = std::mem::take(&mut registry.lock().await.tasks);
     let mut failed = false;
-    while let Some(result) = tasks.join_next().await {
-        if let Err(error) = result {
-            tracing::error!(%error, "session task failed during shutdown");
-            failed = true;
-        }
+    while let Some(success) = registry.reap().await {
+        failed |= !success;
     }
     if failed {
         return Err(io::Error::other("session task failed during shutdown"));
@@ -113,23 +173,29 @@ pub async fn serve(path: &Path) -> io::Result<()> {
 async fn create(
     name: Name,
     registry: Shared,
-    shutdown: watch::Receiver<bool>,
+    mut shutdown: watch::Receiver<bool>,
 ) -> Result<(), Fault> {
-    let mut state = registry.lock().await;
-    while let Some(result) = state.tasks.try_join_next() {
-        if let Err(error) = result {
-            tracing::error!(%error, "session task failed");
+    // Keep the openpty/CLOEXEC interval serialized without blocking registry operations.
+    let _spawn = tokio::select! {
+        biased;
+        _ = shutdown.changed() => return Err(Fault::new(ErrorCode::System, "daemon is shutting down")),
+        result = timeout(IO_TIMEOUT, registry.spawn.lock()) => {
+            result.map_err(|_| Fault::new(ErrorCode::Capacity, "PTY spawn is stalled"))?
         }
-    }
+    };
     if *shutdown.borrow() {
         return Err(Fault::new(ErrorCode::System, "daemon is shutting down"));
     }
-    if state.sessions.contains_key(&name) {
-        return Err(Fault::new(ErrorCode::Exists, "session already exists"));
+    {
+        let state = registry.lock();
+        if state.sessions.contains_key(&name) {
+            return Err(Fault::new(ErrorCode::Exists, "session already exists"));
+        }
+        if state.sessions.len() >= MAX_SESSIONS {
+            return Err(Fault::new(ErrorCode::Capacity, "session limit reached"));
+        }
     }
-    if state.sessions.len() >= MAX_SESSIONS {
-        return Err(Fault::new(ErrorCode::Capacity, "session limit reached"));
-    }
+    // The connection task owns this operation through publication, even on shutdown.
     let spawned = tokio::task::spawn_blocking(|| Pty::spawn(Size::DEFAULT)).await;
     let pty = match spawned {
         Ok(Ok(pty)) => pty,
@@ -144,33 +210,32 @@ async fn create(
     };
     let pid = pty.pid as u32;
     let (commands, inbox) = mpsc::channel(COMMAND_QUEUE);
-    let (finished, completion) = watch::channel(None);
+    let (finished, _) = watch::channel(None);
+    let (stop, stopping) = watch::channel(());
+    let mut state = registry.lock();
+    let task = state
+        .tasks
+        .spawn(session::run(pty, inbox, shutdown, stopping))
+        .id();
     state.sessions.insert(
         name.clone(),
         Entry {
             pid,
+            task,
             commands,
-            finished: completion,
+            stop,
+            finished,
         },
     );
+    drop(state);
+    registry.spawned.notify_one();
     tracing::info!(session = %name, pid, "session created");
-    let registry = registry.clone();
-    state.tasks.spawn(async move {
-        let result = session::run(pty, inbox, shutdown).await;
-        match &result {
-            Ok(status) => tracing::info!(session = %name, pid, %status, "session exited"),
-            Err(error) => tracing::error!(session = %name, pid, %error, "session cleanup failed"),
-        }
-        registry.lock().await.sessions.remove(&name);
-        finished.send_replace(Some(result.is_ok()));
-    });
     Ok(())
 }
 
-async fn lookup(registry: &Shared, name: &Name) -> Result<Entry, Fault> {
+fn lookup(registry: &Registry, name: &Name) -> Result<Entry, Fault> {
     registry
         .lock()
-        .await
         .sessions
         .get(name)
         .cloned()
@@ -188,15 +253,11 @@ async fn send_command(entry: &Entry, command: Command) -> Result<(), Fault> {
     }
 }
 
-async fn kill(registry: &Shared, name: &Name) -> Result<(), Fault> {
-    let mut entry = lookup(registry, name).await?;
-    // A natural exit may already have closed the command mailbox.
-    if let Err(fault) = send_command(&entry, Command::Kill).await
-        && fault.code != ErrorCode::Missing
-    {
-        return Err(fault);
-    }
-    match timeout(IO_TIMEOUT, entry.finished.wait_for(Option::is_some)).await {
+async fn kill(registry: &Registry, name: &Name) -> Result<(), Fault> {
+    let entry = lookup(registry, name)?;
+    let mut finished = entry.finished.subscribe();
+    entry.stop.send_replace(());
+    match timeout(IO_TIMEOUT, finished.wait_for(Option::is_some)).await {
         Ok(Ok(result)) if *result == Some(true) => Ok(()),
         _ => Err(Fault::new(
             ErrorCode::System,
@@ -258,7 +319,7 @@ async fn connection(
     let response = match request {
         Message::New(name) => create(name, registry, shutdown).await.map(|()| Message::Ok),
         Message::List => {
-            let state = registry.lock().await;
+            let state = registry.lock();
             Ok(Message::Sessions(
                 state
                     .sessions
@@ -270,10 +331,18 @@ async fn connection(
                     .collect(),
             ))
         }
-        Message::Kill(name) => kill(&registry, &name).await.map(|()| Message::Ok),
-        Message::Attach { name, size } => match lookup(&registry, &name).await {
+        Message::Kill(name) => tokio::select! {
+            biased;
+            _ = shutdown.changed() => return Ok(()),
+            result = kill(&registry, &name) => result.map(|()| Message::Ok),
+        },
+        Message::Attach { name, size } => match lookup(&registry, &name) {
             Ok(entry) => {
-                return attach(id, size, entry, &mut reader, &mut writer, shutdown).await;
+                return tokio::select! {
+                    biased;
+                    _ = shutdown.changed() => Ok(()),
+                    result = attach(id, size, entry, &mut reader, &mut writer) => result,
+                };
             }
             Err(fault) => Err(fault),
         },
@@ -291,73 +360,134 @@ async fn attach(
     entry: Entry,
     reader: &mut FrameReader<tokio::net::unix::OwnedReadHalf>,
     writer: &mut tokio::net::unix::OwnedWriteHalf,
-    mut shutdown: watch::Receiver<bool>,
 ) -> io::Result<()> {
     let (events, mut display) = mpsc::channel(DISPLAY_QUEUE);
     let (done, ready) = oneshot::channel();
-    if let Err(fault) = send_command(
-        &entry,
-        Command::Attach {
-            id,
-            size,
-            events,
-            done,
-        },
-    )
-    .await
-    {
-        return send(writer, fault.message()).await;
-    }
-    match timeout(IO_TIMEOUT, ready).await? {
-        Ok(Ok(())) => {}
-        Ok(Err(fault)) => return send(writer, fault.message()).await,
-        Err(_) => return send(writer, Fault::gone().message()).await,
-    }
-    // Send the initial snapshot before accepting any attached-mode commands.
-    let first = display
-        .recv()
+    let (lagging, lagged) = oneshot::channel();
+    let exchange = async {
+        if let Err(fault) = send_command(
+            &entry,
+            Command::Attach {
+                id,
+                size,
+                events,
+                done,
+                lagging,
+            },
+        )
         .await
-        .ok_or_else(|| invalid("missing snapshot"))?;
-    send(writer, first).await?;
-    loop {
-        tokio::select! {
-            _ = shutdown.changed() => return Ok(()),
-            event = display.recv() => {
-                let Some(event) = event else { return Ok(()) };
-                let final_event = matches!(event, Message::Exit(_) | Message::Error { .. });
-                send(writer, event).await?;
-                if final_event {
-                    return Ok(());
-                }
-            }
-            request = reader.read() => {
-                let result = match request? {
-                    Some(Message::Input(bytes)) => send_command(&entry, Command::Input(id, bytes)).await,
-                    Some(Message::Resize(size)) => send_command(&entry, Command::Resize(id, size)).await,
-                    Some(Message::Detach) => {
-                        let (done, detached) = oneshot::channel();
-                        if let Err(fault) = send_command(&entry, Command::Detach(id, done)).await {
-                            return send(writer, fault.message()).await;
-                        }
-                        return match timeout(IO_TIMEOUT, detached).await? {
-                            Ok(()) => send(writer, Message::Ok).await,
-                            Err(_) => send(writer, Fault::gone().message()).await,
-                        };
-                    }
-                    None => return Ok(()),
-                    _ => return send(writer, Fault::new(ErrorCode::Invalid, "expected Input, Resize or Detach").message()).await,
-                };
-                if let Err(fault) = result {
-                    // Once the shell exits, deliver queued output and the Exit frame.
-                    if fault.code == ErrorCode::Missing {
-                        while let Some(event) = display.recv().await {
-                            send(writer, event).await?;
-                        }
+        {
+            return send(writer, fault.message()).await;
+        }
+        match timeout(IO_TIMEOUT, ready).await? {
+            Ok(Ok(())) => {}
+            Ok(Err(fault)) => return send(writer, fault.message()).await,
+            Err(_) => return send(writer, Fault::gone().message()).await,
+        }
+        // Send the initial snapshot before accepting any attached-mode commands.
+        let first = display
+            .recv()
+            .await
+            .ok_or_else(|| invalid("missing snapshot"))?;
+        send(writer, first).await?;
+        let mut deadline = None;
+        loop {
+            tokio::select! {
+                event = display.recv() => {
+                    let Some(event) = event else { return Ok(()) };
+                    let final_event = matches!(event, Message::Exit(_) | Message::Error { .. });
+                    send(writer, event).await?;
+                    if final_event {
                         return Ok(());
                     }
-                    return send(writer, fault.message()).await;
+                }
+                request = async {
+                    if deadline.is_none() && !reader.start().await? {
+                        return Ok(None);
+                    }
+                    let end = *deadline.get_or_insert_with(|| Instant::now() + IO_TIMEOUT);
+                    timeout_at(end, reader.read()).await?
+                } => {
+                    deadline = None;
+                    let result = match request? {
+                        Some(Message::Input(bytes)) => send_command(&entry, Command::Input(id, bytes)).await,
+                        Some(Message::Resize(size)) => send_command(&entry, Command::Resize(id, size)).await,
+                        Some(Message::Detach) => {
+                            let (done, detached) = oneshot::channel();
+                            match send_command(&entry, Command::Detach(id, done)).await {
+                                Ok(()) if timeout(IO_TIMEOUT, detached).await?.is_ok() => {
+                                    return send(writer, Message::Ok).await;
+                                }
+                                Ok(()) => Err(Fault::gone()),
+                                Err(fault) => Err(fault),
+                            }
+                        }
+                        None => return Ok(()),
+                        _ => return send(writer, Fault::new(ErrorCode::Invalid, "expected Input, Resize or Detach").message()).await,
+                    };
+                    if let Err(fault) = result {
+                        // Once the shell exits, deliver queued output and the Exit frame.
+                        if fault.code == ErrorCode::Missing {
+                            while let Some(event) = display.recv().await {
+                                send(writer, event).await?;
+                            }
+                            return Ok(());
+                        }
+                        return send(writer, fault.message()).await;
+                    }
                 }
             }
         }
+    };
+    tokio::select! {
+        biased;
+        _ = async {
+            if lagged.await.is_err() {
+                // A normal detach or shell exit still allows queued frames to be sent.
+                pending::<()>().await;
+            }
+        } => Ok(()),
+        result = exchange => result,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn session_task_failure_releases_registry_entry_and_notifies_waiters() {
+        let registry = Registry::default();
+        let name = "failed".parse::<Name>().unwrap();
+        let (finished, mut result) = watch::channel(None);
+        {
+            let mut state = registry.lock();
+            let task = state
+                .tasks
+                .spawn(async { panic!("injected task failure") })
+                .id();
+            let (commands, _) = mpsc::channel(1);
+            let (stop, _) = watch::channel(());
+            state.sessions.insert(
+                name.clone(),
+                Entry {
+                    pid: 1,
+                    task,
+                    commands,
+                    stop,
+                    finished,
+                },
+            );
+        }
+        assert_eq!(registry.reap().await, Some(false));
+        assert_eq!(
+            *result.wait_for(Option::is_some).await.unwrap(),
+            Some(false)
+        );
+        assert_eq!(
+            lookup(&registry, &name).err().unwrap().code,
+            ErrorCode::Missing
+        );
+        assert_eq!(registry.reap().await, None);
     }
 }
