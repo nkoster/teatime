@@ -24,22 +24,33 @@ from the toolbar, with **Ctrl+,**, or with `teatime config`.
 The CLI can also run and manage the same daemon:
 
 ```sh
-target/debug/teatime server
-# In a second terminal
+target/debug/teatime server start
+target/debug/teatime server status
 target/debug/teatime new dev
-target/debug/teatime list
+target/debug/teatime list --json
 target/debug/teatime attach dev
+target/debug/teatime server logs -n 50
+target/debug/teatime server stop
 ```
+
+Use `teatime server run` (or bare `teatime server`) for a foreground daemon, and
+`teatime server install` / `uninstall` for login/boot user service management.
+CLI session commands auto-start a missing local daemon by default (override with
+`--autostart` / `--no-autostart`) and support `-S`/`--server` (local path,
+`unix://`, `ssh://`, or a configured remote host label), `--timeout`, `--color`,
+`-v`/`--verbose`, `--json`, `teatime connect user@host`, and
+`teatime attach user@host/dev`.
 
 Press **Ctrl-]** to detach. Run `teatime attach dev` again to see the current
 screen. Use `teatime kill dev` to end the shell. The daemon uses an absolute
 `$SHELL` or defaults to `/bin/sh`. The client needs a controlling terminal
 within 120 rows by 300 columns. The `list` command prints tab-separated names
-and PIDs. An attachment returns the shell's exit status when it receives a
-normal exit notification.
+and PIDs (or JSON with `--json`). An attachment returns the shell's exit status
+when it receives a normal exit notification.
 
 Both binaries accept `--socket PATH` or the `TEATIME_SOCKET` environment
-variable. Pass the flag before the command when using `teatime`. The default socket is
+variable (`teatime` also accepts `-S`/`--server`). Global options can appear
+before or after the command. The default socket is
 `$XDG_RUNTIME_DIR/teatime/control.sock` or
 `/tmp/teatime-<effective-uid>/control.sock`. A custom socket needs an absolute
 path and a private parent directory owned by the account. The daemon creates
