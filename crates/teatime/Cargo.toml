@@ -17,6 +17,7 @@ teatime-protocol.workspace = true
 teatime-unix.workspace = true
 teatimed = { path = "../teatimed" }
 tokio = { workspace = true, features = ["io-std", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
+tracing.workspace = true
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt"] }
 ttf-parser = { version = "0.25", optional = true }
 vt100 = { version = "0.18.1", default-features = false, optional = true }
