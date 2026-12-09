@@ -1,23 +1,110 @@
-use std::{io, path::PathBuf, process::Stdio, time::Duration};
+use std::{
+    fs, io,
+    path::{Path, PathBuf},
+    process::Stdio,
+    time::Duration,
+};
 
 use teatime_protocol::{
-    ANSI_DISPLAY, FrameReader, Incoming, Message, VERSION, invalid, write_frame,
+    ANSI_DISPLAY, FrameReader, Incoming, Message, SERVER_CONTROL, ServerStatus, VERSION, invalid,
+    write_frame,
 };
-use teatime_unix::verify_peer;
+use teatime_unix::{default_socket, verify_peer};
 use tokio::{
-    io::{AsyncRead, AsyncWrite, AsyncWriteExt},
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     net::UnixStream,
     process::{Child, Command},
-    time::timeout,
+    task::JoinHandle,
+    time::{Instant, sleep, timeout},
+};
+
+use crate::{
+    cli::ServerSpec,
+    config::{Config, valid_host},
 };
 
 pub const IO_TIMEOUT: Duration = Duration::from_secs(8);
+const MAX_SSH_STDERR: usize = 4096;
+const MAX_LOG_BYTES: u64 = 4 * 1024 * 1024;
+const STDERR_GRACE: Duration = Duration::from_millis(250);
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Target {
     Local(PathBuf),
-    #[cfg(feature = "gui")]
     Ssh(String),
+}
+
+impl Target {
+    pub fn resolve(spec: Option<&ServerSpec>, config: &Config) -> io::Result<Self> {
+        match spec {
+            None => Ok(Self::Local(default_local_socket(config))),
+            Some(ServerSpec::Socket(path)) => {
+                if !path.is_absolute() {
+                    return Err(invalid("socket path must be absolute"));
+                }
+                Ok(Self::Local(path.clone()))
+            }
+            Some(ServerSpec::Server(raw)) => Self::resolve_server_str(raw, config),
+        }
+    }
+
+    pub fn resolve_server_str(raw: &str, config: &Config) -> io::Result<Self> {
+        if let Some(socket) = raw.strip_prefix("unix://") {
+            let path = PathBuf::from(socket);
+            if !path.is_absolute() {
+                return Err(invalid("unix:// server address must use an absolute path"));
+            }
+            return Ok(Self::Local(path));
+        }
+        if let Some(host) = raw.strip_prefix("ssh://") {
+            if !valid_host(host) {
+                return Err(invalid("invalid ssh:// destination"));
+            }
+            return Ok(Self::Ssh(host.to_owned()));
+        }
+        if raw.starts_with('/') {
+            return Ok(Self::Local(PathBuf::from(raw)));
+        }
+        if raw == "local" {
+            return Ok(Self::Local(default_local_socket(config)));
+        }
+        if let Some(remote) = config.remote_hosts.iter().find(|r| r.label == raw) {
+            return Ok(Self::Ssh(remote.host.clone()));
+        }
+        if valid_host(raw) {
+            return Ok(Self::Ssh(raw.to_owned()));
+        }
+        Err(invalid(
+            "invalid server target; use a label, absolute socket path, unix://PATH or ssh://HOST",
+        ))
+    }
+
+    pub fn display_address(&self) -> String {
+        match self {
+            Self::Local(path) => format!("unix://{}", path.display()),
+            Self::Ssh(host) => format!("ssh://{host}"),
+        }
+    }
+
+    pub fn local_path(&self) -> Option<&Path> {
+        match self {
+            Self::Local(path) => Some(path),
+            Self::Ssh(_) => None,
+        }
+    }
+}
+
+pub fn default_local_socket(config: &Config) -> PathBuf {
+    std::env::var_os("TEATIME_SOCKET")
+        .map(PathBuf::from)
+        .or_else(|| config.server.socket.clone())
+        .unwrap_or_else(default_socket)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StartOutcome {
+    AlreadyRunning,
+    Started,
 }
 
 type Reader = Box<dyn AsyncRead + Unpin + Send>;
@@ -26,32 +113,56 @@ type Writer = Box<dyn AsyncWrite + Unpin + Send>;
 pub struct Client {
     pub reader: FrameReader<Reader>,
     writer: Writer,
+    timeout: Duration,
     _proxy: Option<Child>,
+    stderr: Option<JoinHandle<String>>,
 }
 
 impl Client {
+    #[cfg_attr(not(feature = "gui"), allow(dead_code))]
     pub async fn connect(target: &Target) -> io::Result<Self> {
-        Self::connect_with(target, ANSI_DISPLAY).await
+        Self::connect_with_timeout(target, ANSI_DISPLAY, IO_TIMEOUT).await
     }
 
+    #[cfg_attr(not(feature = "gui"), allow(dead_code))]
     pub async fn connect_with(target: &Target, capabilities: u32) -> io::Result<Self> {
-        let (reader, writer, proxy): (Reader, Writer, _) = match target {
+        Self::connect_with_timeout(target, capabilities, IO_TIMEOUT).await
+    }
+
+    pub async fn connect_with_timeout(
+        target: &Target,
+        capabilities: u32,
+        io_timeout: Duration,
+    ) -> io::Result<Self> {
+        let (reader, writer, proxy, stderr): (Reader, Writer, _, _) = match target {
             Target::Local(path) => {
-                let stream = timeout(IO_TIMEOUT, UnixStream::connect(path))
+                let stream = timeout(io_timeout, UnixStream::connect(path))
                     .await?
                     .map_err(|error| {
                         io::Error::new(error.kind(), format!("{}: {error}", path.display()))
                     })?;
                 verify_peer(&stream)?;
                 let (reader, writer) = stream.into_split();
-                (Box::new(reader), Box::new(writer), None)
+                (Box::new(reader), Box::new(writer), None, None)
             }
-            #[cfg(feature = "gui")]
             Target::Ssh(host) => {
+                let connect_secs = io_timeout.as_secs().max(1);
+                let connect_timeout = format!("ConnectTimeout={connect_secs}");
                 let mut child = Command::new("ssh")
-                    .args(["-T", "-o", "BatchMode=yes", "--", host, "teatime", "proxy"])
+                    .args([
+                        "-T",
+                        "-o",
+                        "BatchMode=yes",
+                        "-o",
+                        &connect_timeout,
+                        "--",
+                        host,
+                        "teatime",
+                        "proxy",
+                    ])
                     .stdin(Stdio::piped())
                     .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
                     .kill_on_drop(true)
                     .spawn()?;
                 let reader = child
@@ -62,51 +173,140 @@ impl Client {
                     .stdin
                     .take()
                     .ok_or_else(|| io::Error::other("SSH stdin unavailable"))?;
-                (Box::new(reader), Box::new(writer), Some(child))
+                let stderr = child.stderr.take().map(spawn_bounded_stderr);
+                (Box::new(reader), Box::new(writer), Some(child), stderr)
             }
         };
         let mut client = Self {
             reader: FrameReader::new(reader, Incoming::Responses),
             writer,
+            timeout: io_timeout,
             _proxy: proxy,
+            stderr,
         };
-        client
-            .send(Message::Hello {
-                min: VERSION,
-                max: VERSION,
-                capabilities,
-            })
-            .await?;
-        if client.receive().await?
-            != (Message::Welcome {
-                version: VERSION,
-                capabilities,
-            })
-        {
-            return Err(invalid(
-                "daemon did not negotiate the requested protocol capabilities",
-            ));
+        let handshake = async {
+            client
+                .send(Message::Hello {
+                    min: VERSION,
+                    max: VERSION,
+                    capabilities,
+                })
+                .await?;
+            if client.receive().await?
+                != (Message::Welcome {
+                    version: VERSION,
+                    capabilities,
+                })
+            {
+                return Err(invalid(
+                    "daemon did not negotiate the requested protocol capabilities",
+                ));
+            }
+            Ok(())
+        }
+        .await;
+        if let Err(error) = handshake {
+            return Err(client.enrich_error(error).await);
         }
         Ok(client)
     }
 
+    /// Connects directly first (avoiding spurious probe connections) and only starts
+    /// a missing local daemon if `auto_start` is enabled and the local socket is down.
+    pub async fn connect_auto(
+        target: &Target,
+        capabilities: u32,
+        io_timeout: Duration,
+        state_dir: Option<&Path>,
+        auto_start: bool,
+    ) -> io::Result<Self> {
+        match Self::connect_with_timeout(target, capabilities, io_timeout).await {
+            Ok(client) => Ok(client),
+            Err(error)
+                if auto_start
+                    && matches!(
+                        error.kind(),
+                        io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+                    ) =>
+            {
+                if let (Target::Local(path), Some(state)) = (target, state_dir) {
+                    tracing::debug!(socket = %path.display(), "starting local daemon on demand");
+                    start_local_with_timeout(path, state, true, io_timeout).await?;
+                    Self::connect_with_timeout(target, capabilities, io_timeout).await
+                } else {
+                    Err(error)
+                }
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    pub fn timeout(&self) -> Duration {
+        self.timeout
+    }
+
     pub async fn send(&mut self, message: Message) -> io::Result<()> {
-        timeout(IO_TIMEOUT, write_frame(&mut self.writer, &message)).await?
+        timeout(self.timeout, write_frame(&mut self.writer, &message)).await?
     }
 
     pub async fn reply(&mut self) -> io::Result<Option<Message>> {
-        timeout(IO_TIMEOUT, self.reader.read()).await?
+        timeout(self.timeout, self.reader.read()).await?
     }
 
     pub async fn receive(&mut self) -> io::Result<Message> {
-        self.reply().await.and_then(require_response)
+        match self.reply().await.and_then(require_response) {
+            Ok(message) => Ok(message),
+            Err(error) => Err(self.enrich_error(error).await),
+        }
     }
 
+    #[cfg_attr(not(feature = "gui"), allow(dead_code))]
     pub async fn request(target: &Target, message: Message) -> io::Result<Message> {
-        let mut client = Self::connect(target).await?;
+        Self::request_with_timeout(target, message, IO_TIMEOUT).await
+    }
+
+    pub async fn request_with_timeout(
+        target: &Target,
+        message: Message,
+        io_timeout: Duration,
+    ) -> io::Result<Message> {
+        let mut client = Self::connect_with_timeout(target, ANSI_DISPLAY, io_timeout).await?;
         client.send(message).await?;
         client.receive().await
     }
+
+    async fn enrich_error(&mut self, error: io::Error) -> io::Error {
+        let Some(handle) = self.stderr.take() else {
+            return error;
+        };
+        // Drop write side / proxy only when needed so SSH can flush any final diagnostic.
+        if let Ok(Ok(detail)) = timeout(STDERR_GRACE, handle).await {
+            let trimmed = detail.trim();
+            if !trimmed.is_empty() {
+                return io::Error::new(error.kind(), format!("{error} (ssh: {trimmed})"));
+            }
+        }
+        error
+    }
+}
+
+fn spawn_bounded_stderr(mut stderr: tokio::process::ChildStderr) -> JoinHandle<String> {
+    tokio::spawn(async move {
+        let mut kept = Vec::new();
+        let mut scratch = [0u8; 512];
+        loop {
+            match stderr.read(&mut scratch).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    let remaining = MAX_SSH_STDERR.saturating_sub(kept.len());
+                    if remaining > 0 {
+                        kept.extend_from_slice(&scratch[..n.min(remaining)]);
+                    }
+                }
+            }
+        }
+        String::from_utf8_lossy(&kept).into_owned()
+    })
 }
 
 pub fn require_response(message: Option<Message>) -> io::Result<Message> {
@@ -120,13 +320,93 @@ pub fn require_response(message: Option<Message>) -> io::Result<Message> {
     }
 }
 
-pub async fn start_local(
-    path: &std::path::Path,
-    state: &std::path::Path,
+pub async fn query_status(
+    target: &Target,
+    io_timeout: Duration,
+) -> io::Result<Option<ServerStatus>> {
+    let mut client =
+        match Client::connect_with_timeout(target, ANSI_DISPLAY | SERVER_CONTROL, io_timeout).await
+        {
+            Ok(client) => client,
+            Err(error)
+                if matches!(target, Target::Local(_))
+                    && matches!(
+                        error.kind(),
+                        io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+                    ) =>
+            {
+                return Ok(None);
+            }
+            Err(error) => return Err(error),
+        };
+    client.send(Message::Status).await?;
+    match client.receive().await? {
+        Message::ServerStatus(status) => Ok(Some(status)),
+        _ => Err(invalid("unexpected daemon status response")),
+    }
+}
+
+pub async fn request_shutdown(target: &Target, io_timeout: Duration) -> io::Result<()> {
+    let mut client =
+        match Client::connect_with_timeout(target, ANSI_DISPLAY | SERVER_CONTROL, io_timeout).await
+        {
+            Ok(client) => client,
+            Err(error)
+                if matches!(target, Target::Local(_))
+                    && matches!(
+                        error.kind(),
+                        io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+                    ) =>
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    "server is not running",
+                ));
+            }
+            Err(error) => return Err(error),
+        };
+    client.send(Message::Shutdown).await?;
+    match client.receive().await? {
+        Message::Ok => {}
+        _ => return Err(invalid("unexpected shutdown response")),
+    }
+    match target {
+        Target::Local(path) => {
+            drop(client);
+            let deadline = Instant::now() + io_timeout;
+            while available(path).await? {
+                if Instant::now() >= deadline {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "server did not finish shutting down before timeout",
+                    ));
+                }
+                sleep(Duration::from_millis(25)).await;
+            }
+        }
+        Target::Ssh(_) => {
+            // Wait for the remote proxy stream to close once the remote daemon stops.
+            let _ = timeout(io_timeout, client.reader.read()).await;
+        }
+    }
+    Ok(())
+}
+
+#[cfg_attr(not(feature = "gui"), allow(dead_code))]
+pub async fn start_local(path: &Path, state: &Path, auto_start: bool) -> io::Result<()> {
+    start_local_with_timeout(path, state, auto_start, IO_TIMEOUT)
+        .await
+        .map(|_| ())
+}
+
+pub async fn start_local_with_timeout(
+    path: &Path,
+    state: &Path,
     auto_start: bool,
-) -> io::Result<()> {
+    io_timeout: Duration,
+) -> io::Result<StartOutcome> {
     if available(path).await? {
-        return Ok(());
+        return Ok(StartOutcome::AlreadyRunning);
     }
     if !auto_start {
         return Err(io::Error::new(
@@ -136,13 +416,15 @@ pub async fn start_local(
     }
     let logs = state.join("logs");
     crate::storage::private_dir(&logs)?;
+    let log_path = logs.join("server.log");
+    rotate_log_if_oversized(&log_path);
     use std::os::unix::fs::OpenOptionsExt as _;
-    let log = std::fs::OpenOptions::new()
+    let log = fs::OpenOptions::new()
         .create(true)
         .append(true)
         .mode(0o600)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(logs.join("server.log"))?;
+        .open(&log_path)?;
     if !log.metadata()?.is_file() {
         return Err(invalid("server log must be a regular file"));
     }
@@ -151,35 +433,46 @@ pub async fn start_local(
         .arg("--socket")
         .arg(path)
         .arg("server")
+        .arg("run")
+        .arg("--color")
+        .arg("never")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(log);
-    // SAFETY: setsid is async-signal-safe and makes the daemon independent of the GUI's TTY.
+    // SAFETY: setsid is async-signal-safe and makes the daemon independent of the client's TTY.
     unsafe {
         command.pre_exec(|| {
             teatime_unix::cvt(libc::setsid())?;
             Ok(())
         });
     }
-    // The existing per-socket lease elects one daemon when GUI launches race.
+    // The existing per-socket lease elects one daemon when launches race.
     // Tokio reaps the child opportunistically without killing it on handle drop.
     let _daemon = command.spawn()?;
-    timeout(Duration::from_secs(4), async {
+    let wait = io_timeout.min(Duration::from_secs(10));
+    timeout(wait, async {
         while !available(path).await? {
-            tokio::time::sleep(Duration::from_millis(40)).await;
+            sleep(Duration::from_millis(40)).await;
         }
-        Ok(())
+        Ok::<(), io::Error>(())
     })
     .await
-    .map_err(|_| {
-        io::Error::other(format!(
-            "server did not start; see {}",
-            logs.join("server.log").display()
-        ))
-    })?
+    .map_err(|_| io::Error::other(format!("server did not start; see {}", log_path.display())))??;
+    Ok(StartOutcome::Started)
 }
 
-async fn available(path: &std::path::Path) -> io::Result<bool> {
+fn rotate_log_if_oversized(path: &Path) {
+    if let Ok(meta) = fs::symlink_metadata(path)
+        && meta.is_file()
+        && meta.len() >= MAX_LOG_BYTES
+    {
+        let mut rotated = path.as_os_str().to_os_string();
+        rotated.push(".1");
+        let _ = fs::rename(path, rotated);
+    }
+}
+
+async fn available(path: &Path) -> io::Result<bool> {
     match timeout(Duration::from_secs(2), UnixStream::connect(path)).await? {
         Ok(stream) => {
             verify_peer(&stream)?;
@@ -197,8 +490,8 @@ async fn available(path: &std::path::Path) -> io::Result<bool> {
     }
 }
 
-pub async fn proxy(path: &std::path::Path) -> io::Result<()> {
-    let stream = UnixStream::connect(path).await?;
+pub async fn proxy(path: &Path, io_timeout: Duration) -> io::Result<()> {
+    let stream = timeout(io_timeout, UnixStream::connect(path)).await??;
     verify_peer(&stream)?;
     let (mut receive, mut send) = stream.into_split();
     let mut input = tokio::io::stdin();
@@ -215,5 +508,45 @@ pub async fn proxy(path: &std::path::Path) -> io::Result<()> {
     tokio::select! {
         result = &mut outbound => result,
         result = inbound => { result?; outbound.await }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Remote;
+
+    #[test]
+    fn resolves_local_uris_labels_and_ssh_destinations() {
+        let mut config = Config::default();
+        config.remote_hosts.push(Remote {
+            label: "prod".into(),
+            host: "ops@prod.example".into(),
+        });
+
+        assert_eq!(
+            Target::resolve_server_str("unix:///run/user/1000/teatime/control.sock", &config)
+                .unwrap(),
+            Target::Local(PathBuf::from("/run/user/1000/teatime/control.sock"))
+        );
+        assert_eq!(
+            Target::resolve_server_str("/tmp/custom.sock", &config).unwrap(),
+            Target::Local(PathBuf::from("/tmp/custom.sock"))
+        );
+        assert_eq!(
+            Target::resolve_server_str("prod", &config).unwrap(),
+            Target::Ssh("ops@prod.example".into())
+        );
+        assert_eq!(
+            Target::resolve_server_str("ssh://alice@box", &config).unwrap(),
+            Target::Ssh("alice@box".into())
+        );
+        assert_eq!(
+            Target::resolve_server_str("alice@box", &config).unwrap(),
+            Target::Ssh("alice@box".into())
+        );
+        assert!(Target::resolve_server_str("unix://relative.sock", &config).is_err());
+        assert!(Target::resolve_server_str("./relative.sock", &config).is_err());
+        assert!(Target::resolve_server_str("ssh://-bad", &config).is_err());
     }
 }
