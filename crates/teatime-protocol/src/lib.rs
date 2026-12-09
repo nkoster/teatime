@@ -10,6 +10,7 @@ pub const RESET_ANSI_MODES: &str = "\x1b[0m\x1b>\x1b[?1l\x1b[?9l\x1b[?1000l\x1b[
 pub const VERSION: u16 = 1;
 pub const ANSI_DISPLAY: u32 = 1;
 pub const HISTORY: u32 = 2;
+pub const SERVER_CONTROL: u32 = 4;
 pub const MAX_HISTORY: u16 = 128;
 pub const MAX_INPUT: usize = 4096;
 pub const MAX_REQUEST: usize = MAX_INPUT + 1;
@@ -115,6 +116,16 @@ pub struct SessionInfo {
     pub pid: u32,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ServerStatus {
+    pub pid: u32,
+    pub uptime_secs: u64,
+    pub session_count: u16,
+    pub max_sessions: u16,
+    pub connection_count: u16,
+    pub max_connections: u16,
+}
+
 #[derive(Debug, Eq, PartialEq)]
 pub enum Message {
     Hello {
@@ -157,6 +168,9 @@ pub enum Message {
         lines: u16,
     },
     HistoryText(String),
+    Status,
+    ServerStatus(ServerStatus),
+    Shutdown,
 }
 
 impl Message {
@@ -198,8 +212,11 @@ impl Message {
             }
             Self::History { .. } => return Err(invalid("invalid history line count")),
             Self::HistoryText(text) => (17, text.len()),
+            Self::Status => (18, 0),
+            Self::ServerStatus(_) => (19, 20),
+            Self::Shutdown => (20, 0),
         };
-        let limit = if matches!(tag, 1 | 3..=9 | 16) {
+        let limit = if matches!(tag, 1 | 3..=9 | 16 | 18 | 20) {
             MAX_REQUEST
         } else {
             MAX_RESPONSE
@@ -229,7 +246,7 @@ impl Message {
                 out.extend(capabilities.to_be_bytes());
             }
             Self::New(name) | Self::Kill(name) => out.extend(name.0.as_bytes()),
-            Self::List | Self::Detach | Self::Ok => {}
+            Self::List | Self::Detach | Self::Ok | Self::Status | Self::Shutdown => {}
             Self::Attach { name, size } => {
                 size.encode(&mut out);
                 out.extend(name.0.as_bytes());
@@ -262,6 +279,14 @@ impl Message {
                 out.extend(name.0.as_bytes());
             }
             Self::HistoryText(text) => out.extend(text.as_bytes()),
+            Self::ServerStatus(status) => {
+                out.extend(status.pid.to_be_bytes());
+                out.extend(status.uptime_secs.to_be_bytes());
+                out.extend(status.session_count.to_be_bytes());
+                out.extend(status.max_sessions.to_be_bytes());
+                out.extend(status.connection_count.to_be_bytes());
+                out.extend(status.max_connections.to_be_bytes());
+            }
         }
         Ok(out)
     }
@@ -338,6 +363,16 @@ impl Message {
                 }
             }
             17 => Self::HistoryText(text(std::mem::take(&mut fields))?.to_owned()),
+            18 => Self::Status,
+            19 => Self::ServerStatus(ServerStatus {
+                pid: u32::from_be_bytes(take(&mut fields)?),
+                uptime_secs: u64::from_be_bytes(take(&mut fields)?),
+                session_count: u16::from_be_bytes(take(&mut fields)?),
+                max_sessions: u16::from_be_bytes(take(&mut fields)?),
+                connection_count: u16::from_be_bytes(take(&mut fields)?),
+                max_connections: u16::from_be_bytes(take(&mut fields)?),
+            }),
+            20 => Self::Shutdown,
             _ => return Err(invalid("unknown message tag or invalid payload")),
         };
         if !fields.is_empty() {
@@ -388,7 +423,7 @@ impl Incoming {
         let sizes = match (self, tag) {
             (Self::Requests, 1) => 9..=9,
             (Self::Requests, 3 | 6) => 2..=1 + MAX_NAME,
-            (Self::Requests, 4 | 9) | (Self::Responses, 10) => 1..=1,
+            (Self::Requests, 4 | 9 | 18 | 20) | (Self::Responses, 10) => 1..=1,
             (Self::Requests, 5) => 6..=5 + MAX_NAME,
             (Self::Requests, 7) => 2..=MAX_REQUEST,
             (Self::Requests, 8) | (Self::Responses, 15) => 5..=5,
@@ -399,6 +434,7 @@ impl Incoming {
             (Self::Responses, 14) => 9..=MAX_RESPONSE,
             (Self::Requests, 16) => 4..=3 + MAX_NAME,
             (Self::Responses, 17) => 1..=MAX_RESPONSE,
+            (Self::Responses, 19) => 21..=21,
             _ => return false,
         };
         sizes.contains(&size)
@@ -516,11 +552,17 @@ mod tests {
             Message::Input(vec![0, 0xff, 1]),
             Message::Resize(size),
             Message::Detach,
+            Message::History {
+                name: name.clone(),
+                lines: 12,
+            },
+            Message::Status,
+            Message::Shutdown,
         ];
         let responses = [
             Message::Welcome {
                 version: 1,
-                capabilities: 1,
+                capabilities: ANSI_DISPLAY | HISTORY | SERVER_CONTROL,
             },
             Message::Ok,
             Message::Error {
@@ -538,6 +580,15 @@ mod tests {
                 ansi: "\x1b[2J".into(),
             },
             Message::Exit(137),
+            Message::HistoryText("line1\nline2\n".into()),
+            Message::ServerStatus(ServerStatus {
+                pid: 4242,
+                uptime_secs: 987_654,
+                session_count: 3,
+                max_sessions: 16,
+                connection_count: 2,
+                max_connections: 32,
+            }),
         ];
         assert_eq!(
             Message::hello().encode().unwrap(),
@@ -608,6 +659,11 @@ mod tests {
             (Incoming::Responses, [0, 64, 0, 0, 15]),
             (Incoming::Responses, [0, 0, 4, 82, 12]),
             (Incoming::Responses, [0, 0, 0, 8, 14]),
+            (Incoming::Requests, [0, 0, 0, 2, 18]),
+            (Incoming::Requests, [0, 0, 0, 2, 20]),
+            (Incoming::Requests, [0, 0, 0, 21, 19]),
+            (Incoming::Responses, [0, 0, 0, 20, 19]),
+            (Incoming::Responses, [0, 0, 0, 1, 18]),
         ] {
             let (mut output, input) = tokio::io::duplex(16);
             output.write_all(&prefix).await.unwrap();
@@ -636,7 +692,7 @@ mod tests {
             input.push(if iteration % 3 == 0 {
                 next()
             } else {
-                next() % 16
+                next() % 22
             });
             input.extend((0..length).map(|_| next()));
             for incoming in [Incoming::Requests, Incoming::Responses] {
