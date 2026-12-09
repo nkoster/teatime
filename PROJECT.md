@@ -270,6 +270,40 @@ Use the MIT license for the project, subject to dependency license compatibility
 
 ## CLI design
 
+`teatime` and `teatime gui` open the native application. The GUI discovers
+the local daemon and starts it on demand. `teatime server` runs the headless
+daemon, `teatime attach NAME` attaches a TTY, `teatime config` manages the same
+configuration used by the GUI, and `teatime --help` documents the entry points.
+Closing a GUI window releases its attachments while server-owned sessions persist.
+
+## Native desktop and appearance
+
+The first-run wizard and dedicated settings window share one versioned,
+validated configuration model. Persist preferences through atomic writes and
+migrate supported older schemas. Follow XDG for configuration, layout state,
+cache, logs, launcher assets and runtime sockets on Linux.
+
+Offer automatic, light and dark application appearance independently from the
+terminal theme. Classic appearance is opaque. Glass can use translucency and
+compositor blur where available. The toolbar and tabs can be placed above,
+below, left or right without changing the open pane layout. Built-in and
+user-defined themes support live preview, import and export, ANSI palettes,
+and foreground, background, cursor and selection colors.
+
+Settings cover appearance, themes, fonts, cursor, windows, tabs and panes,
+keyboard shortcuts, terminal behavior, scrollback, clipboard, notifications,
+remote hosts, server settings and advanced controls. Visual settings apply
+immediately to open windows. Support native windows, multiple windows,
+decorations, fullscreen, geometry persistence, DPI scaling, multiple monitors,
+system theme detection, clipboard and a Linux desktop entry with original
+Teatime branding. Prioritize Wayland and X11 and isolate platform integrations.
+
+Keep the graphical feature optional and the daemon presentation-free. GUI
+panes organize client views of named server sessions. The client uses the
+existing negotiation, attachment and resize paths. The server continues to
+own terminal processes and terminal history. See the [desktop acceptance
+criteria and increments](docs/desktop.md).
+
 The CLI should eventually support commands such as:
 
 ```bash
