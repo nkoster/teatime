@@ -2244,6 +2244,7 @@ dependencies = [
  "teatime-unix",
  "teatimed",
  "tokio",
+ "tracing",
  "tracing-subscriber",
  "ttf-parser",
  "vt100",
