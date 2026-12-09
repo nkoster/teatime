@@ -1,5 +1,10 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 
+mod client;
+mod config;
+#[cfg(feature = "gui")]
+mod gui;
+mod storage;
 mod tty;
 
 use std::{
@@ -10,36 +15,49 @@ use std::{
     time::Duration,
 };
 
-use teatime_protocol::{
-    ANSI_DISPLAY, FrameReader, Incoming, MAX_INPUT, Message, Name, Size, VERSION, invalid,
-    write_frame,
-};
-use teatime_unix::{default_socket, verify_peer};
+use teatime_protocol::{MAX_INPUT, Message, Name, Size, invalid};
+use teatime_unix::default_socket;
 use tokio::{
-    net::{
-        UnixStream,
-        unix::{OwnedReadHalf, OwnedWriteHalf},
-    },
     signal::unix::{Signal, SignalKind, signal},
     time::{Instant, timeout, timeout_at},
 };
 
+use client::{Client, IO_TIMEOUT, Target, require_response};
+use config::{Config, Theme};
+use storage::Paths;
 use tty::Tty;
 
-const IO_TIMEOUT: Duration = Duration::from_secs(8);
 const DETACH_KEY: u8 = 0x1d;
-const USAGE: &str = "Usage: teatime [--socket PATH] {new NAME|list|attach NAME|kill NAME}\n\
-                     Press Ctrl-] inside an attachment to detach.";
+const USAGE: &str = "Usage: teatime [--socket PATH] [COMMAND]
+
+  gui                       Open the native application (default)
+  server                    Run the headless daemon in the foreground
+  attach [NAME]             Attach to a session in the current terminal
+  new NAME                  Create a persistent shell
+  list                      List sessions and shell PIDs
+  kill NAME                 End and reap a session
+  config                    Open graphical settings
+  config show|validate      Read or validate the current configuration
+  config paths              Show XDG storage locations
+  config set KEY JSON       Change a setting, e.g. appearance.toolbar '\"left\"'
+  config import-theme FILE  Import a Teatime JSON theme
+  config export-theme NAME FILE
+  --help                    Show this help
+
+Press Ctrl-] inside a TTY attachment to detach.";
 
 enum Command {
+    Gui,
+    Server,
+    Config(Vec<String>),
     New(Name),
     List,
-    Attach(Name),
+    Attach(Option<Name>),
     Kill(Name),
+    Proxy,
 }
 
-#[tokio::main(flavor = "current_thread")]
-async fn main() -> ExitCode {
+fn main() -> ExitCode {
     let (path, command) = match arguments() {
         Ok(Some(request)) => request,
         Ok(None) => return ExitCode::SUCCESS,
@@ -48,7 +66,13 @@ async fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    match run(path, command).await {
+    let result = match command {
+        Command::Gui => graphical(path, false),
+        Command::Config(args) if args.is_empty() => graphical(path, true),
+        Command::Config(args) => configure(&args).map(|()| 0),
+        command => serve_command(path, command),
+    };
+    match result {
         Ok(status) => ExitCode::from(status),
         Err(error) => {
             eprintln!("teatime: {error}");
@@ -57,15 +81,16 @@ async fn main() -> ExitCode {
     }
 }
 
-fn arguments() -> io::Result<Option<(PathBuf, Command)>> {
+fn arguments() -> io::Result<Option<(Option<PathBuf>, Command)>> {
     let mut args = env::args_os().skip(1);
     let mut first = args.next();
-    let mut path = default_socket();
+    let mut path = None;
     if first.as_deref().is_some_and(|arg| arg == "--socket") {
-        path = args
-            .next()
-            .map(PathBuf::from)
-            .ok_or_else(|| invalid("--socket requires a path"))?;
+        path = Some(
+            args.next()
+                .map(PathBuf::from)
+                .ok_or_else(|| invalid("--socket requires a path"))?,
+        );
         first = args.next();
     }
     let mut parse_name = || {
@@ -75,10 +100,31 @@ fn arguments() -> io::Result<Option<(PathBuf, Command)>> {
             .parse()
     };
     let command = match first.as_deref().and_then(|arg| arg.to_str()) {
+        None if first.is_none() => Command::Gui,
+        Some("gui") => Command::Gui,
+        Some("server") => Command::Server,
         Some("new") => Command::New(parse_name()?),
         Some("list") => Command::List,
-        Some("attach") => Command::Attach(parse_name()?),
+        Some("attach") => Command::Attach(
+            args.next()
+                .map(|name| {
+                    name.to_str()
+                        .ok_or_else(|| invalid("expected a session name"))?
+                        .parse()
+                })
+                .transpose()?,
+        ),
         Some("kill") => Command::Kill(parse_name()?),
+        Some("proxy") => Command::Proxy,
+        Some("config") => {
+            let arguments = args
+                .map(|arg| {
+                    arg.into_string()
+                        .map_err(|_| invalid("expected UTF-8 configuration arguments"))
+                })
+                .collect::<io::Result<_>>()?;
+            return Ok(Some((path, Command::Config(arguments))));
+        }
         Some("--help" | "-h") => {
             println!("{USAGE}");
             return Ok(None);
@@ -91,62 +137,131 @@ fn arguments() -> io::Result<Option<(PathBuf, Command)>> {
     Ok(Some((path, command)))
 }
 
-struct Client {
-    reader: FrameReader<OwnedReadHalf>,
-    writer: OwnedWriteHalf,
+fn explicit_socket(path: Option<PathBuf>) -> Option<PathBuf> {
+    path.or_else(|| env::var_os("TEATIME_SOCKET").map(PathBuf::from))
 }
 
-impl Client {
-    async fn send(&mut self, message: Message) -> io::Result<()> {
-        timeout(IO_TIMEOUT, write_frame(&mut self.writer, &message)).await?
-    }
-
-    async fn receive(&mut self) -> io::Result<Message> {
-        timeout(IO_TIMEOUT, self.reader.read())
-            .await?
-            .and_then(require_response)
-    }
+fn socket_for(path: Option<PathBuf>, config: &Config) -> PathBuf {
+    explicit_socket(path)
+        .or_else(|| config.server.socket.clone())
+        .unwrap_or_else(default_socket)
 }
 
-fn require_response(message: Option<Message>) -> io::Result<Message> {
-    match message {
-        Some(Message::Error { detail, .. }) => Err(io::Error::other(detail)),
-        Some(message) => Ok(message),
-        None => Err(io::Error::new(
-            io::ErrorKind::UnexpectedEof,
-            "disconnected from daemon",
-        )),
-    }
-}
-
-async fn run(path: PathBuf, command: Command) -> io::Result<u8> {
-    let stream = timeout(IO_TIMEOUT, UnixStream::connect(&path))
-        .await?
-        .map_err(|error| io::Error::new(error.kind(), format!("{}: {error}", path.display())))?;
-    verify_peer(&stream)?;
-    let (reader, writer) = stream.into_split();
-    let mut client = Client {
-        reader: FrameReader::new(reader, Incoming::Responses),
-        writer,
-    };
-    client.send(Message::hello()).await?;
-    if client.receive().await?
-        != (Message::Welcome {
-            version: VERSION,
-            capabilities: ANSI_DISPLAY,
-        })
+fn graphical(path: Option<PathBuf>, settings: bool) -> io::Result<u8> {
+    #[cfg(feature = "gui")]
     {
-        return Err(invalid("daemon did not negotiate protocol v1 ANSI display"));
+        gui::run(path, settings).map(|()| 0)
     }
+    #[cfg(not(feature = "gui"))]
+    {
+        let _ = (path, settings);
+        Err(io::Error::other(
+            "this build has no GUI feature; use teatime config show or teatime --help",
+        ))
+    }
+}
+
+fn serve_command(path: Option<PathBuf>, command: Command) -> io::Result<u8> {
+    let override_path = explicit_socket(path);
+    let config = match &override_path {
+        Some(_) if !matches!(command, Command::Proxy) => Config::default(),
+        _ => Config::load(&Paths::discover()?)?,
+    };
+    let path = socket_for(override_path, &config);
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let result = runtime.block_on(async {
+        match command {
+            Command::Server => {
+                tracing_subscriber::fmt()
+                    .with_ansi(false)
+                    .with_writer(io::stderr)
+                    .init();
+                teatimed::serve(&path).await.map(|()| 0)
+            }
+            Command::Proxy => {
+                client::start_local(&path, &Paths::discover()?.state, config.server.auto_start)
+                    .await?;
+                client::proxy(&path).await.map(|()| 0)
+            }
+            command => run(Target::Local(path), command).await,
+        }
+    });
+    runtime.shutdown_timeout(Duration::from_millis(200));
+    result
+}
+
+fn configure(args: &[String]) -> io::Result<()> {
+    let paths = Paths::discover()?;
+    let args: Vec<_> = args.iter().map(String::as_str).collect();
+    if args == ["paths"] {
+        let socket = Config::load(&paths)
+            .map(|config| socket_for(None, &config))
+            .unwrap_or_else(|_| default_socket());
+        println!(
+            "config\t{}\nstate\t{}\ncache\t{}\nruntime\t{}",
+            paths.config_file().display(),
+            paths.state.display(),
+            paths.cache.display(),
+            socket.display()
+        );
+        return Ok(());
+    }
+    let existing = Config::load(&paths)?;
+    match args.as_slice() {
+        ["show"] => println!("{}", serde_json::to_string_pretty(&existing)?),
+        ["validate"] => println!("Configuration is valid."),
+        ["set", key, json] => {
+            let mut value = serde_json::to_value(&existing)?;
+            let pointer = format!("/{}", key.replace('.', "/"));
+            let property = value
+                .pointer_mut(&pointer)
+                .ok_or_else(|| invalid("unknown setting"))?;
+            *property = serde_json::from_str(json)?;
+            serde_json::from_value::<Config>(value)?.save(&paths, &existing)?;
+        }
+        ["import-theme", path] => {
+            let mut config = existing.clone();
+            config
+                .custom_themes
+                .push(Theme::import(std::path::Path::new(path))?);
+            config.save(&paths, &existing)?;
+        }
+        ["export-theme", name, path] => existing
+            .theme(name)
+            .ok_or_else(|| invalid("unknown theme"))?
+            .export(std::path::Path::new(path))?,
+        _ => return Err(invalid("unknown configuration command; see teatime --help")),
+    }
+    Ok(())
+}
+
+async fn run(target: Target, command: Command) -> io::Result<u8> {
     let request = match command {
         Command::New(name) => Message::New(name),
         Command::List => Message::List,
         Command::Kill(name) => Message::Kill(name),
-        Command::Attach(name) => return attach(client, name).await,
+        Command::Attach(name) => {
+            let name = match name {
+                Some(name) => name,
+                None => match Client::request(&target, Message::List).await? {
+                    Message::Sessions(mut sessions) if sessions.len() == 1 => {
+                        sessions.remove(0).name
+                    }
+                    _ => {
+                        return Err(invalid(
+                            "specify a session name; use teatime list to see sessions",
+                        ));
+                    }
+                },
+            };
+            return attach(Client::connect(&target).await?, name).await;
+        }
+        _ => return Err(invalid("expected a session command")),
     };
     let listing = request == Message::List;
-    client.send(request).await?;
-    match client.receive().await? {
+    match Client::request(&target, request).await? {
         Message::Ok if !listing => Ok(0),
         Message::Sessions(sessions) if listing => {
             let mut out = io::stdout().lock();
