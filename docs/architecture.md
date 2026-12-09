@@ -15,7 +15,9 @@ The workspace has four crates. The dependency direction is:
   shared local transport identity and descriptor helpers.
 - `teatimed` uses both libraries and owns the Unix listener, session registry,
   PTY and terminal state. The PTY module is the Unix process boundary.
-- `teatime` uses both libraries and owns the local TTY and connection.
+- `teatime` owns the native GUI, local TTY and shared session client. The
+  optional `gui` feature enables graphics. Both `teatime server` and the
+  independent `teatimed` binary use the same headless daemon library.
 
 A single asynchronous task owns each PTY, child handle, terminal parser and
 attachment. PTY allocation and shell spawn run on a blocking worker under
@@ -32,11 +34,12 @@ kill and daemon shutdown bypass the command queue, signal the shell group and
 any confirmed foreground group, reap the leader and close the master.
 The portable cleanup limits are described in [ADR 0004](adr/0004-bounded-lifecycle.md).
 
-Phase 1 permits multiple named shells, with one active attachment per shell.
-Future multiplexing will make pane ownership explicit and introduce structured
-screen deltas suitable for graphical clients. A transport adapter can relay the
-same protocol over an SSH authenticated channel without changing the model or
-the PTY owner. The first implementation is limited to local Unix sockets.
+The daemon permits multiple named shells, with one active attachment per shell.
+The GUI arranges named sessions into windows, tabs and split panes. Its bounded
+presentation model consumes the same ANSI projection as the TTY. Scrollback
+requests retrieve history from the session owner independently of attach.
+The OpenSSH adapter relays the existing protocol through a remote Unix socket.
+See [ADR 0005](adr/0005-native-desktop.md) for the appearance and transport design.
 
 ## Operational limits
 
