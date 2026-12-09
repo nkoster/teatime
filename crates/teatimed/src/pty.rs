@@ -1,0 +1,171 @@
+use std::{
+    env,
+    fs::File,
+    io,
+    os::fd::{AsRawFd, FromRawFd, RawFd},
+    path::Path,
+    process::Stdio,
+    ptr,
+};
+
+use teatime_protocol::Size;
+use teatime_unix::{PollFile, cvt};
+use tokio::process::{Child, Command};
+
+pub struct Pty {
+    pub master: PollFile,
+    pub child: Child,
+    pub pid: libc::pid_t,
+}
+
+impl Pty {
+    // Call on the blocking pool with the server's spawn lock held.
+    pub fn spawn(size: Size) -> io::Result<Self> {
+        let (master, slave) = open(size)?;
+        let master = PollFile::new(master)?;
+        let shell = env::var_os("SHELL")
+            .filter(|path| Path::new(path).is_absolute())
+            .unwrap_or_else(|| "/bin/sh".into());
+        let mut command = Command::new(shell);
+        command
+            .arg("-i")
+            .env("TERM", "xterm-256color")
+            .env("COLORTERM", "truecolor")
+            .stdin(Stdio::from(slave.try_clone()?))
+            .stdout(Stdio::from(slave.try_clone()?))
+            .stderr(Stdio::from(slave))
+            .kill_on_drop(true);
+        // SAFETY: The callback uses only async-signal-safe operations and errno
+        // access. fd 0 already belongs to the slave by the time it is invoked.
+        unsafe {
+            command.pre_exec(|| {
+                cvt(libc::setsid())?;
+                cvt(libc::ioctl(libc::STDIN_FILENO, set_ctty_request(), 0))?;
+                reset_signals()?;
+                Ok(())
+            });
+        }
+        let child = command.spawn()?;
+        let pid = child
+            .id()
+            .and_then(|id| libc::pid_t::try_from(id).ok())
+            .filter(|pid| *pid > 0)
+            .ok_or_else(|| io::Error::other("spawned shell has no usable process ID"))?;
+        Ok(Self { master, child, pid })
+    }
+
+    pub fn resize(&self, size: Size) -> io::Result<()> {
+        let size = winsize(size);
+        // SAFETY: The descriptor is owned by master and size is valid for this ioctl.
+        unsafe {
+            cvt(libc::ioctl(
+                self.master.file().as_raw_fd(),
+                libc::TIOCSWINSZ,
+                &size,
+            ))?;
+        }
+        Ok(())
+    }
+
+    /// The caller must still own the unreaped child. The terminal describes the
+    /// foreground group and setsid gives the leader a group with its own PID.
+    pub fn kill_groups(&self) {
+        // SAFETY: The master is open and both positive IDs name process groups
+        // we own or which are foreground on this controlling terminal.
+        unsafe {
+            let foreground = libc::tcgetpgrp(self.master.file().as_raw_fd());
+            if foreground > 0 && foreground != self.pid {
+                libc::kill(-foreground, libc::SIGKILL);
+            }
+            libc::kill(-self.pid, libc::SIGKILL);
+        }
+    }
+}
+
+fn winsize(size: Size) -> libc::winsize {
+    libc::winsize {
+        ws_row: size.rows().get(),
+        ws_col: size.cols().get(),
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    }
+}
+
+fn open(size: Size) -> io::Result<(File, File)> {
+    let (mut master, mut slave) = (-1, -1);
+    let mut size = winsize(size);
+    // SAFETY: openpty receives writable outputs, a valid winsize pointer and
+    // null optional parameters. After success each returned descriptor is owned
+    // exactly once. The server serializes all fork/exec with this allocation.
+    let (master, slave) = unsafe {
+        cvt(libc::openpty(
+            &mut master,
+            &mut slave,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            &raw mut size,
+        ))?;
+        (File::from_raw_fd(master), File::from_raw_fd(slave))
+    };
+    cloexec(master.as_raw_fd())?;
+    cloexec(slave.as_raw_fd())?;
+    // SAFETY: The master descriptor is live and both commands use integer arguments.
+    unsafe {
+        let flags = cvt(libc::fcntl(master.as_raw_fd(), libc::F_GETFL))?;
+        cvt(libc::fcntl(
+            master.as_raw_fd(),
+            libc::F_SETFL,
+            flags | libc::O_NONBLOCK,
+        ))?;
+    }
+    Ok((master, slave))
+}
+
+fn cloexec(fd: RawFd) -> io::Result<()> {
+    // SAFETY: The caller owns a live descriptor and flags match F_SETFD.
+    unsafe {
+        cvt(libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC))?;
+    }
+    Ok(())
+}
+
+fn reset_signals() -> io::Result<()> {
+    // SAFETY: Valid signums are used with initialized writable signal sets.
+    unsafe {
+        for signal in [
+            libc::SIGPIPE,
+            libc::SIGCHLD,
+            libc::SIGINT,
+            libc::SIGQUIT,
+            libc::SIGTERM,
+            libc::SIGHUP,
+            libc::SIGTSTP,
+            libc::SIGTTIN,
+            libc::SIGTTOU,
+        ] {
+            let mut action: libc::sigaction = std::mem::zeroed();
+            action.sa_sigaction = libc::SIG_DFL;
+            cvt(libc::sigemptyset(&mut action.sa_mask))?;
+            cvt(libc::sigaction(signal, &action, ptr::null_mut()))?;
+        }
+        let mut mask = std::mem::zeroed();
+        cvt(libc::sigemptyset(&mut mask))?;
+        cvt(libc::sigprocmask(libc::SIG_SETMASK, &mask, ptr::null_mut()))?;
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn set_ctty_request() -> libc::c_ulong {
+    libc::c_ulong::from(libc::TIOCSCTTY)
+}
+
+#[cfg(target_os = "linux")]
+fn set_ctty_request() -> libc::Ioctl {
+    libc::TIOCSCTTY
+}
+
+#[cfg(target_os = "freebsd")]
+fn set_ctty_request() -> libc::c_ulong {
+    libc::TIOCSCTTY
+}

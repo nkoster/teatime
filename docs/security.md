@@ -1,0 +1,27 @@
+# Threat model
+
+The daemon runs as the invoking user. That Unix account is the trust boundary.
+A same-UID peer can create, attach to, and end any of its sessions and can type
+arbitrary shell commands as that user. A different UID must be denied by the
+private socket directory and peer credentials. Root can bypass the boundary.
+The daemon exposes no network listener. A future remote adapter will rely on
+SSH authentication and the account selected by SSH.
+
+The socket parent must be owned by the daemon UID, private, and a real directory.
+A per-socket advisory lease prevents concurrent daemons from replacing each
+other's endpoints. A stale socket can be reclaimed after the lease is acquired
+and a connect probe confirms there is no listener. The client also checks the
+server UID. Do not locate a socket under a path whose ancestors another user
+can replace.
+
+The child inherits the daemon environment and working directory, with terminal
+identity overridden. There is no client-supplied executable, environment or
+directory on the wire. The daemon should therefore start without unnecessary
+secrets in its environment. A child is an ordinary same-user program.
+
+Frame sizes are checked before allocation. Connection count, session count,
+parser scrollback, terminal size, PTY input and subscriber queues are bounded.
+The model synthesizes display output from parsed state. Clipboard, title and
+hyperlink escape requests are discarded and the CLI renders only from a
+same-UID daemon. Further terminal escape and parser auditing, fuzzing and
+operation under hostile terminal output are required before remote exposure.

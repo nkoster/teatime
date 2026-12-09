@@ -1,0 +1,18 @@
+[package]
+name = "teatimed"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+libc.workspace = true
+teatime-protocol.workspace = true
+teatime-unix.workspace = true
+tokio = { workspace = true, features = ["macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
+tracing.workspace = true
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt"] }
+vt100 = { version = "0.18.1", default-features = false }
+
+[[bench]]
+name = "terminal"
+harness = false

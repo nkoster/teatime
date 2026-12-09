@@ -1,0 +1,10 @@
+[package]
+name = "teatime-unix"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+libc.workspace = true
+tokio = { workspace = true, features = ["net"] }
+teatime-protocol.workspace = true
