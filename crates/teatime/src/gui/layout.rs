@@ -5,11 +5,20 @@ use std::{
 };
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use teatime_protocol::{MAX_SESSIONS, Name, invalid};
 
-use crate::storage::{self, Paths};
+use crate::{
+    action::Direction,
+    storage::{self, Paths},
+};
 
 pub const MAX_WINDOWS: usize = 6;
+const DESKTOP_VERSION: u8 = 2;
+
+fn default_true() -> bool {
+    true
+}
 
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 pub struct Session {
@@ -18,11 +27,44 @@ pub struct Session {
     pub host: Option<String>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Axis {
     Horizontal,
     Vertical,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Bounds {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+}
+
+impl Bounds {
+    pub const UNIT: Self = Self {
+        x: 0.0,
+        y: 0.0,
+        w: 1.0,
+        h: 1.0,
+    };
+
+    fn right(self) -> f32 {
+        self.x + self.w
+    }
+
+    fn bottom(self) -> f32 {
+        self.y + self.h
+    }
+
+    fn center_x(self) -> f32 {
+        self.x + self.w * 0.5
+    }
+
+    fn center_y(self) -> f32 {
+        self.y + self.h * 0.5
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -51,6 +93,13 @@ impl Pane {
             Self::Split { first, second, .. } => {
                 first.contains(session) || second.contains(session)
             }
+        }
+    }
+
+    pub fn count(&self) -> usize {
+        match self {
+            Self::Terminal(_) => 1,
+            Self::Split { first, second, .. } => first.count() + second.count(),
         }
     }
 
@@ -101,6 +150,188 @@ impl Pane {
         }
     }
 
+    pub fn rects(&self, bounds: Bounds, output: &mut Vec<(Session, Bounds)>) {
+        match self {
+            Self::Terminal(session) => output.push((session.clone(), bounds)),
+            Self::Split {
+                axis,
+                share,
+                first,
+                second,
+            } => {
+                let (front, back) = match axis {
+                    Axis::Horizontal => {
+                        let w1 = bounds.w * *share;
+                        (
+                            Bounds {
+                                x: bounds.x,
+                                y: bounds.y,
+                                w: w1,
+                                h: bounds.h,
+                            },
+                            Bounds {
+                                x: bounds.x + w1,
+                                y: bounds.y,
+                                w: bounds.w - w1,
+                                h: bounds.h,
+                            },
+                        )
+                    }
+                    Axis::Vertical => {
+                        let h1 = bounds.h * *share;
+                        (
+                            Bounds {
+                                x: bounds.x,
+                                y: bounds.y,
+                                w: bounds.w,
+                                h: h1,
+                            },
+                            Bounds {
+                                x: bounds.x,
+                                y: bounds.y + h1,
+                                w: bounds.w,
+                                h: bounds.h - h1,
+                            },
+                        )
+                    }
+                };
+                first.rects(front, output);
+                second.rects(back, output);
+            }
+        }
+    }
+
+    pub fn neighbor(&self, current: &Session, direction: Direction) -> Option<Session> {
+        let mut leaves = Vec::new();
+        self.rects(Bounds::UNIT, &mut leaves);
+        let (_, cur) = leaves.iter().find(|(s, _)| s == current)?;
+        const EPS: f32 = 1e-4;
+        let mut best: Option<(Session, (f32, f32, f32))> = None;
+        for (candidate, rect) in &leaves {
+            if candidate == current {
+                continue;
+            }
+            let (primary_gap, perp_overlap, perp_dist) = match direction {
+                Direction::Left if rect.right() <= cur.x + EPS => (
+                    (cur.x - rect.right()).max(0.0),
+                    (cur.bottom().min(rect.bottom()) - cur.y.max(rect.y)).max(0.0),
+                    (cur.center_y() - rect.center_y()).abs(),
+                ),
+                Direction::Right if rect.x >= cur.right() - EPS => (
+                    (rect.x - cur.right()).max(0.0),
+                    (cur.bottom().min(rect.bottom()) - cur.y.max(rect.y)).max(0.0),
+                    (cur.center_y() - rect.center_y()).abs(),
+                ),
+                Direction::Up if rect.bottom() <= cur.y + EPS => (
+                    (cur.y - rect.bottom()).max(0.0),
+                    (cur.right().min(rect.right()) - cur.x.max(rect.x)).max(0.0),
+                    (cur.center_x() - rect.center_x()).abs(),
+                ),
+                Direction::Down if rect.y >= cur.bottom() - EPS => (
+                    (rect.y - cur.bottom()).max(0.0),
+                    (cur.right().min(rect.right()) - cur.x.max(rect.x)).max(0.0),
+                    (cur.center_x() - rect.center_x()).abs(),
+                ),
+                _ => continue,
+            };
+            // Prefer overlapping adjacent panes, then smallest primary gap, then closest center.
+            let no_overlap = if perp_overlap > EPS { 0.0 } else { 1.0 };
+            let score = (no_overlap, primary_gap, perp_dist);
+            if best
+                .as_ref()
+                .is_none_or(|(_, best_score)| score < *best_score)
+            {
+                best = Some((candidate.clone(), score));
+            }
+        }
+        best.map(|(session, _)| session)
+    }
+
+    pub fn focus_next(&self, current: &Session) -> Option<Session> {
+        let mut leaves = Vec::new();
+        self.collect(&mut leaves);
+        if leaves.len() <= 1 {
+            return None;
+        }
+        let pos = leaves.iter().position(|s| *s == current)?;
+        Some(leaves[(pos + 1) % leaves.len()].clone())
+    }
+
+    pub fn go_to(&self, one_based_index: usize) -> Option<Session> {
+        let index = one_based_index.checked_sub(1)?;
+        let mut leaves = Vec::new();
+        self.collect(&mut leaves);
+        leaves.get(index).map(|s| (*s).clone())
+    }
+
+    /// Equalizes split ratios proportionally to subtree weights along each split axis.
+    pub fn balance(&mut self) {
+        if let Self::Split {
+            axis,
+            share,
+            first,
+            second,
+        } = self
+        {
+            first.balance();
+            second.balance();
+            let left = first.axis_weight(*axis) as f32;
+            let right = second.axis_weight(*axis) as f32;
+            *share = (left / (left + right)).clamp(0.15, 0.85);
+        }
+    }
+
+    fn axis_weight(&self, axis: Axis) -> usize {
+        match self {
+            Self::Terminal(_) => 1,
+            Self::Split {
+                axis: split_axis,
+                first,
+                second,
+                ..
+            } => {
+                if *split_axis == axis {
+                    first.axis_weight(axis) + second.axis_weight(axis)
+                } else {
+                    1
+                }
+            }
+        }
+    }
+
+    pub fn move_direction(&mut self, current: &Session, direction: Direction) -> Option<Session> {
+        let target = self.neighbor(current, direction)?;
+        if self.swap_sessions(current, &target) {
+            Some(target)
+        } else {
+            None
+        }
+    }
+
+    fn swap_sessions(&mut self, a: &Session, b: &Session) -> bool {
+        if a == b || !self.contains(a) || !self.contains(b) {
+            return false;
+        }
+        self.swap_inner(a, b);
+        true
+    }
+
+    fn swap_inner(&mut self, a: &Session, b: &Session) {
+        match self {
+            Self::Terminal(session) => {
+                if session == a {
+                    *session = b.clone();
+                } else if session == b {
+                    *session = a.clone();
+                }
+            }
+            Self::Split { first, second, .. } => {
+                first.swap_inner(a, b);
+                second.swap_inner(a, b);
+            }
+        }
+    }
+
     fn validate(&self, depth: usize, seen: &mut BTreeSet<Session>) -> io::Result<()> {
         match self {
             Self::Terminal(session) => {
@@ -133,6 +364,82 @@ impl Pane {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Tab {
+    #[serde(default)]
+    pub title: Option<String>,
+    pub root: Pane,
+    #[serde(default)]
+    pub zoomed: Option<Session>,
+}
+
+impl Tab {
+    pub fn new(session: Session) -> Self {
+        Self {
+            title: None,
+            root: Pane::Terminal(session),
+            zoomed: None,
+        }
+    }
+
+    pub fn display_title(&self, index: usize) -> String {
+        let base = if let Some(title) = self.title.as_deref().filter(|t| !t.trim().is_empty()) {
+            title.to_owned()
+        } else {
+            let session = self.root.first();
+            if session.name.starts_with("shell-") {
+                format!("Shell {}", index + 1)
+            } else {
+                session.name.clone()
+            }
+        };
+        let mut leaves = Vec::new();
+        self.root.collect(&mut leaves);
+        let has_local = leaves.iter().any(|s| s.host.is_none());
+        let remote_hosts: BTreeSet<&str> =
+            leaves.iter().filter_map(|s| s.host.as_deref()).collect();
+        let suffix = match (has_local, remote_hosts.len()) {
+            (true, 0) => "",
+            (false, 1) => " · SSH",
+            _ => " · Mixed",
+        };
+        if self.zoomed.is_some() {
+            format!("{base}{suffix} [Z]")
+        } else {
+            format!("{base}{suffix}")
+        }
+    }
+
+    pub fn toggle_zoom(&mut self, current: &Session) -> bool {
+        if self.root.count() <= 1 || !self.root.contains(current) {
+            self.zoomed = None;
+            return false;
+        }
+        if self.zoomed.as_ref() == Some(current) {
+            self.zoomed = None;
+            false
+        } else {
+            self.zoomed = Some(current.clone());
+            true
+        }
+    }
+
+    fn validate(&self, seen: &mut BTreeSet<Session>) -> io::Result<()> {
+        if let Some(title) = &self.title
+            && (title.len() > 64 || title.chars().any(char::is_control))
+        {
+            return Err(invalid("invalid tab title"));
+        }
+        self.root.validate(0, seen)?;
+        if let Some(zoomed) = &self.zoomed
+            && !self.root.contains(zoomed)
+        {
+            return Err(invalid("zoomed session missing from tab"));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Geometry {
     pub size: [f32; 2],
     pub position: Option<[f32; 2]>,
@@ -154,7 +461,9 @@ pub struct Window {
     pub id: u64,
     pub geometry: Geometry,
     pub active: usize,
-    pub tabs: Vec<Pane>,
+    pub tabs: Vec<Tab>,
+    #[serde(default = "default_true")]
+    pub sidebar_visible: bool,
 }
 
 impl Window {
@@ -164,23 +473,95 @@ impl Window {
             geometry: Geometry::default(),
             active: 0,
             tabs: Vec::new(),
+            sidebar_visible: true,
         }
+    }
+
+    pub fn active_tab_mut(&mut self) -> Option<&mut Tab> {
+        self.tabs.get_mut(self.active)
     }
 
     pub fn add(&mut self, session: Session) {
         self.active = self.tabs.len();
-        self.tabs.push(Pane::Terminal(session));
+        self.tabs.push(Tab::new(session));
     }
 
     pub fn detach(&mut self, session: &Session) {
         if let Some(tab) = self.tabs.get_mut(self.active) {
-            if matches!(tab, Pane::Terminal(candidate) if candidate == session) {
+            if matches!(&tab.root, Pane::Terminal(candidate) if candidate == session) {
                 self.tabs.remove(self.active);
                 self.active = self.active.min(self.tabs.len().saturating_sub(1));
             } else {
-                tab.remove(session);
+                if tab.zoomed.as_ref() == Some(session) {
+                    tab.zoomed = None;
+                }
+                tab.root.remove(session);
+                if tab.root.count() <= 1 {
+                    tab.zoomed = None;
+                }
             }
         }
+    }
+
+    pub fn close_active_tab(&mut self) -> Vec<Session> {
+        if self.active >= self.tabs.len() {
+            return Vec::new();
+        }
+        let tab = self.tabs.remove(self.active);
+        self.active = self.active.min(self.tabs.len().saturating_sub(1));
+        let mut sessions = Vec::new();
+        tab.root.collect(&mut sessions);
+        sessions.into_iter().cloned().collect()
+    }
+
+    pub fn select_tab(&mut self, index: usize) -> bool {
+        if index < self.tabs.len() {
+            self.active = index;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn next_tab(&mut self) {
+        if !self.tabs.is_empty() {
+            self.active = (self.active + 1) % self.tabs.len();
+        }
+    }
+
+    pub fn previous_tab(&mut self) {
+        if !self.tabs.is_empty() {
+            self.active = (self.active + self.tabs.len() - 1) % self.tabs.len();
+        }
+    }
+
+    pub fn rename_active_tab(&mut self, title: Option<String>) {
+        if let Some(tab) = self.tabs.get_mut(self.active) {
+            tab.title = title.and_then(|t| {
+                let trimmed = t.trim();
+                (!trimmed.is_empty()).then(|| trimmed.to_owned())
+            });
+        }
+    }
+
+    pub fn move_pane_to_new_tab(&mut self, session: &Session) -> bool {
+        let Some(tab) = self.tabs.get_mut(self.active) else {
+            return false;
+        };
+        if tab.root.count() <= 1 || !tab.root.contains(session) {
+            return false;
+        }
+        if tab.zoomed.as_ref() == Some(session) {
+            tab.zoomed = None;
+        }
+        if !tab.root.remove(session) {
+            return false;
+        }
+        if tab.root.count() <= 1 {
+            tab.zoomed = None;
+        }
+        self.add(session.clone());
+        true
     }
 }
 
@@ -193,7 +574,7 @@ pub struct Desktop {
 impl Default for Desktop {
     fn default() -> Self {
         Self {
-            version: 1,
+            version: DESKTOP_VERSION,
             windows: vec![Window::new(0)],
         }
     }
@@ -201,11 +582,24 @@ impl Default for Desktop {
 
 impl Desktop {
     pub fn load(paths: &Paths) -> io::Result<Option<Self>> {
-        let desktop = storage::read::<Self>(&paths.desktop_file())?;
-        if let Some(desktop) = &desktop {
-            desktop.validate()?;
+        let Some(mut value) = storage::read::<Value>(&paths.desktop_file())? else {
+            return Ok(None);
+        };
+        let object = value
+            .as_object_mut()
+            .ok_or_else(|| invalid("desktop state must be a JSON object"))?;
+        let version = object
+            .get("version")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| invalid("invalid desktop state version"))?;
+        if version == 1 {
+            migrate_desktop_v1(object)?;
+        } else if version != u64::from(DESKTOP_VERSION) {
+            return Err(invalid("unsupported desktop state version"));
         }
-        Ok(desktop)
+        let desktop: Self = serde_json::from_value(value)?;
+        desktop.validate()?;
+        Ok(Some(desktop))
     }
 
     pub fn save(&self, paths: &Paths) -> io::Result<()> {
@@ -215,14 +609,14 @@ impl Desktop {
 
     pub fn sessions(&self) -> Vec<&Session> {
         let mut output = Vec::new();
-        for pane in self.windows.iter().flat_map(|window| &window.tabs) {
-            pane.collect(&mut output);
+        for tab in self.windows.iter().flat_map(|window| &window.tabs) {
+            tab.root.collect(&mut output);
         }
         output
     }
 
     fn validate(&self) -> io::Result<()> {
-        if self.version != 1
+        if self.version != DESKTOP_VERSION
             || self.windows.is_empty()
             || self.windows.len() > MAX_WINDOWS
             || self.windows[0].id != 0
@@ -248,11 +642,37 @@ impl Desktop {
                 return Err(invalid("invalid window geometry or active tab"));
             }
             for tab in &window.tabs {
-                tab.validate(0, &mut panes)?;
+                tab.validate(&mut panes)?;
             }
         }
         Ok(())
     }
+}
+
+fn migrate_desktop_v1(object: &mut serde_json::Map<String, Value>) -> io::Result<()> {
+    let windows = object
+        .get_mut("windows")
+        .and_then(Value::as_array_mut)
+        .ok_or_else(|| invalid("invalid version 1 desktop windows"))?;
+    for window in windows {
+        let win = window
+            .as_object_mut()
+            .ok_or_else(|| invalid("invalid version 1 desktop window"))?;
+        win.entry("sidebar_visible".to_owned())
+            .or_insert(Value::Bool(true));
+        if let Some(tabs) = win.get_mut("tabs").and_then(Value::as_array_mut) {
+            for tab in tabs.iter_mut() {
+                let pane = std::mem::replace(tab, Value::Null);
+                *tab = serde_json::json!({
+                    "title": null,
+                    "root": pane,
+                    "zoomed": null
+                });
+            }
+        }
+    }
+    object.insert("version".into(), DESKTOP_VERSION.into());
+    Ok(())
 }
 
 pub fn new_session(host: Option<String>, serial: u64) -> Session {
@@ -277,6 +697,13 @@ mod tests {
         storage::tests::Temp,
     };
 
+    fn sess(name: &str) -> Session {
+        Session {
+            name: name.into(),
+            host: None,
+        }
+    }
+
     #[test]
     fn toolbar_changes_preserve_split_and_attachment_identity() {
         let temp = Temp::new();
@@ -285,7 +712,16 @@ mod tests {
         let local = new_session(None, 1);
         let remote = new_session(Some("workstation".into()), 2);
         desktop.windows[0].add(local.clone());
-        assert!(desktop.windows[0].tabs[0].split(&local, remote.clone(), Axis::Horizontal));
+        assert!(
+            desktop.windows[0].tabs[0]
+                .root
+                .split(&local, remote.clone(), Axis::Horizontal)
+        );
+        assert!(
+            desktop.windows[0].tabs[0]
+                .display_title(0)
+                .contains("Mixed")
+        );
         desktop.save(&paths).unwrap();
         let mut config = Config::default();
         for toolbar in [
@@ -301,5 +737,94 @@ mod tests {
         }
         desktop.windows[0].detach(&local);
         assert_eq!(desktop.sessions(), vec![&remote]);
+    }
+
+    #[test]
+    fn pane_focus_move_balance_zoom_and_move_to_new_tab() {
+        let mut win = Window::new(0);
+        let a = sess("a");
+        let b = sess("b");
+        let c = sess("c");
+        win.add(a.clone());
+        assert!(win.tabs[0].root.split(&a, b.clone(), Axis::Horizontal));
+        assert!(win.tabs[0].root.split(&b, c.clone(), Axis::Horizontal));
+
+        // 3 horizontal panes: balance should yield ~1/3, 1/3, 1/3.
+        win.tabs[0].root.balance();
+        let mut rects = Vec::new();
+        win.tabs[0].root.rects(Bounds::UNIT, &mut rects);
+        for (_, r) in &rects {
+            assert!((r.w - 1.0 / 3.0).abs() < 0.02, "unbalanced width: {}", r.w);
+        }
+
+        // Directional navigation and focus_next/go_to.
+        assert_eq!(
+            win.tabs[0].root.neighbor(&a, Direction::Right),
+            Some(b.clone())
+        );
+        assert_eq!(
+            win.tabs[0].root.neighbor(&b, Direction::Left),
+            Some(a.clone())
+        );
+        assert_eq!(
+            win.tabs[0].root.neighbor(&b, Direction::Right),
+            Some(c.clone())
+        );
+        assert_eq!(win.tabs[0].root.neighbor(&a, Direction::Left), None);
+        assert_eq!(win.tabs[0].root.focus_next(&c), Some(a.clone()));
+        assert_eq!(win.tabs[0].root.go_to(2), Some(b.clone()));
+
+        // Move swaps panes directionally.
+        assert_eq!(
+            win.tabs[0].root.move_direction(&a, Direction::Right),
+            Some(b.clone())
+        );
+        assert_eq!(win.tabs[0].root.go_to(1), Some(b.clone()));
+        assert_eq!(win.tabs[0].root.go_to(2), Some(a.clone()));
+
+        // Zoom toggle and move_pane_to_new_tab.
+        assert!(win.tabs[0].toggle_zoom(&a));
+        assert_eq!(win.tabs[0].zoomed, Some(a.clone()));
+        assert!(win.move_pane_to_new_tab(&a));
+        assert_eq!(win.tabs.len(), 2);
+        assert_eq!(win.active, 1);
+        assert_eq!(win.tabs[0].zoomed, None);
+
+        // Rename, tab navigation, and close_active_tab.
+        win.rename_active_tab(Some("logs".into()));
+        assert_eq!(win.tabs[1].display_title(1), "logs");
+        win.previous_tab();
+        assert_eq!(win.active, 0);
+        win.next_tab();
+        assert_eq!(win.active, 1);
+        let closed = win.close_active_tab();
+        assert_eq!(closed, vec![a]);
+        assert_eq!(win.tabs.len(), 1);
+    }
+
+    #[test]
+    fn migrates_v1_desktop_state_losslessly() {
+        let temp = Temp::new();
+        let paths = temp.paths();
+        storage::write(
+            &paths.desktop_file(),
+            &serde_json::json!({
+                "version": 1,
+                "windows": [{
+                    "id": 0,
+                    "geometry": { "size": [1000.0, 700.0], "position": null, "maximized": false },
+                    "active": 0,
+                    "tabs": [
+                        { "terminal": { "name": "dev", "host": null } }
+                    ]
+                }]
+            }),
+        )
+        .unwrap();
+        let loaded = Desktop::load(&paths).unwrap().unwrap();
+        assert_eq!(loaded.version, DESKTOP_VERSION);
+        assert_eq!(loaded.windows[0].tabs.len(), 1);
+        assert_eq!(loaded.windows[0].tabs[0].root.first().name, "dev");
+        assert!(loaded.windows[0].sidebar_visible);
     }
 }
