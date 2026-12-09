@@ -37,10 +37,17 @@ starts with a Snapshot. Its sequence is local to the attachment and starts at
 zero. Updates and replacement snapshots advance it by one. On a gap or
 disconnect, open a fresh connection and Attach for an independent snapshot.
 The client continues with Input, Resize or Detach. Detach receives Ok and ends
-the connection. A shell exit may send Exit after any final updates.
+the connection when it completes before the session exits. A shell exit may
+send Exit after any final display frames. A successful Kill acknowledges that
+the corresponding shell leader has been reaped and the session name released.
+A New operation already spawning a shell can complete after its requester
+disconnects.
 
 Requests are capped at 4097 bytes and responses at 4 MiB including the tag.
-The server closes a stalled writer or an attachment that falls behind the
-bounded output queue. Each replacement frame resets display attributes, cursor
-and supported input modes before redrawing. Display streams are generated from
-server-owned state. PTY bytes are never forwarded directly.
+The receiver checks the length and tag before allocating the body. The daemon
+gives Hello and the first request up to five seconds each. It allows idle
+attachments and applies a five-second completion deadline once it starts reading
+a frame. It closes a stalled writer or an attachment whose output queue fills.
+Such a close can interrupt a frame in flight. Each replacement frame resets
+display attributes, cursor and supported input modes before redrawing. Display
+streams are generated from the server-owned terminal state.
