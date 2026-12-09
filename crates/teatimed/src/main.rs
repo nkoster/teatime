@@ -1,35 +1,90 @@
-use std::{env, io, path::PathBuf, process::ExitCode};
+use std::{env, io, os::fd::AsFd, path::PathBuf, process::ExitCode};
 
-use teatime_unix::default_socket;
+use teatime_unix::{default_socket, is_terminal};
 
-const USAGE: &str = "Usage: teatimed [--foreground] [--socket PATH]";
+const USAGE: &str =
+    "Usage: teatimed [--foreground] [--socket PATH] [--color auto|always|never] [-v|--verbose]
+
+Options:
+  --foreground              Run the daemon in the foreground (default)
+  --socket PATH             Unix socket path
+  --color WHEN              Colorize logs: auto, always, never (default: auto)
+  -v, --verbose             Increase diagnostic verbosity (repeatable)
+  -h, --help                Show this help";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Color {
+    Auto,
+    Always,
+    Never,
+}
+
+impl Color {
+    fn parse(value: &str) -> io::Result<Self> {
+        match value {
+            "auto" => Ok(Self::Auto),
+            "always" => Ok(Self::Always),
+            "never" => Ok(Self::Never),
+            _ => Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "--color expects auto, always or never",
+            )),
+        }
+    }
+
+    fn ansi_stderr(self) -> bool {
+        match self {
+            Self::Always => true,
+            Self::Never => false,
+            Self::Auto => env::var_os("NO_COLOR").is_none() && is_terminal(io::stderr().as_fd()),
+        }
+    }
+}
+
+struct Options {
+    socket: PathBuf,
+    color: Color,
+    verbose: u8,
+}
 
 #[tokio::main(worker_threads = 2)]
 async fn main() -> ExitCode {
-    let socket = match arguments() {
-        Ok(Some(path)) => path,
+    let options = match arguments() {
+        Ok(Some(options)) => options,
         Ok(None) => return ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("teatimed: {error}\n{USAGE}");
             return ExitCode::from(2);
         }
     };
+    let level = match options.verbose {
+        0 => tracing::Level::INFO,
+        1 => tracing::Level::DEBUG,
+        _ => tracing::Level::TRACE,
+    };
+    let ansi = options.color.ansi_stderr();
     tracing_subscriber::fmt()
         .with_writer(io::stderr)
         .with_ansi(false)
+        .with_max_level(level)
         .init();
-    match teatimed::serve(&socket).await {
+    match teatimed::serve(&options.socket).await {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            tracing::error!(socket = %socket.display(), %error, "daemon failed");
+            tracing::error!(socket = %options.socket.display(), %error, "daemon failed");
+            if ansi {
+                eprintln!("\x1b[31mteatimed:\x1b[0m {error}");
+            }
             ExitCode::FAILURE
         }
     }
 }
 
-fn arguments() -> io::Result<Option<PathBuf>> {
+fn arguments() -> io::Result<Option<Options>> {
     let mut args = env::args_os().skip(1);
     let mut socket = default_socket();
+    let mut color = Color::Auto;
+    let mut verbose = 0u8;
     while let Some(arg) = args.next() {
         match arg.to_str() {
             Some("--foreground") => {}
@@ -37,6 +92,35 @@ fn arguments() -> io::Result<Option<PathBuf>> {
                 socket = args.next().map(PathBuf::from).ok_or_else(|| {
                     io::Error::new(io::ErrorKind::InvalidInput, "--socket requires a path")
                 })?;
+            }
+            Some(flag) if flag.starts_with("--socket=") => {
+                let value = &flag["--socket=".len()..];
+                if value.is_empty() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "--socket requires a path",
+                    ));
+                }
+                socket = PathBuf::from(value);
+            }
+            Some("--color") => {
+                let value = args
+                    .next()
+                    .and_then(|v| v.into_string().ok())
+                    .ok_or_else(|| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            "--color requires auto, always or never",
+                        )
+                    })?;
+                color = Color::parse(&value)?;
+            }
+            Some(flag) if flag.starts_with("--color=") => {
+                color = Color::parse(&flag["--color=".len()..])?;
+            }
+            Some("--verbose") => verbose = verbose.saturating_add(1),
+            Some(flag) if flag.starts_with("-v") && flag[1..].bytes().all(|b| b == b'v') => {
+                verbose = verbose.saturating_add(u8::try_from(flag.len() - 1).unwrap_or(u8::MAX));
             }
             Some("--help" | "-h") => {
                 println!("{USAGE}");
@@ -50,5 +134,9 @@ fn arguments() -> io::Result<Option<PathBuf>> {
             }
         }
     }
-    Ok(Some(socket))
+    Ok(Some(Options {
+        socket,
+        color,
+        verbose,
+    }))
 }
