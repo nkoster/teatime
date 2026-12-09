@@ -21,7 +21,7 @@ use tokio::{
         unix::{OwnedReadHalf, OwnedWriteHalf},
     },
     signal::unix::{Signal, SignalKind, signal},
-    time::timeout,
+    time::{Instant, timeout, timeout_at},
 };
 
 use tty::Tty;
@@ -159,22 +159,36 @@ async fn run(path: PathBuf, command: Command) -> io::Result<u8> {
     }
 }
 
-struct Signals {
-    resize: Signal,
-    interrupt: Signal,
-    terminate: Signal,
-    hangup: Signal,
-}
-
 async fn attach(mut client: Client, name: Name) -> io::Result<u8> {
     let mut tty = Tty::open()?;
     let size = tty.size()?;
-    let signals = Signals {
-        resize: signal(SignalKind::window_change())?,
-        interrupt: signal(SignalKind::interrupt())?,
-        terminate: signal(SignalKind::terminate())?,
-        hangup: signal(SignalKind::hangup())?,
+    let resize = signal(SignalKind::window_change())?;
+    let mut interrupt = signal(SignalKind::interrupt())?;
+    let mut terminate = signal(SignalKind::terminate())?;
+    let mut hangup = signal(SignalKind::hangup())?;
+    let mut quit = signal(SignalKind::quit())?;
+    let result = tokio::select! {
+        biased;
+        _ = interrupt.recv() => Ok(130),
+        _ = terminate.recv() => Ok(143),
+        _ = hangup.recv() => Ok(129),
+        _ = quit.recv() => Ok(131),
+        result = start_attachment(&mut client, &mut tty, name, size, resize) => result,
     };
+    drop(client);
+    let restored = timeout(Duration::from_secs(1), tty.leave()).await;
+    let status = result?;
+    restored??;
+    Ok(status)
+}
+
+async fn start_attachment(
+    client: &mut Client,
+    tty: &mut Tty,
+    name: Name,
+    size: Size,
+    resize: Signal,
+) -> io::Result<u8> {
     client.send(Message::Attach { name, size }).await?;
     let Message::Snapshot {
         seq: 0,
@@ -189,12 +203,7 @@ async fn attach(mut client: Client, name: Name) -> io::Result<u8> {
     }
 
     timeout(IO_TIMEOUT, tty.enter()).await??;
-    let result = present(&mut client, &tty, size, ansi, signals).await;
-    drop(client);
-    let restored = timeout(Duration::from_secs(1), tty.leave()).await;
-    let status = result?;
-    restored??;
-    Ok(status)
+    present(client, tty, size, ansi, resize).await
 }
 
 async fn present(
@@ -202,19 +211,17 @@ async fn present(
     tty: &Tty,
     mut size: Size,
     initial: String,
-    mut signals: Signals,
+    mut resize: Signal,
 ) -> io::Result<u8> {
     timeout(IO_TIMEOUT, tty.file.write_all(initial.as_bytes())).await??;
     let mut seq = 0u64;
     let mut visible = true;
-    let mut detaching = false;
+    let mut response_deadline = None;
+    let mut detach_deadline = None;
     let mut buffer = [0; MAX_INPUT];
     loop {
         tokio::select! {
-            _ = signals.interrupt.recv() => return Ok(130),
-            _ = signals.terminate.recv() => return Ok(143),
-            _ = signals.hangup.recv() => return Ok(129),
-            _ = signals.resize.recv(), if !detaching => {
+            _ = resize.recv(), if detach_deadline.is_none() => {
                 let latest = tty.size()?;
                 if latest != size {
                     size = latest;
@@ -222,7 +229,7 @@ async fn present(
                     client.send(Message::Resize(size)).await?;
                 }
             }
-            result = tty.file.read(&mut buffer), if !detaching => {
+            result = tty.file.read(&mut buffer), if detach_deadline.is_none() => {
                 let count = result?;
                 let key = buffer[..count].iter().position(|byte| *byte == DETACH_KEY);
                 let input = &buffer[..key.unwrap_or(count)];
@@ -231,30 +238,34 @@ async fn present(
                 }
                 if key.is_some() || count == 0 {
                     client.send(Message::Detach).await?;
-                    detaching = true;
+                    detach_deadline = Some(Instant::now() + IO_TIMEOUT);
                 }
             }
             message = async {
-                if detaching {
-                    client.receive().await
-                } else {
-                    client.reader.read().await.and_then(require_response)
+                if response_deadline.is_none() && detach_deadline.is_none() && !client.reader.start().await? {
+                    return require_response(None);
                 }
+                let end = detach_deadline.unwrap_or_else(|| {
+                    *response_deadline.get_or_insert_with(|| Instant::now() + IO_TIMEOUT)
+                });
+                timeout_at(end, client.reader.read()).await?.and_then(require_response)
             } => match message? {
+                Message::Ok if detach_deadline.is_some() => return Ok(0),
                 Message::Snapshot { seq: next, size: drawn, ansi } if seq.checked_add(1) == Some(next) => {
+                    response_deadline = None;
                     seq = next;
                     visible = size == drawn;
-                    if visible {
+                    if visible && detach_deadline.is_none() {
                         timeout(IO_TIMEOUT, tty.file.write_all(ansi.as_bytes())).await??;
                     }
                 }
                 Message::Update { seq: next, ansi } if seq.checked_add(1) == Some(next) => {
+                    response_deadline = None;
                     seq = next;
-                    if visible {
+                    if visible && detach_deadline.is_none() {
                         timeout(IO_TIMEOUT, tty.file.write_all(ansi.as_bytes())).await??;
                     }
                 }
-                Message::Ok if detaching => return Ok(0),
                 Message::Exit(status) => return Ok(u8::try_from(status).unwrap_or(1)),
                 _ => return Err(invalid("unexpected display frame; reattach for a fresh snapshot")),
             }
