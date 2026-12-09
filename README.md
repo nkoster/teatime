@@ -19,7 +19,10 @@ target/debug/teatime
 The first-run wizard configures appearance, terminal themes and toolbar
 placement. On launch Teatime discovers or starts the local server. Close the
 app and reopen it to resume the saved layout and shell sessions. Open Settings
-from the toolbar, with **Ctrl+,**, or with `teatime config`.
+from the toolbar, with **Ctrl+,**, or with `teatime config`. Use the collapsible
+**Sidebar** (`Ctrl+Shift+B` or `Prefix S`) to browse local and remote hosts,
+right-click panes or tabs for context actions, or run `teatime config bindings`
+to inspect all active keybindings and prefix sequences (default prefix `Ctrl+B`).
 
 The CLI can also run and manage the same daemon:
 
