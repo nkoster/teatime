@@ -1,0 +1,721 @@
+use std::{env, ffi::OsString, io, os::fd::AsFd, path::PathBuf, time::Duration};
+
+use teatime_protocol::{Name, invalid};
+use teatime_unix::is_terminal;
+
+use crate::client::IO_TIMEOUT;
+
+const MIN_TIMEOUT: Duration = Duration::from_millis(100);
+const MAX_TIMEOUT: Duration = Duration::from_secs(300);
+const DEFAULT_LOG_LINES: usize = 100;
+const MAX_LOG_LINES: usize = 10_000;
+
+pub const MAIN_USAGE: &str = "Usage: teatime [OPTIONS] [COMMAND]
+
+Commands:
+  gui                       Open the native application (default)
+  server [SUBCOMMAND]       Manage or run the headless session daemon
+  new NAME                  Create a persistent shell
+  list                      List sessions and shell PIDs
+  attach [TARGET]           Attach to a session (NAME or HOST/NAME)
+  connect HOST [SESSION]    Connect to a remote host and attach or create a shell
+  kill TARGET               End and reap a session (NAME or HOST/NAME)
+  config [SUBCOMMAND]       Open settings or manage versioned configuration
+  proxy                     Relay wire frames over stdio to the local daemon
+
+Global options:
+  -S, --server TARGET       Target server by label, socket path, unix:// or ssh://
+  --socket PATH             Local Unix socket path (alias for -S PATH)
+  --autostart[=BOOL]        Start a missing local server automatically
+  --no-autostart            Do not start a missing local server automatically
+  --timeout DURATION        Connection/request timeout (e.g. 5s, 500ms; default: 8s)
+  --color WHEN              Colorize output: auto, always, never (default: auto)
+  -v, --verbose             Increase diagnostic verbosity (repeatable)
+  --json                    Emit machine-readable JSON where supported
+  -h, --help                Show help for teatime or a subcommand
+
+Press Ctrl-] inside a TTY attachment to detach.";
+
+pub const SERVER_USAGE: &str = "Usage: teatime server [SUBCOMMAND] [OPTIONS]
+
+Subcommands:
+  run                       Run the headless daemon in the foreground (default)
+  start                     Start a persistent background daemon
+  stop                      Stop a running daemon gracefully
+  status                    Show daemon liveness, PID, uptime and counts (exit 3 if stopped)
+  logs [-n N] [-f]          Read or follow detached server logs
+  install [--no-enable]     Install OS user service to start at login/boot
+  uninstall [--no-disable]  Remove OS user service
+
+Run `teatime server <SUBCOMMAND> --help` for subcommand details.";
+
+const SERVER_RUN_USAGE: &str =
+    "Usage: teatime server run [--socket PATH | -S PATH] [-v] [--color WHEN]
+
+Run the headless Teatime session daemon in the foreground.";
+
+const SERVER_START_USAGE: &str =
+    "Usage: teatime server start [--socket PATH | -S PATH] [--timeout DURATION] [--json]
+
+Start a detached local Teatime daemon if one is not already listening.";
+
+const SERVER_STOP_USAGE: &str =
+    "Usage: teatime server stop [-S TARGET] [--timeout DURATION] [--json]
+
+Request graceful shutdown of the targeted Teatime daemon and wait for completion.";
+
+const SERVER_STATUS_USAGE: &str =
+    "Usage: teatime server status [-S TARGET] [--timeout DURATION] [--json]
+
+Query daemon status (PID, uptime, sessions, connections).
+Exits 0 when running and 3 when stopped.";
+
+const SERVER_LOGS_USAGE: &str = "Usage: teatime server logs [-n|--lines N] [-f|--follow]
+
+Print recent detached server logs from $XDG_STATE_HOME/teatime/logs/server.log.
+  -n, --lines N             Number of trailing lines to print (1–10000, default: 100)
+  -f, --follow              Stream appended log lines until interrupted";
+
+const SERVER_INSTALL_USAGE: &str =
+    "Usage: teatime server install [--socket PATH] [--no-enable] [--json]
+
+Install a user-level OS service (systemd --user on Linux, LaunchAgent on macOS).
+  --no-enable               Write the service definition without enabling/starting it";
+
+const SERVER_UNINSTALL_USAGE: &str = "Usage: teatime server uninstall [--no-disable] [--json]
+
+Remove the user-level OS service definition.
+  --no-disable              Remove the service definition without calling systemctl/launchctl";
+
+const GUI_USAGE: &str = "Usage: teatime gui [--socket PATH]
+
+Open the native graphical Teatime desktop application.";
+
+const NEW_USAGE: &str =
+    "Usage: teatime new NAME [-S TARGET] [--autostart | --no-autostart] [--timeout DURATION]
+
+Create a new persistent named shell session on the targeted server.";
+
+const LIST_USAGE: &str =
+    "Usage: teatime list [-S TARGET] [--autostart | --no-autostart] [--timeout DURATION] [--json]
+
+List active sessions and shell PIDs on the targeted server.";
+
+const ATTACH_USAGE: &str = "Usage: teatime attach [NAME | HOST/NAME] [-S TARGET] [--autostart | --no-autostart] [--timeout DURATION]
+
+Attach the current controlling terminal to a session.
+Press Ctrl-] while attached to detach without terminating the shell.";
+
+const CONNECT_USAGE: &str = "Usage: teatime connect HOST [SESSION] [--timeout DURATION]
+
+Connect to a remote OpenSSH host (or configured remote label) and attach to SESSION.
+If SESSION is omitted: attaches to the sole session, creates `main` when none exist,
+or reports existing session names when multiple sessions are running.";
+
+const KILL_USAGE: &str = "Usage: teatime kill <NAME | HOST/NAME> [-S TARGET] [--timeout DURATION]
+
+Terminate and reap a session and release its name.";
+
+const PROXY_USAGE: &str =
+    "Usage: teatime proxy [--socket PATH] [--autostart | --no-autostart] [--timeout DURATION]
+
+Bridge Teatime wire frames over stdin/stdout to the local daemon (used by OpenSSH transport).";
+
+const CONFIG_USAGE: &str = "Usage: teatime config [SUBCOMMAND] [--json]
+
+Subcommands:
+  (none)                    Open graphical settings
+  show                      Print the effective configuration as JSON
+  validate                  Validate the current configuration file
+  paths                     Show XDG configuration, state, cache and runtime paths
+  set KEY JSON              Update a setting, e.g. appearance.toolbar '\"left\"'
+  import-theme FILE         Import a Teatime JSON theme
+  export-theme NAME FILE    Export a named theme to JSON";
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ColorMode {
+    #[default]
+    Auto,
+    Always,
+    Never,
+}
+
+impl ColorMode {
+    pub fn parse(value: &str) -> io::Result<Self> {
+        match value {
+            "auto" => Ok(Self::Auto),
+            "always" => Ok(Self::Always),
+            "never" => Ok(Self::Never),
+            _ => Err(invalid("--color expects auto, always or never")),
+        }
+    }
+
+    pub fn ansi_stderr(self) -> bool {
+        match self {
+            Self::Always => true,
+            Self::Never => false,
+            Self::Auto => env::var_os("NO_COLOR").is_none() && is_terminal(io::stderr().as_fd()),
+        }
+    }
+
+    pub fn ansi_stdout(self) -> bool {
+        match self {
+            Self::Always => true,
+            Self::Never => false,
+            Self::Auto => env::var_os("NO_COLOR").is_none() && is_terminal(io::stdout().as_fd()),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ServerSpec {
+    Socket(PathBuf),
+    Server(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GlobalOptions {
+    pub server: Option<ServerSpec>,
+    pub autostart: Option<bool>,
+    pub timeout: Duration,
+    pub color: ColorMode,
+    pub verbose: u8,
+    pub json: bool,
+}
+
+impl Default for GlobalOptions {
+    fn default() -> Self {
+        Self {
+            server: None,
+            autostart: None,
+            timeout: IO_TIMEOUT,
+            color: ColorMode::Auto,
+            verbose: 0,
+            json: false,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ServerCommand {
+    Run,
+    Start,
+    Stop,
+    Status,
+    Logs { lines: usize, follow: bool },
+    Install { enable: bool },
+    Uninstall { disable: bool },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SessionTarget {
+    Name(Name),
+    Scoped { server: String, name: Name },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Command {
+    Gui,
+    Server(ServerCommand),
+    Config(Vec<String>),
+    New(Name),
+    List,
+    Attach(Option<SessionTarget>),
+    Connect {
+        server: String,
+        session: Option<Name>,
+    },
+    Kill(SessionTarget),
+    Proxy,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum ParseOutcome {
+    Run(GlobalOptions, Command),
+    Help(&'static str),
+}
+
+pub fn parse_env() -> io::Result<ParseOutcome> {
+    parse(env::args_os().skip(1))
+}
+
+pub fn parse(args: impl IntoIterator<Item = OsString>) -> io::Result<ParseOutcome> {
+    let mut options = GlobalOptions::default();
+    let mut positionals: Vec<OsString> = Vec::new();
+    let mut iter = args.into_iter().peekable();
+    let mut help = false;
+    let mut after_double_dash = false;
+
+    // Extract global options flexibly anywhere on the command line, while keeping
+    // subcommand-specific flags (like -n/-f/--lines/--follow/--no-enable/--no-disable)
+    // in `positionals` for the relevant subcommand parser.
+    while let Some(arg) = iter.next() {
+        if after_double_dash {
+            positionals.push(arg);
+            continue;
+        }
+        let Some(text) = arg.to_str() else {
+            positionals.push(arg);
+            continue;
+        };
+        // Once inside `config set <key> <json>`, keep the JSON argument verbatim so
+        // values like `-1` or `"-S"` are never misinterpreted as flags.
+        if positionals.first().and_then(|s| s.to_str()) == Some("config")
+            && positionals.get(1).and_then(|s| s.to_str()) == Some("set")
+            && positionals.len() >= 3
+        {
+            positionals.push(arg);
+            continue;
+        }
+        match text {
+            "--" => after_double_dash = true,
+            "-h" | "--help" => help = true,
+            "--json" => options.json = true,
+            "--autostart" => options.autostart = Some(true),
+            "--no-autostart" => options.autostart = Some(false),
+            flag if flag.starts_with("--autostart=") => {
+                options.autostart = Some(parse_bool(&flag["--autostart=".len()..])?);
+            }
+            "--socket" => {
+                let value = iter
+                    .next()
+                    .ok_or_else(|| invalid("--socket requires a path"))?;
+                set_server(
+                    &mut options.server,
+                    ServerSpec::Socket(PathBuf::from(value)),
+                )?;
+            }
+            flag if flag.starts_with("--socket=") => {
+                let value = &flag["--socket=".len()..];
+                if value.is_empty() {
+                    return Err(invalid("--socket requires a path"));
+                }
+                set_server(
+                    &mut options.server,
+                    ServerSpec::Socket(PathBuf::from(value)),
+                )?;
+            }
+            "-S" | "--server" => {
+                let value = iter
+                    .next()
+                    .and_then(|v| v.into_string().ok())
+                    .filter(|v| !v.is_empty())
+                    .ok_or_else(|| invalid("--server requires a label or address"))?;
+                set_server(&mut options.server, ServerSpec::Server(value))?;
+            }
+            flag if flag.starts_with("--server=") => {
+                let value = &flag["--server=".len()..];
+                if value.is_empty() {
+                    return Err(invalid("--server requires a label or address"));
+                }
+                set_server(&mut options.server, ServerSpec::Server(value.to_owned()))?;
+            }
+            flag if flag.starts_with("-S") && flag.len() > 2 => {
+                let value = flag[2..].strip_prefix('=').unwrap_or(&flag[2..]);
+                if value.is_empty() {
+                    return Err(invalid("-S requires a label or address"));
+                }
+                set_server(&mut options.server, ServerSpec::Server(value.to_owned()))?;
+            }
+            "--timeout" => {
+                let value = iter
+                    .next()
+                    .and_then(|v| v.into_string().ok())
+                    .ok_or_else(|| invalid("--timeout requires a duration"))?;
+                options.timeout = parse_duration(&value)?;
+            }
+            flag if flag.starts_with("--timeout=") => {
+                options.timeout = parse_duration(&flag["--timeout=".len()..])?;
+            }
+            "--color" => {
+                let value = iter
+                    .next()
+                    .and_then(|v| v.into_string().ok())
+                    .ok_or_else(|| invalid("--color requires auto, always or never"))?;
+                options.color = ColorMode::parse(&value)?;
+            }
+            flag if flag.starts_with("--color=") => {
+                options.color = ColorMode::parse(&flag["--color=".len()..])?;
+            }
+            "--verbose" => options.verbose = options.verbose.saturating_add(1),
+            flag if flag.starts_with("-v") && flag[1..].bytes().all(|b| b == b'v') => {
+                let count = u8::try_from(flag.len() - 1).unwrap_or(u8::MAX);
+                options.verbose = options.verbose.saturating_add(count);
+            }
+            _ => positionals.push(arg),
+        }
+    }
+
+    let first = positionals.first().and_then(|s| s.to_str());
+    if help {
+        return Ok(ParseOutcome::Help(help_for(&positionals)));
+    }
+
+    let Some(cmd) = first else {
+        if positionals.is_empty() {
+            return Ok(ParseOutcome::Run(options, Command::Gui));
+        }
+        return Err(invalid("expected a command"));
+    };
+
+    let rest = &positionals[1..];
+    let command = match cmd {
+        "gui" => {
+            expect_empty(rest)?;
+            Command::Gui
+        }
+        "server" => Command::Server(parse_server(rest)?),
+        "new" => {
+            let name = take_one_str(rest, "expected a session name")?.parse()?;
+            Command::New(name)
+        }
+        "list" => {
+            expect_empty(rest)?;
+            Command::List
+        }
+        "attach" => {
+            let target = match rest {
+                [] => None,
+                [arg] => {
+                    Some(parse_session_target(arg.to_str().ok_or_else(|| {
+                        invalid("expected a UTF-8 session target")
+                    })?)?)
+                }
+                _ => return Err(invalid("unexpected arguments")),
+            };
+            Command::Attach(target)
+        }
+        "connect" => match rest {
+            [host] => Command::Connect {
+                server: host
+                    .to_str()
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| invalid("expected a remote host or label"))?
+                    .to_owned(),
+                session: None,
+            },
+            [host, session] => Command::Connect {
+                server: host
+                    .to_str()
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| invalid("expected a remote host or label"))?
+                    .to_owned(),
+                session: Some(
+                    session
+                        .to_str()
+                        .ok_or_else(|| invalid("expected a session name"))?
+                        .parse()?,
+                ),
+            },
+            [] => return Err(invalid("connect requires a remote host or label")),
+            _ => return Err(invalid("unexpected arguments")),
+        },
+        "kill" => {
+            let arg = take_one_str(rest, "expected a session name")?;
+            Command::Kill(parse_session_target(arg)?)
+        }
+        "proxy" => {
+            expect_empty(rest)?;
+            Command::Proxy
+        }
+        "config" => {
+            let args = rest
+                .iter()
+                .map(|arg| {
+                    arg.to_str()
+                        .map(ToOwned::to_owned)
+                        .ok_or_else(|| invalid("expected UTF-8 configuration arguments"))
+                })
+                .collect::<io::Result<Vec<_>>>()?;
+            Command::Config(args)
+        }
+        _ => return Err(invalid("expected a command")),
+    };
+
+    Ok(ParseOutcome::Run(options, command))
+}
+
+fn help_for(positionals: &[OsString]) -> &'static str {
+    match positionals.first().and_then(|s| s.to_str()) {
+        None => MAIN_USAGE,
+        Some("gui") => GUI_USAGE,
+        Some("new") => NEW_USAGE,
+        Some("list") => LIST_USAGE,
+        Some("attach") => ATTACH_USAGE,
+        Some("connect") => CONNECT_USAGE,
+        Some("kill") => KILL_USAGE,
+        Some("proxy") => PROXY_USAGE,
+        Some("config") => CONFIG_USAGE,
+        Some("server") => match positionals.get(1).and_then(|s| s.to_str()) {
+            None => SERVER_USAGE,
+            Some("run") => SERVER_RUN_USAGE,
+            Some("start") => SERVER_START_USAGE,
+            Some("stop") => SERVER_STOP_USAGE,
+            Some("status") => SERVER_STATUS_USAGE,
+            Some("logs") => SERVER_LOGS_USAGE,
+            Some("install") => SERVER_INSTALL_USAGE,
+            Some("uninstall") => SERVER_UNINSTALL_USAGE,
+            Some(_) => SERVER_USAGE,
+        },
+        Some(_) => MAIN_USAGE,
+    }
+}
+
+fn parse_server(args: &[OsString]) -> io::Result<ServerCommand> {
+    let Some(first) = args.first() else {
+        return Ok(ServerCommand::Run);
+    };
+    let rest = &args[1..];
+    match first.to_str() {
+        Some("run") => {
+            expect_empty(rest)?;
+            Ok(ServerCommand::Run)
+        }
+        Some("start") => {
+            expect_empty(rest)?;
+            Ok(ServerCommand::Start)
+        }
+        Some("stop") => {
+            expect_empty(rest)?;
+            Ok(ServerCommand::Stop)
+        }
+        Some("status") => {
+            expect_empty(rest)?;
+            Ok(ServerCommand::Status)
+        }
+        Some("logs") => parse_logs(rest),
+        Some("install") => {
+            let mut enable = true;
+            for arg in rest {
+                match arg.to_str() {
+                    Some("--no-enable") => enable = false,
+                    _ => return Err(invalid("unknown option for `server install`")),
+                }
+            }
+            Ok(ServerCommand::Install { enable })
+        }
+        Some("uninstall") => {
+            let mut disable = true;
+            for arg in rest {
+                match arg.to_str() {
+                    Some("--no-disable" | "--no-enable") => disable = false,
+                    _ => return Err(invalid("unknown option for `server uninstall`")),
+                }
+            }
+            Ok(ServerCommand::Uninstall { disable })
+        }
+        _ => Err(invalid(
+            "unknown server subcommand; expected run, start, stop, status, logs, install or uninstall",
+        )),
+    }
+}
+
+fn parse_logs(args: &[OsString]) -> io::Result<ServerCommand> {
+    let mut lines = DEFAULT_LOG_LINES;
+    let mut follow = false;
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        match arg.to_str() {
+            Some("-f" | "--follow") => follow = true,
+            Some("-n" | "--lines") => {
+                let value = iter
+                    .next()
+                    .and_then(|s| s.to_str())
+                    .ok_or_else(|| invalid("--lines requires a line count"))?;
+                lines = parse_line_count(value)?;
+            }
+            Some(flag) if flag.starts_with("--lines=") => {
+                lines = parse_line_count(&flag["--lines=".len()..])?;
+            }
+            Some(flag) if flag.starts_with("-n") && flag.len() > 2 => {
+                lines = parse_line_count(&flag[2..])?;
+            }
+            _ => return Err(invalid("unknown option for `server logs`")),
+        }
+    }
+    Ok(ServerCommand::Logs { lines, follow })
+}
+
+fn parse_line_count(text: &str) -> io::Result<usize> {
+    let count = text
+        .parse::<usize>()
+        .map_err(|_| invalid("--lines expects an integer between 1 and 10000"))?;
+    if !(1..=MAX_LOG_LINES).contains(&count) {
+        return Err(invalid("--lines expects an integer between 1 and 10000"));
+    }
+    Ok(count)
+}
+
+fn parse_session_target(text: &str) -> io::Result<SessionTarget> {
+    if let Some((server, name)) = text.split_once('/') {
+        if server.is_empty() || name.contains('/') {
+            return Err(invalid(
+                "expected NAME or HOST/NAME (session names cannot contain '/')",
+            ));
+        }
+        Ok(SessionTarget::Scoped {
+            server: server.to_owned(),
+            name: name.parse()?,
+        })
+    } else {
+        Ok(SessionTarget::Name(text.parse()?))
+    }
+}
+
+fn set_server(slot: &mut Option<ServerSpec>, spec: ServerSpec) -> io::Result<()> {
+    if slot.is_some() {
+        return Err(invalid("specify only one of --socket or -S/--server"));
+    }
+    *slot = Some(spec);
+    Ok(())
+}
+
+fn expect_empty(rest: &[OsString]) -> io::Result<()> {
+    if rest.is_empty() {
+        Ok(())
+    } else {
+        Err(invalid("unexpected arguments"))
+    }
+}
+
+fn take_one_str<'a>(rest: &'a [OsString], missing: &str) -> io::Result<&'a str> {
+    match rest {
+        [arg] => arg.to_str().ok_or_else(|| invalid(missing)),
+        [] => Err(invalid(missing)),
+        _ => Err(invalid("unexpected arguments")),
+    }
+}
+
+fn parse_bool(text: &str) -> io::Result<bool> {
+    match text {
+        "true" | "1" | "yes" => Ok(true),
+        "false" | "0" | "no" => Ok(false),
+        _ => Err(invalid("--autostart expects true or false")),
+    }
+}
+
+pub fn parse_duration(text: &str) -> io::Result<Duration> {
+    let text = text.trim();
+    if text.is_empty() {
+        return Err(invalid("--timeout requires a positive duration"));
+    }
+    let duration = if let Some(ms) = text.strip_suffix("ms") {
+        let value = ms
+            .parse::<u64>()
+            .map_err(|_| invalid("invalid millisecond duration"))?;
+        Duration::from_millis(value)
+    } else if let Some(secs) = text.strip_suffix('s') {
+        let value = secs
+            .parse::<u64>()
+            .map_err(|_| invalid("invalid second duration"))?;
+        Duration::from_secs(value)
+    } else if let Some(mins) = text.strip_suffix('m') {
+        let value = mins
+            .parse::<u64>()
+            .map_err(|_| invalid("invalid minute duration"))?;
+        value
+            .checked_mul(60)
+            .map(Duration::from_secs)
+            .ok_or_else(|| invalid("duration overflow"))?
+    } else {
+        let value = text
+            .parse::<u64>()
+            .map_err(|_| invalid("invalid duration; use e.g. 5s, 500ms or 10"))?;
+        Duration::from_secs(value)
+    };
+    if duration < MIN_TIMEOUT || duration > MAX_TIMEOUT {
+        return Err(invalid("--timeout must be between 100ms and 300s"));
+    }
+    Ok(duration)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse_strs(args: &[&str]) -> io::Result<ParseOutcome> {
+        parse(args.iter().map(OsString::from))
+    }
+
+    #[test]
+    fn parses_global_flags_before_and_after_subcommands() {
+        let ParseOutcome::Run(opts, cmd) =
+            parse_strs(&["-vv", "-S", "prod", "list", "--json", "--timeout", "1500ms"]).unwrap()
+        else {
+            panic!("expected Run");
+        };
+        assert_eq!(opts.verbose, 2);
+        assert_eq!(opts.server, Some(ServerSpec::Server("prod".into())));
+        assert_eq!(opts.timeout, Duration::from_millis(1500));
+        assert!(opts.json);
+        assert_eq!(cmd, Command::List);
+
+        let ParseOutcome::Run(opts, cmd) = parse_strs(&[
+            "server",
+            "logs",
+            "-n",
+            "25",
+            "-f",
+            "--no-autostart",
+            "--color=never",
+        ])
+        .unwrap() else {
+            panic!("expected Run");
+        };
+        assert_eq!(opts.autostart, Some(false));
+        assert_eq!(opts.color, ColorMode::Never);
+        assert_eq!(
+            cmd,
+            Command::Server(ServerCommand::Logs {
+                lines: 25,
+                follow: true
+            })
+        );
+    }
+
+    #[test]
+    fn parses_scoped_attach_connect_and_help() {
+        let ParseOutcome::Run(_, cmd) = parse_strs(&["attach", "alice@box/dev"]).unwrap() else {
+            panic!("expected Run");
+        };
+        assert_eq!(
+            cmd,
+            Command::Attach(Some(SessionTarget::Scoped {
+                server: "alice@box".into(),
+                name: "dev".parse().unwrap(),
+            }))
+        );
+
+        let ParseOutcome::Run(_, cmd) = parse_strs(&["connect", "alice@box"]).unwrap() else {
+            panic!("expected Run");
+        };
+        assert_eq!(
+            cmd,
+            Command::Connect {
+                server: "alice@box".into(),
+                session: None,
+            }
+        );
+
+        assert_eq!(
+            parse_strs(&["server", "status", "--help"]).unwrap(),
+            ParseOutcome::Help(SERVER_STATUS_USAGE)
+        );
+        assert_eq!(
+            parse_strs(&["server"]).unwrap(),
+            ParseOutcome::Run(
+                GlobalOptions::default(),
+                Command::Server(ServerCommand::Run)
+            )
+        );
+    }
+
+    #[test]
+    fn rejects_conflicting_server_flags_and_invalid_durations() {
+        assert!(parse_strs(&["--socket", "/tmp/a.sock", "-S", "prod", "list"]).is_err());
+        assert!(parse_strs(&["--timeout", "0s", "list"]).is_err());
+        assert!(parse_strs(&["--timeout", "999s", "list"]).is_err());
+        assert!(parse_strs(&["--color", "purple", "list"]).is_err());
+        assert!(parse_strs(&["server", "logs", "--lines", "0"]).is_err());
+    }
+}
