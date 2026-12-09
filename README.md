@@ -3,23 +3,29 @@
 **Your terminal. Anywhere.**
 
 Teatime is a native Rust terminal emulator and multiplexer built around
-persistent sessions. The local headless foundation consists of `teatimed`, a
-foreground session daemon, and `teatime`, a command-line client. Each named
-session owns a PTY and interactive shell. An attached client can leave and
-reconnect while the daemon and shell continue running.
+persistent sessions. The desktop app arranges named shells into windows,
+tabs and split panes. Each named session has an independent PTY and shell
+managed by the headless daemon.
 
 ## Run locally
 
-Build with stable Rust. In one terminal:
+Build with stable Rust and launch the desktop app:
 
 ```sh
 cargo build --workspace
-target/debug/teatimed --foreground
+target/debug/teatime
 ```
 
-In another terminal:
+The first-run wizard configures appearance, terminal themes and toolbar
+placement. On launch Teatime discovers or starts the local server. Close the
+app and reopen it to resume the saved layout and shell sessions. Open Settings
+from the toolbar, with **Ctrl+,**, or with `teatime config`.
+
+The CLI can also run and manage the same daemon:
 
 ```sh
+target/debug/teatime server
+# In a second terminal
 target/debug/teatime new dev
 target/debug/teatime list
 target/debug/teatime attach dev
@@ -39,13 +45,28 @@ variable. Pass the flag before the command when using `teatime`. The default soc
 path and a private parent directory owned by the account. The daemon creates
 the immediate parent if necessary.
 
-This milestone uses local Unix sockets, one attachment per session and a bounded
-server scrollback. Reattachment redraws the visible screen. Scrollback navigation,
-pane splitting, a graphical client, SSH transport and automatic reconnect are
-future milestones. Sessions live in memory until the shell exits or the daemon
-stops. Linux x86_64 is the current validation baseline. FreeBSD, macOS and
-aarch64 need platform validation. The ANSI projection implements a subset of
-xterm behavior and complex application compatibility needs separate testing.
+The daemon allows one attachment per session. The GUI's **View → History**
+reads up to 128 retained rows from the server. Sessions live until the shell
+exits or the daemon stops. For remote sessions, add an OpenSSH destination in
+Settings. The destination needs `teatime` on its remote PATH and a working
+OpenSSH authentication setup.
+
+On Linux, `make release` installs the binaries under `~/.local/bin`.
+`make install-desktop` installs the launcher and icon under the XDG data
+directory. A headless build is available with
+`cargo build --release -p teatime --no-default-features`. The independent
+`teatimed --foreground` entry point is also available.
+
+`teatime config paths` shows the XDG storage locations. Preferences live in
+`config.json` and desktop layout lives in `desktop.json` under the state
+directory. Automatically started servers log under the state directory's
+`logs` subdirectory. For scripted changes use `teatime config set KEY JSON`.
+Themes are versioned JSON documents supported by the settings window and
+`teatime config import-theme` and `export-theme`.
+
+Linux x86_64 is the current test platform. The ANSI projection implements a
+subset of xterm behavior. Exact fidelity for complex terminal applications and
+additional Unix platforms requires separate validation.
 
 ## Development
 
@@ -54,6 +75,7 @@ cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 cargo build --workspace --release
+cargo check --workspace --all-targets --no-default-features --target x86_64-unknown-linux-musl
 cargo bench -p teatimed --bench terminal
 ```
 
