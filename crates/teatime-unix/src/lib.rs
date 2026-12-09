@@ -17,6 +17,11 @@ pub fn effective_uid() -> u32 {
     unsafe { libc::geteuid() }
 }
 
+pub fn is_terminal(fd: BorrowedFd<'_>) -> bool {
+    // SAFETY: isatty takes a valid open descriptor and accesses no Rust memory.
+    unsafe { libc::isatty(fd.as_raw_fd()) == 1 }
+}
+
 pub fn default_socket() -> PathBuf {
     if let Some(path) = env::var_os("TEATIME_SOCKET") {
         return PathBuf::from(path);
