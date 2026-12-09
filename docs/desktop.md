@@ -1,0 +1,27 @@
+# Native desktop milestone
+
+The current daemon owns shell processes, terminal state and one attachment per
+named session. Keep those guarantees. Use the same negotiation and session
+requests for TTY and GUI clients, with an independent renderer that consumes
+the ANSI projection. Arrange named sessions into graphical tabs and split
+panes. Store window geometry and layouts as client state.
+
+| Increment | Changes | Acceptance criteria |
+| --- | --- | --- |
+| Configuration and entry points | Extend `teatime` with typed XDG storage, configuration commands and server dispatch. | CLI and settings read the same schema. Validation, migration, concurrent writes and atomic replacement have tests. |
+| Native window and terminal | Add optional eframe, a bounded attachment worker and a terminal renderer. | No-argument launch or `gui` opens a native window and can start the daemon. A real shell renders and accepts input. Closing and reattaching preserves the shell. Headless Cargo builds omit the GUI stack. |
+| Appearance and layouts | Add first-run onboarding, settings, themes, clipboard, native viewports and persisted tab/split layouts. | All four toolbar positions preserve the active layout. Live appearance changes keep attachments open. Fixture themes round-trip and invalid themes fail validation. |
+| Desktop integration and verification | Package the launcher and original icon and verify X11 and Wayland separately. | The desktop entry launches `teatime`, headless tests still pass, and the GUI is exercised on each available compositor. |
+
+Use eframe and winit for native windows, input and clipboard with the Glow
+renderer. GTK with the VTE widget was considered. It requires GTK/VTE system
+development libraries and introduces a second full terminal widget around the
+server's ANSI projection. Keep eframe behind the client's `gui` feature and
+use a bounded vt100 presentation model. The daemon has no graphics edge in the
+dependency graph. The client uses raw keyboard events so shell control keys
+and configurable clipboard shortcuts can share the same focus model.
+[eframe native options](https://docs.rs/eframe/0.38.0/eframe/struct.NativeOptions.html)
+
+Follow the [XDG Base Directory Specification](https://specifications.freedesktop.org/basedir/)
+for storage. Configuration and state have independent versions. Paths passed
+via `--socket` or `TEATIME_SOCKET` take precedence over a configured socket.
