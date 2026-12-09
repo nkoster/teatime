@@ -18,18 +18,19 @@ The workspace has four crates. The dependency direction is:
 - `teatime` uses both libraries and owns the local TTY and connection.
 
 A single asynchronous task owns each PTY, child handle, terminal parser and
-attachment. A registry serializes named creation. PTY allocation and process
-spawn run on a blocking worker, with only one spawn in flight so no Teatime
-child can inherit a PTY between its allocation and application of close-on-exec.
+attachment. PTY allocation and shell spawn run on a blocking worker under
+a separate spawn lock. Serialization protects the interval between PTY
+allocation and close-on-exec without blocking lookups, listing or reaping.
+The daemon collects completed session tasks and removes their registry entries.
 Session tasks update state with or without an attachment. The task sends an
 initial snapshot and subsequent terminal-model updates in order over one
 bounded channel. Resize changes the kernel PTY and the model in the same task
-and emits a replacement snapshot. Child exit drains immediately available
-output within a fixed budget. Explicit kill and daemon shutdown signal the
-terminal foreground and shell process groups before reaping the leader.
-Closing the last master also invokes the platform's controlling-terminal hangup
-semantics. Jobs which leave those groups and keep running are outside this
-lifecycle guarantee.
+and emits a replacement snapshot. Child exit drains up to 128 KiB of immediately
+available data. If the slave closes first, the daemon waits briefly for the
+leader's exit status before terminating a leader that's still running. Explicit
+kill and daemon shutdown bypass the command queue, signal the shell group and
+any confirmed foreground group, reap the leader and close the master.
+The portable cleanup limits are described in [ADR 0004](adr/0004-bounded-lifecycle.md).
 
 Phase 1 permits multiple named shells, with one active attachment per shell.
 Future multiplexing will make pane ownership explicit and introduce structured
@@ -40,8 +41,9 @@ the PTY owner. The first implementation is limited to local Unix sockets.
 ## Operational limits
 
 The daemon admits up to 32 simultaneous connections and 16 sessions. Each
-session retains 128 scrollback lines, 32 KiB of pending input and four display
-messages per attachment. A client whose display queue fills reconnects to a
-fresh snapshot. Connection handshake and writes have deadlines. An
-uninterruptible OS operation can postpone shell reaping. The benchmark measures
-terminal parsing and ANSI projection in isolation and excludes socket and UI costs.
+session has 128 scrollback lines, a 16-command mailbox, up to 32 KiB of pending
+PTY input and four queued display messages per attachment, plus a possible
+message in flight. If a display queue fills, the daemon drops the connection
+and keeps processing the PTY. Handshake, writes and completion of started
+frames have deadlines. The benchmark measures terminal parsing and ANSI
+projection and excludes socket and UI costs.
