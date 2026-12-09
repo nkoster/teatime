@@ -10,7 +10,7 @@ use std::{
 
 use teatime_protocol::{
     ANSI_DISPLAY, ErrorCode, FrameReader, HISTORY, Incoming, MAX_INPUT, MAX_REQUEST, MAX_SESSIONS,
-    Message, Name, SessionInfo, Size, VERSION, write_frame,
+    Message, Name, SERVER_CONTROL, SessionInfo, Size, VERSION, write_frame,
 };
 use tokio::{
     io::AsyncWriteExt,
@@ -499,7 +499,7 @@ async fn kill_reaps_shell_and_terminates_foreground_job() {
     let name = "job".parse::<Name>().unwrap();
     let shell = daemon.create(&name).await;
     let (mut display, mut peer) = Display::attach(&daemon, &name, Size::DEFAULT).await;
-    peer.input(b"sh -c 'printf \"foreground-%s\\n\" \"$$\"; exec sleep 30'\r")
+    peer.input(b"sh -c 'printf \"\\nforeground-%s\\n\" \"$$\"; exec sleep 30'\r")
         .await;
     display.until(&mut peer, "foreground-").await;
     let job = timeout(WAIT, async {
@@ -515,7 +515,7 @@ async fn kill_reaps_shell_and_terminates_foreground_job() {
         }
     })
     .await
-    .unwrap();
+    .unwrap_or_else(|_| panic!("missing foreground pid in {:?}", display.contents()));
     assert_ne!(shell, job);
     // VINTR should reach the job's process group rather than the shell or daemon.
     signal(job, 0).unwrap();
@@ -879,6 +879,76 @@ async fn kill_stops_a_live_foreground_job_that_ignores_hangup() {
     })
     .await
     .unwrap();
+}
+
+#[tokio::test]
+async fn negotiated_server_control_reports_status_and_shuts_down_gracefully() {
+    let mut daemon = Daemon::start().await;
+    let name = "lifecycle".parse::<Name>().unwrap();
+    let pid = daemon.create(&name).await;
+    let (_display, _attached) = Display::attach(&daemon, &name, Size::DEFAULT).await;
+
+    // Without SERVER_CONTROL negotiated, both Status and Shutdown are rejected.
+    assert_error(daemon.request(Message::Status).await, ErrorCode::Invalid);
+    assert_error(daemon.request(Message::Shutdown).await, ErrorCode::Invalid);
+
+    // Negotiate SERVER_CONTROL and query Status.
+    let mut control = Peer::open(&daemon.socket).await;
+    control
+        .send(Message::Hello {
+            min: VERSION,
+            max: VERSION,
+            capabilities: ANSI_DISPLAY | SERVER_CONTROL,
+        })
+        .await;
+    assert_eq!(
+        control.receive().await,
+        Message::Welcome {
+            version: VERSION,
+            capabilities: ANSI_DISPLAY | SERVER_CONTROL,
+        }
+    );
+    control.send(Message::Status).await;
+    let Message::ServerStatus(status) = control.receive().await else {
+        panic!("expected ServerStatus");
+    };
+    assert_eq!(status.pid, daemon.child.id());
+    assert_eq!(status.session_count, 1);
+    assert_eq!(status.max_sessions, MAX_SESSIONS as u16);
+    assert!(status.connection_count >= 2);
+    assert!(status.max_connections >= status.connection_count);
+
+    // Request graceful shutdown over the wire and confirm reaping and socket removal.
+    let mut stopper = Peer::open(&daemon.socket).await;
+    stopper
+        .send(Message::Hello {
+            min: VERSION,
+            max: VERSION,
+            capabilities: ANSI_DISPLAY | SERVER_CONTROL,
+        })
+        .await;
+    assert_eq!(
+        stopper.receive().await,
+        Message::Welcome {
+            version: VERSION,
+            capabilities: ANSI_DISPLAY | SERVER_CONTROL,
+        }
+    );
+    stopper.send(Message::Shutdown).await;
+    assert_eq!(stopper.receive().await, Message::Ok);
+    drop(stopper);
+
+    let deadline = Instant::now() + WAIT;
+    loop {
+        if let Some(exit) = daemon.child.try_wait().unwrap() {
+            assert!(exit.success(), "daemon exited with {exit}");
+            break;
+        }
+        assert!(Instant::now() < deadline, "daemon did not stop on Shutdown");
+        sleep(Duration::from_millis(10)).await;
+    }
+    assert!(!daemon.socket.exists());
+    assert_reaped(pid);
 }
 
 fn race(daemon: &Daemon, request: impl Fn(u16) -> Message) -> JoinSet<(Message, Peer)> {
