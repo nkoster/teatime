@@ -17,10 +17,18 @@ use super::layout::Session;
 use crate::{
     client::{self, Client, IO_TIMEOUT, Target, require_response},
     config::{self, Config, Theme},
+    keybind::{KeyCode, KeyStroke, ModMask},
 };
 
 const INPUT_QUEUE: usize = 32;
 const MAX_PASTE: usize = 64 * 1024;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SearchMatch {
+    pub row: u16,
+    pub col: u16,
+    pub len: u16,
+}
 
 #[derive(Clone, Debug)]
 pub enum Status {
@@ -171,6 +179,91 @@ impl Terminal {
         self.display.borrow().status.clone()
     }
 
+    pub fn send_raw(&mut self, bytes: Vec<u8>) {
+        self.send(bytes);
+    }
+
+    pub fn trigger_copy(&self, ui: &Ui) {
+        if let Some(screen) = &self.display.borrow().screen {
+            self.copy(ui, screen);
+        }
+    }
+
+    pub fn trigger_paste(&mut self, ui: &Ui) {
+        if self.clipboard.is_none() {
+            self.clipboard = Some(ClipboardRequest {
+                started: Instant::now(),
+                after: Vec::new(),
+            });
+            ui.ctx()
+                .send_viewport_cmd(egui::ViewportCommand::RequestPaste);
+        }
+    }
+
+    pub fn search_matches(&self, query: &str) -> Vec<SearchMatch> {
+        if query.is_empty() {
+            return Vec::new();
+        }
+        let guard = self.display.borrow();
+        let Some(screen) = &guard.screen else {
+            return Vec::new();
+        };
+        let (rows, cols) = screen.size();
+        let needle: Vec<char> = query.to_lowercase().chars().collect();
+        if needle.is_empty() {
+            return Vec::new();
+        }
+        let mut matches = Vec::new();
+        const MAX_MATCHES: usize = 512;
+        for row in 0..rows.get() {
+            let mut row_chars: Vec<(u16, char)> = Vec::new();
+            for col in 0..cols.get() {
+                if let Some(cell) = screen.cell(row, col)
+                    && !cell.is_wide_continuation()
+                {
+                    let ch = cell.contents().chars().next().unwrap_or(' ');
+                    for lower in ch.to_lowercase() {
+                        row_chars.push((col, lower));
+                    }
+                }
+            }
+            if row_chars.len() < needle.len() {
+                continue;
+            }
+            let mut idx = 0usize;
+            while idx + needle.len() <= row_chars.len() {
+                if row_chars[idx..idx + needle.len()]
+                    .iter()
+                    .zip(&needle)
+                    .all(|((_, a), b)| a == b)
+                {
+                    let start_col = row_chars[idx].0;
+                    let end_col = row_chars[idx + needle.len() - 1].0;
+                    matches.push(SearchMatch {
+                        row,
+                        col: start_col,
+                        len: end_col.saturating_sub(start_col) + 1,
+                    });
+                    if matches.len() >= MAX_MATCHES {
+                        return matches;
+                    }
+                    idx += needle.len();
+                } else {
+                    idx += 1;
+                }
+            }
+        }
+        matches
+    }
+
+    pub fn mouse_tracking_active(&self) -> bool {
+        self.display
+            .borrow()
+            .screen
+            .as_ref()
+            .is_some_and(|s| s.mouse_protocol_mode() != MouseProtocolMode::None)
+    }
+
     pub fn show(&mut self, ui: &mut Ui, region: Rect, style: &Presentation<'_>) -> Response {
         let response = ui.allocate_rect(region, Sense::click_and_drag());
         let display = self.display.borrow().clone();
@@ -233,7 +326,7 @@ impl Terminal {
             ui.ctx().set_cursor_icon(egui::CursorIcon::Text);
         }
         if matches!(display.status, Status::Attached) {
-            self.interact(ui, &response, screen, grid, cell, style.config);
+            self.interact(ui, &response, screen, grid, cell, style);
         }
         for row in 0..rows.get() {
             for col in 0..cols.get() {
@@ -250,15 +343,35 @@ impl Terminal {
                 let selected = self
                     .range()
                     .is_some_and(|(first, last)| (first..=last).contains(&(row, col)));
+                let search_hit = style.search.and_then(|(matches, active_idx)| {
+                    matches.iter().enumerate().find_map(|(i, hit)| {
+                        (hit.row == row && col >= hit.col && col < hit.col.saturating_add(hit.len))
+                            .then_some(i == active_idx)
+                    })
+                });
                 let mut fg = terminal_color(content.fgcolor(), theme.foreground, theme);
                 let mut bg = terminal_color(content.bgcolor(), theme.background, theme);
                 if content.inverse() {
                     std::mem::swap(&mut fg, &mut bg);
                 }
+                if let Some(is_current) = search_hit {
+                    bg = if is_current {
+                        rgb(theme.palette[3])
+                    } else {
+                        rgb(theme.palette[3]).gamma_multiply(0.45)
+                    };
+                    if is_current {
+                        fg = rgb(theme.background);
+                    }
+                }
                 if selected {
                     bg = rgb(theme.selection);
                 }
-                if selected || content.inverse() || content.bgcolor() != Color::Default {
+                if selected
+                    || search_hit.is_some()
+                    || content.inverse()
+                    || content.bgcolor() != Color::Default
+                {
                     painter.rect_filled(rect, 0, bg);
                 }
                 if content.dim() {
@@ -330,6 +443,17 @@ impl Terminal {
                 }
             }
         }
+        if let Some(number) = style.pane_number {
+            let badge = Rect::from_center_size(region.center(), vec2(52., 52.));
+            painter.rect_filled(badge, 10, rgb(theme.cursor));
+            painter.text(
+                badge.center(),
+                egui::Align2::CENTER_CENTER,
+                number.to_string(),
+                FontId::monospace(26.0),
+                rgb(theme.background),
+            );
+        }
         if let Some(message) = self.input_notice {
             painter.text(
                 region.right_bottom() - vec2(12., 10.),
@@ -370,8 +494,9 @@ impl Terminal {
         screen: &Screen,
         grid: Rect,
         cell: Vec2,
-        config: &Config,
+        style: &Presentation<'_>,
     ) {
+        let config = style.config;
         let position = |pointer: Pos2| {
             let (rows, cols) = screen.size();
             (
@@ -404,7 +529,7 @@ impl Terminal {
         if response.drag_stopped() && config.terminal.copy_on_select && (!tracking || shift) {
             self.copy(ui, screen);
         }
-        let focused = response.has_focus() && self.paste.is_none();
+        let focused = response.has_focus() && self.paste.is_none() && style.accept_input;
         let mut alt_text = false;
         for event in events {
             match event {
@@ -484,20 +609,10 @@ impl Terminal {
                     modifiers,
                     ..
                 } if focused => {
-                    if key == Key::Copy || matches_shortcut(&config.shortcuts.copy, key, modifiers)
-                    {
+                    if key == Key::Copy {
                         self.copy(ui, screen);
-                    } else if key == Key::Paste
-                        || matches_shortcut(&config.shortcuts.paste, key, modifiers)
-                    {
-                        if self.clipboard.is_none() {
-                            self.clipboard = Some(ClipboardRequest {
-                                started: Instant::now(),
-                                after: Vec::new(),
-                            });
-                            ui.ctx()
-                                .send_viewport_cmd(egui::ViewportCommand::RequestPaste);
-                        }
+                    } else if key == Key::Paste {
+                        self.trigger_paste(ui);
                     } else if let Some(bytes) = key_bytes(screen, key, modifiers) {
                         self.send(bytes);
                     } else {
@@ -565,6 +680,9 @@ pub struct Presentation<'a> {
     pub theme: &'a Theme,
     pub opacity: f32,
     pub active: bool,
+    pub accept_input: bool,
+    pub pane_number: Option<usize>,
+    pub search: Option<(&'a [SearchMatch], usize)>,
 }
 
 async fn drive(
@@ -685,28 +803,60 @@ fn cell_rect(origin: Pos2, cell: Vec2, row: u16, col: u16, wide: bool) -> Rect {
     )
 }
 
-pub fn matches_shortcut(shortcut: &str, key: Key, mods: Modifiers) -> bool {
-    config::shortcut(shortcut).is_some_and(|(mask, name)| {
-        Key::from_name(name) == Some(key)
-            && mask
-                == u8::from(mods.ctrl || mods.mac_cmd)
-                    + 2 * u8::from(mods.shift)
-                    + 4 * u8::from(mods.alt)
-    })
-}
-
-pub fn keyboard_shortcut(shortcut: &str) -> Option<egui::KeyboardShortcut> {
-    let (mask, name) = config::shortcut(shortcut)?;
-    let modifiers = Modifiers {
-        ctrl: mask & 1 != 0,
-        shift: mask & 2 != 0,
-        alt: mask & 4 != 0,
-        ..Modifiers::NONE
+pub fn egui_key_stroke(key: Key, mods: Modifiers) -> Option<KeyStroke> {
+    let code = match key {
+        Key::Enter => KeyCode::Enter,
+        Key::Tab => KeyCode::Tab,
+        Key::Backspace => KeyCode::Backspace,
+        Key::Escape => KeyCode::Escape,
+        Key::Space => KeyCode::Space,
+        Key::ArrowUp => KeyCode::Up,
+        Key::ArrowDown => KeyCode::Down,
+        Key::ArrowLeft => KeyCode::Left,
+        Key::ArrowRight => KeyCode::Right,
+        Key::Home => KeyCode::Home,
+        Key::End => KeyCode::End,
+        Key::PageUp => KeyCode::PageUp,
+        Key::PageDown => KeyCode::PageDown,
+        Key::Insert => KeyCode::Insert,
+        Key::Delete => KeyCode::Delete,
+        Key::F1 => KeyCode::F(1),
+        Key::F2 => KeyCode::F(2),
+        Key::F3 => KeyCode::F(3),
+        Key::F4 => KeyCode::F(4),
+        Key::F5 => KeyCode::F(5),
+        Key::F6 => KeyCode::F(6),
+        Key::F7 => KeyCode::F(7),
+        Key::F8 => KeyCode::F(8),
+        Key::F9 => KeyCode::F(9),
+        Key::F10 => KeyCode::F(10),
+        Key::F11 => KeyCode::F(11),
+        Key::F12 => KeyCode::F(12),
+        Key::Comma => KeyCode::Char(','),
+        Key::Period => KeyCode::Char('.'),
+        Key::Slash => KeyCode::Char('/'),
+        Key::Minus => KeyCode::Char('-'),
+        Key::Plus => KeyCode::Char('+'),
+        Key::Equals => KeyCode::Char('='),
+        Key::Semicolon => KeyCode::Char(';'),
+        Key::Quote => KeyCode::Char('\''),
+        Key::OpenBracket => KeyCode::Char('['),
+        Key::CloseBracket => KeyCode::Char(']'),
+        Key::Backslash => KeyCode::Char('\\'),
+        Key::Backtick => KeyCode::Char('`'),
+        other => {
+            let name = other.name();
+            if name.len() == 1 {
+                KeyCode::Char(name.chars().next()?)
+            } else {
+                return None;
+            }
+        }
     };
-    Some(egui::KeyboardShortcut::new(
-        modifiers,
-        Key::from_name(name)?,
-    ))
+    Some(KeyStroke {
+        mods: ModMask::from_flags(mods.ctrl || mods.mac_cmd, mods.shift, mods.alt),
+        key: code,
+    })
 }
 
 fn paste_bytes(screen: &Screen, text: &str) -> Vec<u8> {
