@@ -27,6 +27,7 @@ pub enum Command {
     Input(u64, Vec<u8>),
     Resize(u64, Size),
     Detach(u64, oneshot::Sender<()>),
+    History(u16, oneshot::Sender<String>),
 }
 
 struct Attachment {
@@ -222,6 +223,11 @@ pub async fn run(
                         session.attachment = None;
                     }
                     let _ = done.send(());
+                }
+                Some(Command::History(lines, reply)) => {
+                    if !reply.is_closed() {
+                        let _ = reply.send(session.terminal.history(lines));
+                    }
                 }
                 None => break Ok(None),
                 Some(Command::Input(..) | Command::Resize(..)) => {}
