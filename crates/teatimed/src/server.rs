@@ -10,8 +10,8 @@ use std::{
 };
 
 use teatime_protocol::{
-    ANSI_DISPLAY, ErrorCode, FrameReader, Incoming, MAX_SESSIONS, Message, Name, SessionInfo, Size,
-    VERSION, invalid, write_frame,
+    ANSI_DISPLAY, ErrorCode, FrameReader, HISTORY, Incoming, MAX_SESSIONS, Message, Name,
+    SessionInfo, Size, VERSION, invalid, write_frame,
 };
 use teatime_unix::verify_peer;
 use tokio::{
@@ -285,26 +285,29 @@ async fn connection(
         message = timeout(IO_TIMEOUT, reader.read()) => message??,
     };
     let Some(hello) = hello else { return Ok(()) };
-    let rejection = match hello {
+    let capabilities = match hello {
         Message::Hello {
             min,
             max,
             capabilities,
-        } if min <= VERSION && max >= VERSION && capabilities & ANSI_DISPLAY != 0 => None,
-        Message::Hello { .. } => Some(Fault::new(
+        } if min <= VERSION && max >= VERSION && capabilities & ANSI_DISPLAY != 0 => {
+            Ok(capabilities & (ANSI_DISPLAY | HISTORY))
+        }
+        Message::Hello { .. } => Err(Fault::new(
             ErrorCode::Incompatible,
             "requires protocol v1 and ANSI display",
         )),
-        _ => Some(Fault::new(ErrorCode::Invalid, "expected Hello")),
+        _ => Err(Fault::new(ErrorCode::Invalid, "expected Hello")),
     };
-    if let Some(fault) = rejection {
-        return send(&mut writer, fault.message()).await;
-    }
+    let capabilities = match capabilities {
+        Ok(capabilities) => capabilities,
+        Err(fault) => return send(&mut writer, fault.message()).await,
+    };
     send(
         &mut writer,
         Message::Welcome {
             version: VERSION,
-            capabilities: ANSI_DISPLAY,
+            capabilities,
         },
     )
     .await?;
@@ -336,6 +339,11 @@ async fn connection(
             _ = shutdown.changed() => return Ok(()),
             result = kill(&registry, &name) => result.map(|()| Message::Ok),
         },
+        Message::History { name, lines } if capabilities & HISTORY != 0 => tokio::select! {
+            biased;
+            _ = shutdown.changed() => return Ok(()),
+            result = history(&registry, &name, lines) => result.map(Message::HistoryText),
+        },
         Message::Attach { name, size } => match lookup(&registry, &name) {
             Ok(entry) => {
                 return tokio::select! {
@@ -348,10 +356,20 @@ async fn connection(
         },
         _ => Err(Fault::new(
             ErrorCode::Invalid,
-            "expected New, List, Attach or Kill",
+            "expected New, List, Attach, Kill or negotiated History",
         )),
     };
     send(&mut writer, response.unwrap_or_else(Fault::message)).await
+}
+
+async fn history(registry: &Registry, name: &Name, lines: u16) -> Result<String, Fault> {
+    let entry = lookup(registry, name)?;
+    let (respond, reply) = oneshot::channel();
+    send_command(&entry, Command::History(lines, respond)).await?;
+    timeout(IO_TIMEOUT, reply)
+        .await
+        .map_err(|_| Fault::new(ErrorCode::Capacity, "history request timed out"))?
+        .map_err(|_| Fault::gone())
 }
 
 async fn attach(
