@@ -1,10 +1,12 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 
+mod action;
 mod cli;
 mod client;
 mod config;
 #[cfg(feature = "gui")]
 mod gui;
+mod keybind;
 mod service;
 mod storage;
 mod tty;
@@ -592,6 +594,37 @@ fn configure(args: &[String], json: bool) -> io::Result<()> {
     let existing = Config::load(&paths)?;
     match args.as_slice() {
         ["show"] => println!("{}", serde_json::to_string_pretty(&existing)?),
+        ["bindings"] => {
+            let bindings = existing.active_bindings(Some(&paths))?;
+            if json {
+                let rows: Vec<_> = bindings
+                    .iter()
+                    .map(|binding| {
+                        serde_json::json!({
+                            "keys": binding.keys,
+                            "expanded": binding.expanded_keys(),
+                            "action": binding.action.name(),
+                            "args": binding.action.args_value(),
+                            "source": binding.source,
+                        })
+                    })
+                    .collect();
+                println!("{}", serde_json::to_string_pretty(&rows)?);
+            } else {
+                let mut out = io::stdout().lock();
+                for binding in bindings {
+                    writeln!(
+                        out,
+                        "{}\t{}\t{}\t{}\t{}",
+                        binding.keys,
+                        binding.expanded_keys(),
+                        binding.action.name(),
+                        binding.action.args_display(),
+                        binding.source
+                    )?;
+                }
+            }
+        }
         ["validate"] => {
             if json {
                 println!(
