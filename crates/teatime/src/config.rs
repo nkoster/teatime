@@ -7,9 +7,15 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use teatime_protocol::invalid;
 
-use crate::storage::{self, Paths};
+use crate::{
+    action::Action,
+    keybind::{
+        ActiveBinding, BindingEntry, KeybindingsConfig, locate_json_binding_lines, resolve_bindings,
+    },
+    storage::{self, Paths},
+};
 
-const VERSION: u64 = 1;
+const VERSION: u64 = 2;
 const MAX_THEMES: usize = 32;
 
 macro_rules! options {
@@ -113,62 +119,6 @@ impl Default for Terminal {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
-pub struct Shortcuts {
-    pub settings: String,
-    pub new_tab: String,
-    pub new_window: String,
-    pub close_window: String,
-    pub copy: String,
-    pub paste: String,
-    pub fullscreen: String,
-}
-
-impl Default for Shortcuts {
-    fn default() -> Self {
-        Self {
-            settings: "Ctrl+,".into(),
-            new_tab: "Ctrl+Shift+T".into(),
-            new_window: "Ctrl+Shift+N".into(),
-            close_window: "Ctrl+Shift+W".into(),
-            copy: "Ctrl+Shift+C".into(),
-            paste: "Ctrl+Shift+V".into(),
-            fullscreen: "F11".into(),
-        }
-    }
-}
-
-// Keep shortcut validation available in headless builds.
-pub fn shortcut(text: &str) -> Option<(u8, &str)> {
-    let (modifiers, key) = text.rsplit_once('+').unwrap_or(("", text));
-    if text.starts_with('+') {
-        return None;
-    }
-    let mut mask = 0;
-    for modifier in modifiers.split('+').filter(|_| !modifiers.is_empty()) {
-        let bit = match modifier {
-            "Ctrl" => 1,
-            "Shift" => 2,
-            "Alt" => 4,
-            _ => return None,
-        };
-        if mask & bit != 0 {
-            return None;
-        }
-        mask |= bit;
-    }
-    let function = matches!(
-        key,
-        "F1" | "F2" | "F3" | "F4" | "F5" | "F6" | "F7" | "F8" | "F9" | "F10" | "F11" | "F12"
-    );
-    let character = key.len() == 1
-        && key
-            .bytes()
-            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == b',');
-    (function || (mask != 0 && character)).then_some((mask, key))
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
 pub struct Server {
     pub auto_start: bool,
     pub socket: Option<PathBuf>,
@@ -198,7 +148,7 @@ pub struct Config {
     pub appearance: Appearance,
     pub window: Window,
     pub terminal: Terminal,
-    pub shortcuts: Shortcuts,
+    pub keybindings: KeybindingsConfig,
     pub server: Server,
     pub custom_themes: Vec<Theme>,
     pub remote_hosts: Vec<Remote>,
@@ -212,7 +162,7 @@ impl Default for Config {
             appearance: Appearance::default(),
             window: Window::default(),
             terminal: Terminal::default(),
-            shortcuts: Shortcuts::default(),
+            keybindings: KeybindingsConfig::default(),
             server: Server::default(),
             custom_themes: Vec::new(),
             remote_hosts: Vec::new(),
@@ -228,29 +178,54 @@ impl Config {
         let object = value
             .as_object_mut()
             .ok_or_else(|| invalid("configuration must be a JSON object"))?;
-        match object.get("version") {
+        let mut version = match object.get("version") {
             None => {
-                object.insert("version".into(), VERSION.into());
-            }
-            Some(version) if version.as_u64() == Some(0) => {
-                if let Some(theme) = object.remove("theme") {
-                    let appearance = object
-                        .entry("appearance")
-                        .or_insert_with(|| serde_json::json!({}));
-                    appearance
-                        .as_object_mut()
-                        .ok_or_else(|| invalid("invalid version 0 appearance"))?
-                        .entry("dark_theme")
-                        .or_insert(theme);
+                if object.contains_key("shortcuts") {
+                    1
+                } else {
+                    VERSION
                 }
-                object.insert("version".into(), VERSION.into());
             }
-            Some(version) if version.as_u64() == Some(VERSION) => {}
-            _ => return Err(invalid("unsupported configuration version")),
+            Some(v) => v
+                .as_u64()
+                .ok_or_else(|| invalid("unsupported configuration version"))?,
+        };
+        if version == 0 {
+            if let Some(theme) = object.remove("theme") {
+                let appearance = object
+                    .entry("appearance")
+                    .or_insert_with(|| serde_json::json!({}));
+                appearance
+                    .as_object_mut()
+                    .ok_or_else(|| invalid("invalid version 0 appearance"))?
+                    .entry("dark_theme")
+                    .or_insert(theme);
+            }
+            version = 1;
         }
+        if version == 1 {
+            migrate_v1_shortcuts(object)?;
+            version = VERSION;
+        }
+        if version != VERSION {
+            return Err(invalid("unsupported configuration version"));
+        }
+        object.insert("version".into(), VERSION.into());
         let config: Self = serde_json::from_value(value)?;
         config.validate()?;
         Ok(config)
+    }
+
+    pub fn active_bindings(&self, paths: Option<&Paths>) -> io::Result<Vec<ActiveBinding>> {
+        let path = paths.map(Paths::config_file);
+        let lines = match &path {
+            Some(file) if !self.keybindings.bindings.is_empty() => {
+                let text = std::fs::read_to_string(file).unwrap_or_default();
+                locate_json_binding_lines(&text, &self.keybindings.bindings)
+            }
+            _ => Vec::new(),
+        };
+        resolve_bindings(&self.keybindings, path.as_deref(), &lines)
     }
 
     pub fn save(&self, paths: &Paths, expected: &Self) -> io::Result<()> {
@@ -294,22 +269,7 @@ impl Config {
         {
             return Err(invalid("the terminal font file must be an absolute path"));
         }
-        let mut bindings = std::collections::BTreeSet::new();
-        for binding in [
-            &self.shortcuts.settings,
-            &self.shortcuts.new_tab,
-            &self.shortcuts.new_window,
-            &self.shortcuts.close_window,
-            &self.shortcuts.copy,
-            &self.shortcuts.paste,
-            &self.shortcuts.fullscreen,
-        ] {
-            if !shortcut(binding).is_some_and(|parts| bindings.insert(parts)) {
-                return Err(invalid(
-                    "shortcuts must be valid and distinct, for example Ctrl+Shift+T or F11",
-                ));
-            }
-        }
+        self.keybindings.validate()?;
         if self.remote_hosts.len() > 16 {
             return Err(invalid("at most 16 remote hosts can be configured"));
         }
@@ -348,6 +308,52 @@ impl Config {
     pub fn theme(&self, name: &str) -> Option<&Theme> {
         self.themes().find(|theme| theme.name == name)
     }
+}
+
+fn migrate_v1_shortcuts(object: &mut serde_json::Map<String, Value>) -> io::Result<()> {
+    let Some(shortcuts_value) = object.remove("shortcuts") else {
+        return Ok(());
+    };
+    let shortcuts = shortcuts_value
+        .as_object()
+        .ok_or_else(|| invalid("invalid version 1 shortcuts object"))?;
+    let mappings: [(&str, &str, Action); 7] = [
+        ("settings", "Ctrl+,", Action::SettingsOpen),
+        ("new_tab", "Ctrl+Shift+T", Action::TabNew { host: None }),
+        ("new_window", "Ctrl+Shift+N", Action::WindowNew),
+        ("close_window", "Ctrl+Shift+W", Action::WindowClose),
+        ("copy", "Ctrl+Shift+C", Action::ClipboardCopy),
+        ("paste", "Ctrl+Shift+V", Action::ClipboardPaste),
+        ("fullscreen", "F11", Action::WindowFullscreen),
+    ];
+    let mut migrated: Vec<BindingEntry> = Vec::new();
+    for (field, default_key, action) in mappings {
+        if let Some(value) = shortcuts.get(field) {
+            let key = value
+                .as_str()
+                .ok_or_else(|| invalid("version 1 shortcut must be a string"))?;
+            if key != default_key {
+                migrated.push(BindingEntry {
+                    keys: default_key.to_owned(),
+                    action: action.clone(),
+                    enabled: false,
+                });
+                migrated.push(BindingEntry {
+                    keys: key.to_owned(),
+                    action,
+                    enabled: true,
+                });
+            }
+        }
+    }
+    if !migrated.is_empty() && !object.contains_key("keybindings") {
+        let kb = KeybindingsConfig {
+            bindings: migrated,
+            ..KeybindingsConfig::default()
+        };
+        object.insert("keybindings".into(), serde_json::to_value(kb)?);
+    }
+    Ok(())
 }
 
 #[cfg(feature = "gui")]
@@ -503,11 +509,46 @@ mod tests {
         )
         .unwrap();
         let old = Config::load(&paths).unwrap();
-        assert_eq!(old.version, 1);
+        assert_eq!(old.version, 2);
         assert_eq!(old.appearance.dark_theme, "Ember");
         assert!(defaults.save(&paths, &defaults).is_err());
         defaults.save(&paths, &old).unwrap();
         assert_eq!(Config::load(&paths).unwrap(), defaults);
+    }
+
+    #[test]
+    fn migrates_v1_shortcuts_into_v2_keybindings_and_tracks_lines() {
+        let temp = Temp::new();
+        let paths = temp.paths();
+        storage::write(
+            &paths.config_file(),
+            &serde_json::json!({
+                "version": 1,
+                "shortcuts": {
+                    "new_tab": "Alt+T",
+                    "fullscreen": "F11"
+                }
+            }),
+        )
+        .unwrap();
+        let migrated = Config::load(&paths).unwrap();
+        assert_eq!(migrated.version, 2);
+        let active = migrated.active_bindings(None).unwrap();
+        assert!(
+            active
+                .iter()
+                .any(|b| b.keys == "Alt+T" && b.action == Action::TabNew { host: None })
+        );
+        assert!(active.iter().all(|b| b.keys != "Ctrl+Shift+T"));
+
+        // Saving v2 config lets active_bindings locate line numbers in config.json.
+        migrated.save(&paths, &migrated).unwrap();
+        let with_lines = migrated.active_bindings(Some(&paths)).unwrap();
+        let alt_t = with_lines.iter().find(|b| b.keys == "Alt+T").unwrap();
+        assert!(matches!(
+            alt_t.source,
+            crate::keybind::BindingSource::File { line: Some(line), .. } if line > 1
+        ));
     }
 
     #[test]
