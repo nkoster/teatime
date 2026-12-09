@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Teatime
+GenericName=Terminal
+Comment=Open persistent terminal sessions
+Exec=teatime gui
+Icon=io.teatime.Terminal
+Terminal=false
+Categories=System;TerminalEmulator;
+StartupNotify=true
+StartupWMClass=io.teatime.Terminal
