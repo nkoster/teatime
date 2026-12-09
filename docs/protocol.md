@@ -25,10 +25,13 @@ values, rows then columns, with limits of 120 rows and 300 columns.
 | 13 | S → C | Snapshot: sequence u64, size, UTF-8 ANSI display stream |
 | 14 | S → C | Update: sequence u64, UTF-8 ANSI display stream |
 | 15 | S → C | Exit: shell status i32 (normal code or 128 + signal) |
+| 16 | C → S | History: requested line count u16 (1–128), then name |
+| 17 | S → C | HistoryText: UTF-8 scrollback with LF between rows |
 
-Hello and Welcome are required on every connection. v1 selects capability
-bit 0, the ANSI display format; the client must advertise it. Other bits are
-ignored in Hello. Error codes are 1 invalid request, 2 incompatible version or
+Hello and Welcome are required on every connection. The client must advertise
+bit 0, the ANSI display format. A client can additionally advertise bit 1 for
+scrollback retrieval. Welcome advertises it when supported. Unknown bits are
+ignored. Error codes are 1 invalid request, 2 incompatible version or
 capability, 3 missing session, 4 existing session, 5 attached, 6 capacity,
 7 operating-system or internal failure. An Error ends the connection.
 
@@ -42,6 +45,11 @@ send Exit after any final display frames. A successful Kill acknowledges that
 the corresponding shell leader has been reaped and the session name released.
 A New operation already spawning a shell can complete after its requester
 disconnects.
+
+History also uses a single-request connection and requires the scrollback
+capability. It returns up to the requested number of rows above the live
+viewport, oldest first. History does not acquire an attachment, change the
+live viewport or transfer terminal input.
 
 Requests are capped at 4097 bytes and responses at 4 MiB including the tag.
 The receiver checks the length and tag before allocating the body. The daemon
