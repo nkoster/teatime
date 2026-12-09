@@ -176,3 +176,225 @@ async fn headless_entry_point_and_proxy_share_the_session_protocol() {
     assert_eq!(status.signal(), None);
     assert!(status.success());
 }
+
+struct StopOnDrop<'a>(&'a Fixture);
+
+impl Drop for StopOnDrop<'_> {
+    fn drop(&mut self) {
+        if self.0.0.join("teatime/control.sock").exists() {
+            let _ = self.0.call(&["server", "stop", "--timeout", "3s"]);
+        }
+    }
+}
+
+#[test]
+fn server_lifecycle_autostart_logs_json_and_service_install() {
+    let fixture = Fixture::new();
+    let _guard = StopOnDrop(&fixture);
+
+    // Per-subcommand help and invalid flag exit codes.
+    assert!(
+        fixture
+            .call(&["server", "status", "--help"])
+            .status
+            .success()
+    );
+    assert_eq!(
+        fixture.call(&["--timeout", "0s", "list"]).status.code(),
+        Some(2)
+    );
+
+    // Status when stopped exits 3 with structured JSON and honors --color.
+    let stopped_ansi = fixture.call(&["server", "status", "--color=always"]);
+    assert_eq!(stopped_ansi.status.code(), Some(3));
+    assert!(String::from_utf8_lossy(&stopped_ansi.stdout).contains("\x1b[33mstopped\x1b[0m"));
+    let stopped_plain = fixture.call(&["server", "status", "--color=never"]);
+    assert_eq!(stopped_plain.status.code(), Some(3));
+    assert!(!String::from_utf8_lossy(&stopped_plain.stdout).contains('\x1b'));
+
+    let stopped = fixture.call(&["server", "status", "--json"]);
+    assert_eq!(stopped.status.code(), Some(3));
+    let stopped_json: serde_json::Value = serde_json::from_slice(&stopped.stdout).unwrap();
+    assert_eq!(stopped_json["running"], false);
+
+    // --no-autostart fails without spawning a daemon.
+    assert!(!fixture.call(&["--no-autostart", "list"]).status.success());
+    assert!(!fixture.0.join("teatime/control.sock").exists());
+
+    // `server start` starts detached daemon; second call reports already_running.
+    let started = fixture.call(&["server", "start", "--json", "--timeout", "5s"]);
+    assert!(started.status.success(), "{started:?}");
+    let started_json: serde_json::Value = serde_json::from_slice(&started.stdout).unwrap();
+    assert_eq!(started_json["status"], "started");
+
+    let already = fixture.call(&["server", "start", "--json"]);
+    assert!(already.status.success());
+    let already_json: serde_json::Value = serde_json::from_slice(&already.stdout).unwrap();
+    assert_eq!(already_json["status"], "already_running");
+
+    // Create a session via unix:// URI with -S and inspect list + status as JSON.
+    let uri = format!(
+        "unix://{}",
+        fixture.0.join("teatime/control.sock").display()
+    );
+    assert!(
+        fixture
+            .call(&["-S", &uri, "new", "work", "-v", "--color=never"])
+            .status
+            .success()
+    );
+    let listed = fixture.call(&["list", "--json"]);
+    assert!(listed.status.success());
+    let rows: serde_json::Value = serde_json::from_slice(&listed.stdout).unwrap();
+    assert_eq!(rows.as_array().unwrap().len(), 1);
+    assert_eq!(rows[0]["name"], "work");
+
+    let status = fixture.call(&["server", "status", "--json"]);
+    assert!(status.status.success());
+    let status_json: serde_json::Value = serde_json::from_slice(&status.stdout).unwrap();
+    assert_eq!(status_json["running"], true);
+    assert_eq!(status_json["protocol_version"], 1);
+    assert_eq!(status_json["sessions"], 1);
+
+    // Detached server logs are readable.
+    let logs = fixture.call(&["server", "logs", "-n", "20"]);
+    assert!(logs.status.success(), "{logs:?}");
+    let log_text = String::from_utf8_lossy(&logs.stdout);
+    assert!(log_text.contains("listening"), "{log_text}");
+
+    // Stop the daemon gracefully and confirm status returns exit 3.
+    let stop = fixture.call(&["server", "stop", "--json"]);
+    assert!(stop.status.success(), "{stop:?}");
+    let stop_json: serde_json::Value = serde_json::from_slice(&stop.stdout).unwrap();
+    assert_eq!(stop_json["status"], "stopped");
+    assert_eq!(fixture.call(&["server", "status"]).status.code(), Some(3));
+
+    // CLI session commands auto-start a missing local daemon when enabled.
+    assert!(
+        fixture
+            .call(&["--autostart", "new", "auto"])
+            .status
+            .success()
+    );
+    let auto_list = fixture.call(&["list"]);
+    assert!(auto_list.status.success());
+    assert!(auto_list.stdout.starts_with(b"auto\t"));
+    assert!(fixture.call(&["server", "stop"]).status.success());
+
+    // User service install/uninstall works cleanly inside isolated XDG_CONFIG_HOME.
+    #[cfg(target_os = "linux")]
+    {
+        let install = fixture.call(&["server", "install", "--no-enable", "--json"]);
+        assert!(install.status.success(), "{install:?}");
+        let install_json: serde_json::Value = serde_json::from_slice(&install.stdout).unwrap();
+        assert_eq!(install_json["state"], "installed");
+        let unit_path = PathBuf::from(install_json["path"].as_str().unwrap());
+        assert!(unit_path.is_file());
+
+        let reinstall = fixture.call(&["server", "install", "--no-enable", "--json"]);
+        assert!(reinstall.status.success());
+        let reinstall_json: serde_json::Value = serde_json::from_slice(&reinstall.stdout).unwrap();
+        assert_eq!(reinstall_json["state"], "already_installed");
+
+        let uninstall = fixture.call(&["server", "uninstall", "--no-disable", "--json"]);
+        assert!(uninstall.status.success());
+        let uninstall_json: serde_json::Value = serde_json::from_slice(&uninstall.stdout).unwrap();
+        assert_eq!(uninstall_json["state"], "removed");
+        assert!(!unit_path.exists());
+    }
+}
+
+#[test]
+fn cli_remote_ssh_transport_relays_commands_and_surfaces_stderr() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let fixture = Fixture::new();
+    let _guard = StopOnDrop(&fixture);
+    assert!(fixture.call(&["server", "start"]).status.success());
+
+    // Register a remote host label in config.json.
+    assert!(
+        fixture
+            .call(&[
+                "config",
+                "set",
+                "remote_hosts",
+                "[{\"label\":\"lab\",\"host\":\"tester@lab.local\"}]"
+            ])
+            .status
+            .success()
+    );
+
+    // Create a mock `ssh` binary in a private bin dir prepended to PATH that verifies
+    // the expected OpenSSH flags and bridges to the fixture's local `teatime proxy`.
+    let bin_dir = fixture.0.join("bin");
+    fs::create_dir(&bin_dir).unwrap();
+    let ssh_script = bin_dir.join("ssh");
+    let exe = env!("CARGO_BIN_EXE_teatime");
+    fs::write(
+        &ssh_script,
+        format!(
+            "#!/bin/sh\n\
+             set -eu\n\
+             host=''\n\
+             while [ \"$#\" -gt 0 ]; do\n\
+               case \"$1\" in\n\
+                 -T) shift ;;\n\
+                 -o) shift 2 ;;\n\
+                 --) shift; host=\"$1\"; shift; break ;;\n\
+                 *) shift ;;\n\
+               esac\n\
+             done\n\
+             if [ \"$host\" = 'broken@host' ]; then\n\
+               echo 'Permission denied (publickey).' >&2\n\
+               exit 255\n\
+             fi\n\
+             exec '{exe}' proxy\n"
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&ssh_script, fs::Permissions::from_mode(0o700)).unwrap();
+
+    let path_env = format!(
+        "{}:{}",
+        bin_dir.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let call_with_ssh = |args: &[&str]| {
+        fixture
+            .command(args)
+            .env("PATH", &path_env)
+            .output()
+            .unwrap()
+    };
+
+    // Create, list, query status, and kill a session via the configured `lab` label.
+    let create = call_with_ssh(&["-S", "lab", "new", "remote-one"]);
+    assert!(create.status.success(), "{create:?}");
+
+    let list = call_with_ssh(&["-S", "ssh://tester@lab.local", "list", "--json"]);
+    assert!(list.status.success(), "{list:?}");
+    let rows: serde_json::Value = serde_json::from_slice(&list.stdout).unwrap();
+    assert_eq!(rows[0]["name"], "remote-one");
+
+    let status = call_with_ssh(&["-S", "lab", "server", "status", "--json"]);
+    assert!(status.status.success(), "{status:?}");
+    let status_json: serde_json::Value = serde_json::from_slice(&status.stdout).unwrap();
+    assert_eq!(status_json["running"], true);
+    assert_eq!(status_json["server"], "ssh://tester@lab.local");
+
+    // Scoped `HOST/NAME` kill works cleanly over SSH.
+    let kill = call_with_ssh(&["kill", "lab/remote-one"]);
+    assert!(kill.status.success(), "{kill:?}");
+
+    // Failed SSH handshake surfaces bounded stderr diagnostics.
+    let failed = call_with_ssh(&["-S", "broken@host", "list"]);
+    assert!(!failed.status.success());
+    let stderr = String::from_utf8_lossy(&failed.stderr);
+    assert!(
+        stderr.contains("Permission denied (publickey)."),
+        "expected SSH diagnostic in stderr, got: {stderr}"
+    );
+
+    assert!(fixture.call(&["server", "stop"]).status.success());
+}
