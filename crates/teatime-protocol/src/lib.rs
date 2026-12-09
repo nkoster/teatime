@@ -13,6 +13,7 @@ pub const MAX_INPUT: usize = 4096;
 pub const MAX_REQUEST: usize = MAX_INPUT + 1;
 pub const MAX_RESPONSE: usize = 4 * 1024 * 1024;
 pub const MAX_SESSIONS: usize = 16;
+const MAX_NAME: usize = 64;
 
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub struct Name(String);
@@ -21,7 +22,7 @@ impl FromStr for Name {
     type Err = io::Error;
 
     fn from_str(value: &str) -> io::Result<Self> {
-        if !(1..=64).contains(&value.len())
+        if !(1..=MAX_NAME).contains(&value.len())
             || !value
                 .bytes()
                 .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
@@ -250,7 +251,7 @@ impl Message {
 
     pub fn decode(body: &[u8], incoming: Incoming) -> io::Result<Self> {
         let (tag, mut fields) = body.split_first().ok_or_else(|| invalid("empty frame"))?;
-        if body.len() > incoming.limit() || !incoming.accepts(*tag) {
+        if !incoming.valid_size(*tag, body.len()) {
             return Err(invalid("invalid frame size or message direction"));
         }
 
@@ -355,11 +356,22 @@ impl Incoming {
         }
     }
 
-    fn accepts(self, tag: u8) -> bool {
-        match self {
-            Self::Requests => matches!(tag, 1 | 3..=9),
-            Self::Responses => matches!(tag, 2 | 10..=15),
-        }
+    fn valid_size(self, tag: u8, size: usize) -> bool {
+        let sizes = match (self, tag) {
+            (Self::Requests, 1) => 9..=9,
+            (Self::Requests, 3 | 6) => 2..=1 + MAX_NAME,
+            (Self::Requests, 4 | 9) | (Self::Responses, 10) => 1..=1,
+            (Self::Requests, 5) => 6..=5 + MAX_NAME,
+            (Self::Requests, 7) => 2..=MAX_REQUEST,
+            (Self::Requests, 8) | (Self::Responses, 15) => 5..=5,
+            (Self::Responses, 2) => 7..=7,
+            (Self::Responses, 11) => 2..=MAX_RESPONSE,
+            (Self::Responses, 12) => 1..=1 + MAX_SESSIONS * (1 + MAX_NAME + 4),
+            (Self::Responses, 13) => 13..=MAX_RESPONSE,
+            (Self::Responses, 14) => 9..=MAX_RESPONSE,
+            _ => return false,
+        };
+        sizes.contains(&size)
     }
 }
 
@@ -367,7 +379,7 @@ impl Incoming {
 pub struct FrameReader<R> {
     inner: R,
     incoming: Incoming,
-    header: [u8; 4],
+    prefix: [u8; 5],
     header_read: usize,
     body: Vec<u8>,
     body_read: usize,
@@ -378,30 +390,50 @@ impl<R: AsyncRead + Unpin> FrameReader<R> {
         Self {
             inner,
             incoming,
-            header: [0; 4],
+            prefix: [0; 5],
             header_read: 0,
             body: Vec::new(),
             body_read: 0,
         }
     }
 
+    /// Wait for the first byte without imposing a timeout on idle streams.
+    pub async fn start(&mut self) -> io::Result<bool> {
+        if self.header_read == 0 {
+            self.header_read = self.inner.read(&mut self.prefix).await?;
+        }
+        Ok(self.header_read != 0)
+    }
+
+    /// On error abandon the stream. A later frame may start at an unknown offset.
     pub async fn read(&mut self) -> io::Result<Option<Message>> {
-        while self.header_read < self.header.len() {
+        if !self.start().await? {
+            return Ok(None);
+        }
+        while self.header_read < 4 {
             let count = self
                 .inner
-                .read(&mut self.header[self.header_read..])
+                .read(&mut self.prefix[self.header_read..])
                 .await?;
-            if count == 0 && self.header_read == 0 {
-                return Ok(None);
-            }
             self.header_read += require_bytes(count)?;
         }
         if self.body.is_empty() {
-            let length = u32::from_be_bytes(self.header) as usize;
+            let [a, b, c, d, _] = self.prefix;
+            let length = usize::try_from(u32::from_be_bytes([a, b, c, d]))
+                .map_err(|_| invalid("frame exceeds size limit"))?;
             if !(1..=self.incoming.limit()).contains(&length) {
                 return Err(invalid("frame exceeds size limit or is empty"));
             }
+            if self.header_read == 4 {
+                self.header_read += require_bytes(self.inner.read(&mut self.prefix[4..]).await?)?;
+            }
+            let tag = self.prefix[4];
+            if !self.incoming.valid_size(tag, length) {
+                return Err(invalid("invalid frame size or message direction"));
+            }
             self.body.resize(length, 0);
+            self.body[0] = tag;
+            self.body_read = 1;
         }
         while self.body_read < self.body.len() {
             let count = self.inner.read(&mut self.body[self.body_read..]).await?;
@@ -536,6 +568,29 @@ mod tests {
         assert!(Message::decode(b"\x03\xff", Incoming::Requests).is_err());
         assert!(Message::decode(b"\x08\0\0\0\x50", Incoming::Requests).is_err());
         assert!(Message::decode(b"\x04", Incoming::Responses).is_err());
+    }
+
+    #[tokio::test]
+    async fn rejects_invalid_prefix_without_waiting_for_or_allocating_body() {
+        for (incoming, prefix) in [
+            (Incoming::Requests, [0, 0, 16, 1, 4]),
+            (Incoming::Requests, [0, 0, 0, 1, 10]),
+            (Incoming::Responses, [0, 64, 0, 0, 15]),
+            (Incoming::Responses, [0, 0, 4, 82, 12]),
+            (Incoming::Responses, [0, 0, 0, 8, 14]),
+        ] {
+            let (mut output, input) = tokio::io::duplex(16);
+            output.write_all(&prefix).await.unwrap();
+            let mut reader = FrameReader::new(input, incoming);
+            tokio::select! {
+                biased;
+                result = reader.read() => {
+                    assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidData);
+                    assert_eq!(reader.body.capacity(), 0);
+                }
+                _ = std::future::ready(()) => panic!("reader waited for an invalid body"),
+            }
+        }
     }
 
     #[test]
