@@ -14,6 +14,7 @@ use teatime_unix::{PollFile, cvt, terminal_size};
 pub struct Tty {
     pub file: PollFile,
     saved: Option<libc::termios>,
+    alternate: bool,
 }
 
 impl Tty {
@@ -26,6 +27,7 @@ impl Tty {
         Ok(Self {
             file: PollFile::new(file)?,
             saved: None,
+            alternate: false,
         })
     }
 
@@ -48,25 +50,40 @@ impl Tty {
             cvt(libc::tcsetattr(fd, libc::TCSANOW, &raw))?;
         }
         self.saved = Some(saved);
+        self.alternate = true;
         self.file.write_all(b"\x1b[?1049h").await
     }
 
     pub async fn leave(&mut self) -> io::Result<()> {
-        self.file.write_all(RESET_ANSI_MODES.as_bytes()).await?;
-        self.file.write_all(b"\x1b[?1049l").await?;
-        self.restore()
+        let restored = self.restore();
+        let display = async {
+            if self.alternate {
+                // CAN abandons any escape sequence interrupted by a failed draw.
+                self.file.write_all(b"\x18").await?;
+                self.file.write_all(RESET_ANSI_MODES.as_bytes()).await?;
+                self.file.write_all(b"\x1b[?1049l").await?;
+                self.alternate = false;
+            }
+            Ok(())
+        }
+        .await;
+        restored.and(display)
     }
 
     fn restore(&mut self) -> io::Result<()> {
-        if let Some(saved) = &self.saved {
+        while let Some(saved) = &self.saved {
             // SAFETY: The terminal and its original attributes remain live.
-            unsafe {
+            let result = unsafe {
                 cvt(libc::tcsetattr(
                     self.file.file().as_raw_fd(),
                     libc::TCSANOW,
                     saved,
-                ))?;
-            }
+                ))
+            };
+            match result {
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                result => result?,
+            };
             self.saved = None;
         }
         Ok(())
@@ -75,10 +92,11 @@ impl Tty {
 
 impl Drop for Tty {
     fn drop(&mut self) {
-        if self.saved.is_some() {
+        let _ = self.restore();
+        if self.alternate {
+            let _ = self.file.file().write_all(b"\x18");
             let _ = self.file.file().write_all(RESET_ANSI_MODES.as_bytes());
             let _ = self.file.file().write_all(b"\x1b[?1049l");
-            let _ = self.restore();
         }
     }
 }
