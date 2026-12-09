@@ -9,6 +9,8 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 pub const RESET_ANSI_MODES: &str = "\x1b[0m\x1b>\x1b[?1l\x1b[?9l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1005l\x1b[?1006l\x1b[?2004l\x1b[0 q\x1b[?25h";
 pub const VERSION: u16 = 1;
 pub const ANSI_DISPLAY: u32 = 1;
+pub const HISTORY: u32 = 2;
+pub const MAX_HISTORY: u16 = 128;
 pub const MAX_INPUT: usize = 4096;
 pub const MAX_REQUEST: usize = MAX_INPUT + 1;
 pub const MAX_RESPONSE: usize = 4 * 1024 * 1024;
@@ -150,6 +152,11 @@ pub enum Message {
         ansi: String,
     },
     Exit(i32),
+    History {
+        name: Name,
+        lines: u16,
+    },
+    HistoryText(String),
 }
 
 impl Message {
@@ -186,8 +193,13 @@ impl Message {
             Self::Snapshot { ansi, .. } => (13, 12 + ansi.len()),
             Self::Update { ansi, .. } => (14, 8 + ansi.len()),
             Self::Exit(_) => (15, 4),
+            Self::History { name, lines } if (1..=MAX_HISTORY).contains(lines) => {
+                (16, 2 + name.0.len())
+            }
+            Self::History { .. } => return Err(invalid("invalid history line count")),
+            Self::HistoryText(text) => (17, text.len()),
         };
-        let limit = if matches!(tag, 1 | 3..=9) {
+        let limit = if matches!(tag, 1 | 3..=9 | 16) {
             MAX_REQUEST
         } else {
             MAX_RESPONSE
@@ -245,6 +257,11 @@ impl Message {
                 out.extend(ansi.as_bytes());
             }
             Self::Exit(status) => out.extend(status.to_be_bytes()),
+            Self::History { name, lines } => {
+                out.extend(lines.to_be_bytes());
+                out.extend(name.0.as_bytes());
+            }
+            Self::HistoryText(text) => out.extend(text.as_bytes()),
         }
         Ok(out)
     }
@@ -310,6 +327,17 @@ impl Message {
                 ansi: text(std::mem::take(&mut fields))?.to_owned(),
             },
             15 => Self::Exit(i32::from_be_bytes(take(&mut fields)?)),
+            16 => {
+                let lines = u16::from_be_bytes(take(&mut fields)?);
+                if !(1..=MAX_HISTORY).contains(&lines) {
+                    return Err(invalid("invalid history line count"));
+                }
+                Self::History {
+                    lines,
+                    name: text(std::mem::take(&mut fields))?.parse()?,
+                }
+            }
+            17 => Self::HistoryText(text(std::mem::take(&mut fields))?.to_owned()),
             _ => return Err(invalid("unknown message tag or invalid payload")),
         };
         if !fields.is_empty() {
@@ -369,6 +397,8 @@ impl Incoming {
             (Self::Responses, 12) => 1..=1 + MAX_SESSIONS * (1 + MAX_NAME + 4),
             (Self::Responses, 13) => 13..=MAX_RESPONSE,
             (Self::Responses, 14) => 9..=MAX_RESPONSE,
+            (Self::Requests, 16) => 4..=3 + MAX_NAME,
+            (Self::Responses, 17) => 1..=MAX_RESPONSE,
             _ => return false,
         };
         sizes.contains(&size)
