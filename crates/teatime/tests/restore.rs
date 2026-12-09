@@ -1,0 +1,259 @@
+use std::{
+    fs::{self, DirBuilder, File},
+    mem::MaybeUninit,
+    os::{
+        fd::{AsRawFd, FromRawFd},
+        unix::{fs::DirBuilderExt, process::CommandExt},
+    },
+    path::PathBuf,
+    process::{Child, Command, ExitStatus, Stdio},
+    ptr,
+    sync::atomic::{AtomicU32, Ordering},
+    time::Duration,
+};
+
+use teatime_protocol::{ANSI_DISPLAY, FrameReader, Incoming, Message, Size, VERSION, write_frame};
+use teatime_unix::{PollFile, cvt};
+use tokio::{
+    io::AsyncWriteExt,
+    net::{UnixListener, unix::OwnedWriteHalf},
+    time::{sleep, timeout},
+};
+
+const WAIT: Duration = Duration::from_secs(4);
+static SERIAL: AtomicU32 = AtomicU32::new(0);
+
+struct Client {
+    child: Child,
+    directory: PathBuf,
+    host: UnixListener,
+    master: PollFile,
+    slave: File,
+    saved: libc::termios,
+}
+
+impl Client {
+    fn start() -> Self {
+        let directory = loop {
+            let path = std::env::temp_dir().join(format!(
+                "teatime-client-{}-{}",
+                std::process::id(),
+                SERIAL.fetch_add(1, Ordering::Relaxed)
+            ));
+            match DirBuilder::new().mode(0o700).create(&path) {
+                Ok(()) => break path,
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(error) => panic!("could not create fixture directory: {error}"),
+            }
+        };
+        let socket = directory.join("control.sock");
+        let host = UnixListener::bind(&socket).unwrap();
+        let (master, slave) = open_pty();
+        let saved = attributes(&slave);
+        assert_ne!(saved.c_lflag & libc::ICANON, 0);
+        let mut command = Command::new(env!("CARGO_BIN_EXE_teatime"));
+        command
+            .arg("--socket")
+            .arg(socket)
+            .args(["attach", "fixture"])
+            .stdin(Stdio::from(slave.try_clone().unwrap()))
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        // SAFETY: The child exclusively uses stdin as its new controlling TTY.
+        // Both operations are async-signal-safe and do not allocate.
+        unsafe {
+            command.pre_exec(|| {
+                cvt(libc::setsid())?;
+                cvt(libc::ioctl(libc::STDIN_FILENO, libc::TIOCSCTTY as _, 0))?;
+                Ok(())
+            });
+        }
+        let child = command.spawn().unwrap();
+        Self {
+            child,
+            directory,
+            host,
+            master,
+            slave,
+            saved,
+        }
+    }
+
+    async fn attach(&self, ansi: String) -> OwnedWriteHalf {
+        let (stream, _) = timeout(WAIT, self.host.accept()).await.unwrap().unwrap();
+        let (reader, mut writer) = stream.into_split();
+        let mut reader = FrameReader::new(reader, Incoming::Requests);
+        assert_eq!(
+            timeout(WAIT, reader.read()).await.unwrap().unwrap(),
+            Some(Message::hello())
+        );
+        write_frame(
+            &mut writer,
+            &Message::Welcome {
+                version: VERSION,
+                capabilities: ANSI_DISPLAY,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            timeout(WAIT, reader.read()).await.unwrap().unwrap(),
+            Some(Message::Attach {
+                size: Size::DEFAULT,
+                ..
+            })
+        ));
+        timeout(
+            WAIT,
+            write_frame(
+                &mut writer,
+                &Message::Snapshot {
+                    seq: 0,
+                    size: Size::DEFAULT,
+                    ansi,
+                },
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        writer
+    }
+
+    async fn read_through(&self, needle: &[u8]) {
+        timeout(WAIT, async {
+            let mut output = Vec::new();
+            let mut chunk = [0; 4096];
+            while !output.windows(needle.len()).any(|window| window == needle) {
+                let count = self.master.read(&mut chunk).await.unwrap();
+                assert!(count > 0);
+                output.extend_from_slice(&chunk[..count]);
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("missing TTY output {needle:?}"));
+    }
+
+    async fn exit(&mut self) -> ExitStatus {
+        timeout(WAIT, async {
+            loop {
+                if let Some(status) = self.child.try_wait().unwrap() {
+                    return status;
+                }
+                sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap()
+    }
+
+    fn assert_restored(&self) {
+        let current = attributes(&self.slave);
+        assert_eq!(current.c_iflag, self.saved.c_iflag);
+        assert_eq!(current.c_oflag, self.saved.c_oflag);
+        assert_eq!(current.c_cflag, self.saved.c_cflag);
+        assert_eq!(current.c_lflag, self.saved.c_lflag);
+        assert_eq!(current.c_cc, self.saved.c_cc);
+    }
+}
+
+impl Drop for Client {
+    fn drop(&mut self) {
+        if self.child.try_wait().ok().flatten().is_none() {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+        let _ = fs::remove_dir_all(&self.directory);
+    }
+}
+
+fn open_pty() -> (PollFile, File) {
+    let (mut master, mut slave) = (-1, -1);
+    let mut size = libc::winsize {
+        ws_row: 24,
+        ws_col: 80,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    };
+    // SAFETY: openpty receives writable outputs and a valid winsize pointer.
+    // Each returned descriptor becomes uniquely owned before another operation can fail.
+    let (master, slave) = unsafe {
+        cvt(libc::openpty(
+            &mut master,
+            &mut slave,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            &raw mut size,
+        ))
+        .unwrap();
+        (File::from_raw_fd(master), File::from_raw_fd(slave))
+    };
+    // SAFETY: Both descriptors are live and fcntl receives the matching integer flags.
+    unsafe {
+        for file in [&master, &slave] {
+            cvt(libc::fcntl(
+                file.as_raw_fd(),
+                libc::F_SETFD,
+                libc::FD_CLOEXEC,
+            ))
+            .unwrap();
+        }
+        let flags = cvt(libc::fcntl(master.as_raw_fd(), libc::F_GETFL)).unwrap();
+        cvt(libc::fcntl(
+            master.as_raw_fd(),
+            libc::F_SETFL,
+            flags | libc::O_NONBLOCK,
+        ))
+        .unwrap();
+    }
+    (PollFile::new(master).unwrap(), slave)
+}
+
+fn attributes(tty: &File) -> libc::termios {
+    let mut out = MaybeUninit::uninit();
+    // SAFETY: The TTY descriptor is live and tcgetattr initializes out on success.
+    unsafe {
+        cvt(libc::tcgetattr(tty.as_raw_fd(), out.as_mut_ptr())).unwrap();
+        out.assume_init()
+    }
+}
+
+#[tokio::test]
+async fn truncated_daemon_frame_restores_tty_and_leaves_alternate_screen() {
+    let mut client = Client::start();
+    let mut writer = client.attach("initial-screen".into()).await;
+    client.read_through(b"initial-screen").await;
+    assert_eq!(attributes(&client.slave).c_lflag & libc::ICANON, 0);
+    writer.write_all(b"\0\0\0\x0f\x0e\0").await.unwrap();
+    drop(writer);
+    client.read_through(b"\x1b[?1049l").await;
+    assert_eq!(client.exit().await.code(), Some(1));
+    client.assert_restored();
+}
+
+#[tokio::test]
+async fn signal_restores_termios_before_blocked_screen_cleanup() {
+    let mut client = Client::start();
+    let _writer = client.attach("x".repeat(512 * 1024)).await;
+    client.read_through(b"xxxxxxxxxxxxxxxx").await;
+    assert_eq!(attributes(&client.slave).c_lflag & libc::ICANON, 0);
+    // SAFETY: The positive PID belongs to the live child owned by Client.
+    unsafe {
+        cvt(libc::kill(
+            client.child.id().try_into().unwrap(),
+            libc::SIGTERM,
+        ))
+        .unwrap();
+    }
+    // Keep the master unread until the client has restored termios.
+    timeout(Duration::from_millis(800), async {
+        while attributes(&client.slave).c_lflag & libc::ICANON == 0 {
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    client.assert_restored();
+    client.read_through(b"\x1b[?1049l").await;
+    assert_eq!(client.exit().await.code(), Some(143));
+}
