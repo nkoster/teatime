@@ -9,7 +9,9 @@ license = "MIT"
 
 [workspace.dependencies]
 libc = "0.2"
+regex = { version = "1.13", default-features = false, features = ["std", "unicode-case", "unicode-perl"] }
 tokio = { version = "1.54", default-features = false }
 tracing = "0.1"
+unicode-width = "0.2"
 teatime-protocol = { path = "crates/teatime-protocol" }
 teatime-unix = { path = "crates/teatime-unix" }
