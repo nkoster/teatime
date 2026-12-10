@@ -13,7 +13,21 @@ pub const HISTORY: u32 = 2;
 pub const SERVER_CONTROL: u32 = 4;
 pub const MULTI_ATTACH: u32 = 8;
 pub const MULTIPLEX: u32 = 16;
+pub const SCROLLBACK: u32 = 32;
+pub const TERMINAL_META: u32 = 64;
+pub const MAX_ROWS: u16 = 500;
+pub const MAX_COLS: u16 = 1000;
 pub const MAX_HISTORY: u16 = 128;
+pub const DEFAULT_SCROLLBACK_LINES: u32 = 10_000;
+pub const MAX_SCROLLBACK_LINES: u32 = 50_000;
+pub const MAX_SCROLLBACK_SLICE: u16 = 512;
+pub const MAX_SEARCH_QUERY: usize = 256;
+pub const MAX_SEARCH_MATCHES: u16 = 1_000;
+pub const MAX_SEARCH_PREVIEW: usize = 160;
+pub const SEARCH_CASE_SENSITIVE: u8 = 1;
+pub const SEARCH_REGEX: u8 = 2;
+pub const MAX_HYPERLINKS: usize = 64;
+pub const MAX_HYPERLINK_URI: usize = 512;
 pub const MAX_INPUT: usize = 4096;
 pub const MAX_REQUEST: usize = MAX_INPUT + 1;
 pub const MAX_RESPONSE: usize = 4 * 1024 * 1024;
@@ -63,13 +77,13 @@ impl Size {
     };
 
     pub fn new(rows: u16, cols: u16) -> io::Result<Self> {
-        let rows = NonZeroU16::new(rows).filter(|n| n.get() <= 120);
-        let cols = NonZeroU16::new(cols).filter(|n| n.get() <= 300);
+        let rows = NonZeroU16::new(rows).filter(|n| n.get() <= MAX_ROWS);
+        let cols = NonZeroU16::new(cols).filter(|n| n.get() <= MAX_COLS);
         match (rows, cols) {
             (Some(rows), Some(cols)) => Ok(Self { rows, cols }),
-            _ => Err(invalid(
-                "terminal size must be within 1–120 rows and 1–300 columns",
-            )),
+            _ => Err(invalid(format!(
+                "terminal size must be within 1–{MAX_ROWS} rows and 1–{MAX_COLS} columns"
+            ))),
         }
     }
 
@@ -274,6 +288,104 @@ fn validate_title(title: &str) -> io::Result<()> {
     Ok(())
 }
 
+pub fn validate_hyperlink_uri(uri: &str) -> bool {
+    if uri.is_empty() || uri.len() > MAX_HYPERLINK_URI || uri.chars().any(char::is_control) {
+        return false;
+    }
+    uri.starts_with("https://")
+        || uri.starts_with("http://")
+        || uri.starts_with("mailto:")
+        || uri.starts_with("file://")
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum PaneTarget {
+    Session(Name),
+    Pane(u32),
+}
+
+impl PaneTarget {
+    fn encode(&self, out: &mut Vec<u8>) -> io::Result<()> {
+        match self {
+            Self::Session(name) => {
+                out.push(0);
+                out.push(name.0.len() as u8);
+                out.extend(name.0.as_bytes());
+                Ok(())
+            }
+            Self::Pane(pane_id) => {
+                if *pane_id == 0 {
+                    return Err(invalid("pane_id must be non-zero"));
+                }
+                out.push(1);
+                out.extend(pane_id.to_be_bytes());
+                Ok(())
+            }
+        }
+    }
+
+    fn encoded_len(&self) -> usize {
+        match self {
+            Self::Session(name) => 2 + name.0.len(),
+            Self::Pane(_) => 5,
+        }
+    }
+
+    fn decode(fields: &mut &[u8]) -> io::Result<Self> {
+        match take::<1>(fields)?[0] {
+            0 => {
+                let len = usize::from(take::<1>(fields)?[0]);
+                let name = text(take_slice(fields, len)?)?.parse()?;
+                Ok(Self::Session(name))
+            }
+            1 => {
+                let pane_id = u32::from_be_bytes(take(fields)?);
+                if pane_id == 0 {
+                    return Err(invalid("pane_id must be non-zero"));
+                }
+                Ok(Self::Pane(pane_id))
+            }
+            _ => Err(invalid("unknown pane target tag")),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SearchHit {
+    pub line: u32,
+    pub col: u16,
+    pub len: u16,
+    pub preview: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct HyperlinkSpan {
+    pub row: u16,
+    pub start_col: u16,
+    pub end_col: u16,
+    pub uri: String,
+}
+
+fn validate_preview(preview: &str) -> io::Result<()> {
+    if preview.len() > MAX_SEARCH_PREVIEW || preview.chars().any(char::is_control) {
+        return Err(invalid(
+            "search preview must be at most 160 UTF-8 bytes without control characters",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_hyperlink(link: &HyperlinkSpan) -> io::Result<()> {
+    if link.row >= MAX_ROWS
+        || link.start_col >= link.end_col
+        || link.end_col > MAX_COLS
+        || !validate_hyperlink_uri(&link.uri)
+    {
+        return Err(invalid("invalid hyperlink span"));
+    }
+    Ok(())
+}
+
 #[derive(Debug, Eq, PartialEq)]
 pub enum Message {
     Hello {
@@ -357,6 +469,32 @@ pub enum Message {
         session: Name,
         pane_id: u32,
         share_milli: u16,
+    },
+    ScrollbackQuery {
+        target: PaneTarget,
+        offset: u32,
+        limit: u16,
+    },
+    ScrollbackSlice {
+        total_lines: u32,
+        offset: u32,
+        rows: Vec<String>,
+    },
+    SearchQuery {
+        target: PaneTarget,
+        query: String,
+        flags: u8,
+        max_matches: u16,
+    },
+    SearchResults {
+        total_scrollback: u32,
+        screen_rows: u16,
+        truncated: bool,
+        hits: Vec<SearchHit>,
+    },
+    TerminalMeta {
+        title: String,
+        hyperlinks: Vec<HyperlinkSpan>,
     },
 }
 
@@ -497,8 +635,115 @@ impl Message {
                 }
                 (30, 6 + session.0.len())
             }
+            Self::ScrollbackQuery { target, limit, .. } => {
+                if !(1..=MAX_SCROLLBACK_SLICE).contains(limit) {
+                    return Err(invalid("invalid scrollback slice limit"));
+                }
+                if matches!(target, PaneTarget::Pane(0)) {
+                    return Err(invalid("pane_id must be non-zero"));
+                }
+                (31, 6 + target.encoded_len())
+            }
+            Self::ScrollbackSlice {
+                total_lines,
+                offset,
+                rows,
+            } => {
+                if rows.len() > usize::from(MAX_SCROLLBACK_SLICE) {
+                    return Err(invalid("scrollback slice exceeds row limit"));
+                }
+                let mut payload = Vec::new();
+                payload.extend(total_lines.to_be_bytes());
+                payload.extend(offset.to_be_bytes());
+                payload.extend((rows.len() as u16).to_be_bytes());
+                for row in rows {
+                    let row_len = u16::try_from(row.len())
+                        .map_err(|_| invalid("scrollback row exceeds u16 length limit"))?;
+                    payload.extend(row_len.to_be_bytes());
+                    payload.extend(row.as_bytes());
+                    if payload.len() >= MAX_RESPONSE {
+                        return Err(invalid("frame exceeds size limit"));
+                    }
+                }
+                return frame_from_payload(32, payload, MAX_RESPONSE);
+            }
+            Self::SearchQuery {
+                target,
+                query,
+                flags,
+                max_matches,
+            } => {
+                if flags & !(SEARCH_CASE_SENSITIVE | SEARCH_REGEX) != 0 {
+                    return Err(invalid("unknown search flags"));
+                }
+                if !(1..=MAX_SEARCH_MATCHES).contains(max_matches) {
+                    return Err(invalid("invalid max_matches"));
+                }
+                if !(1..=MAX_SEARCH_QUERY).contains(&query.len()) {
+                    return Err(invalid("invalid search query length"));
+                }
+                if matches!(target, PaneTarget::Pane(0)) {
+                    return Err(invalid("pane_id must be non-zero"));
+                }
+                (33, 5 + target.encoded_len() + query.len())
+            }
+            Self::SearchResults {
+                total_scrollback,
+                screen_rows,
+                truncated,
+                hits,
+            } => {
+                if *screen_rows == 0 || *screen_rows > MAX_ROWS {
+                    return Err(invalid("invalid screen_rows in search results"));
+                }
+                if hits.len() > usize::from(MAX_SEARCH_MATCHES) {
+                    return Err(invalid("search results exceed match limit"));
+                }
+                let mut payload = Vec::new();
+                payload.extend(total_scrollback.to_be_bytes());
+                payload.extend(screen_rows.to_be_bytes());
+                payload.push(u8::from(*truncated));
+                payload.extend((hits.len() as u16).to_be_bytes());
+                for hit in hits {
+                    if hit.len == 0 {
+                        return Err(invalid("search hit length must be non-zero"));
+                    }
+                    validate_preview(&hit.preview)?;
+                    payload.extend(hit.line.to_be_bytes());
+                    payload.extend(hit.col.to_be_bytes());
+                    payload.extend(hit.len.to_be_bytes());
+                    payload.push(hit.preview.len() as u8);
+                    payload.extend(hit.preview.as_bytes());
+                    if payload.len() >= MAX_RESPONSE {
+                        return Err(invalid("frame exceeds size limit"));
+                    }
+                }
+                return frame_from_payload(34, payload, MAX_RESPONSE);
+            }
+            Self::TerminalMeta { title, hyperlinks } => {
+                validate_title(title)?;
+                if hyperlinks.len() > MAX_HYPERLINKS {
+                    return Err(invalid("too many hyperlinks in terminal metadata"));
+                }
+                let mut payload = Vec::new();
+                payload.push(title.len() as u8);
+                payload.extend(title.as_bytes());
+                payload.push(hyperlinks.len() as u8);
+                for link in hyperlinks {
+                    validate_hyperlink(link)?;
+                    payload.extend(link.row.to_be_bytes());
+                    payload.extend(link.start_col.to_be_bytes());
+                    payload.extend(link.end_col.to_be_bytes());
+                    payload.extend((link.uri.len() as u16).to_be_bytes());
+                    payload.extend(link.uri.as_bytes());
+                    if payload.len() >= MAX_RESPONSE {
+                        return Err(invalid("frame exceeds size limit"));
+                    }
+                }
+                return frame_from_payload(35, payload, MAX_RESPONSE);
+            }
         };
-        let limit = if matches!(tag, 1 | 3..=9 | 16 | 18 | 20 | 21 | 23 | 25..=30) {
+        let limit = if matches!(tag, 1 | 3..=9 | 16 | 18 | 20 | 21 | 23 | 25..=31 | 33) {
             MAX_REQUEST
         } else {
             MAX_RESPONSE
@@ -633,6 +878,30 @@ impl Message {
                 out.extend(share_milli.to_be_bytes());
                 out.extend(session.0.as_bytes());
             }
+            Self::ScrollbackQuery {
+                target,
+                offset,
+                limit,
+            } => {
+                out.extend(offset.to_be_bytes());
+                out.extend(limit.to_be_bytes());
+                target.encode(&mut out)?;
+            }
+            Self::SearchQuery {
+                target,
+                query,
+                flags,
+                max_matches,
+            } => {
+                out.push(*flags);
+                out.extend(max_matches.to_be_bytes());
+                target.encode(&mut out)?;
+                out.extend((query.len() as u16).to_be_bytes());
+                out.extend(query.as_bytes());
+            }
+            Self::ScrollbackSlice { .. }
+            | Self::SearchResults { .. }
+            | Self::TerminalMeta { .. } => unreachable!("early-returned frame"),
         }
         Ok(out)
     }
@@ -851,6 +1120,126 @@ impl Message {
                     share_milli,
                 }
             }
+            31 => {
+                let offset = u32::from_be_bytes(take(&mut fields)?);
+                let limit = u16::from_be_bytes(take(&mut fields)?);
+                if !(1..=MAX_SCROLLBACK_SLICE).contains(&limit) {
+                    return Err(invalid("invalid scrollback slice limit"));
+                }
+                let target = PaneTarget::decode(&mut fields)?;
+                Self::ScrollbackQuery {
+                    target,
+                    offset,
+                    limit,
+                }
+            }
+            32 => {
+                let total_lines = u32::from_be_bytes(take(&mut fields)?);
+                let offset = u32::from_be_bytes(take(&mut fields)?);
+                let row_count = usize::from(u16::from_be_bytes(take(&mut fields)?));
+                if row_count > usize::from(MAX_SCROLLBACK_SLICE) {
+                    return Err(invalid("scrollback slice exceeds row limit"));
+                }
+                let mut rows = Vec::with_capacity(row_count);
+                for _ in 0..row_count {
+                    let row_len = usize::from(u16::from_be_bytes(take(&mut fields)?));
+                    let row = text(take_slice(&mut fields, row_len)?)?.to_owned();
+                    rows.push(row);
+                }
+                Self::ScrollbackSlice {
+                    total_lines,
+                    offset,
+                    rows,
+                }
+            }
+            33 => {
+                let flags = take::<1>(&mut fields)?[0];
+                if flags & !(SEARCH_CASE_SENSITIVE | SEARCH_REGEX) != 0 {
+                    return Err(invalid("unknown search flags"));
+                }
+                let max_matches = u16::from_be_bytes(take(&mut fields)?);
+                if !(1..=MAX_SEARCH_MATCHES).contains(&max_matches) {
+                    return Err(invalid("invalid max_matches"));
+                }
+                let target = PaneTarget::decode(&mut fields)?;
+                let query_len = usize::from(u16::from_be_bytes(take(&mut fields)?));
+                if !(1..=MAX_SEARCH_QUERY).contains(&query_len) {
+                    return Err(invalid("invalid search query length"));
+                }
+                let query = text(take_slice(&mut fields, query_len)?)?.to_owned();
+                Self::SearchQuery {
+                    target,
+                    query,
+                    flags,
+                    max_matches,
+                }
+            }
+            34 => {
+                let total_scrollback = u32::from_be_bytes(take(&mut fields)?);
+                let screen_rows = u16::from_be_bytes(take(&mut fields)?);
+                if screen_rows == 0 || screen_rows > MAX_ROWS {
+                    return Err(invalid("invalid screen_rows in search results"));
+                }
+                let truncated = match take::<1>(&mut fields)?[0] {
+                    0 => false,
+                    1 => true,
+                    _ => return Err(invalid("invalid truncated flag")),
+                };
+                let hit_count = usize::from(u16::from_be_bytes(take(&mut fields)?));
+                if hit_count > usize::from(MAX_SEARCH_MATCHES) {
+                    return Err(invalid("search results exceed match limit"));
+                }
+                let mut hits = Vec::with_capacity(hit_count);
+                for _ in 0..hit_count {
+                    let line = u32::from_be_bytes(take(&mut fields)?);
+                    let col = u16::from_be_bytes(take(&mut fields)?);
+                    let len = u16::from_be_bytes(take(&mut fields)?);
+                    if len == 0 {
+                        return Err(invalid("search hit length must be non-zero"));
+                    }
+                    let preview_len = usize::from(take::<1>(&mut fields)?[0]);
+                    let preview = text(take_slice(&mut fields, preview_len)?)?.to_owned();
+                    validate_preview(&preview)?;
+                    hits.push(SearchHit {
+                        line,
+                        col,
+                        len,
+                        preview,
+                    });
+                }
+                Self::SearchResults {
+                    total_scrollback,
+                    screen_rows,
+                    truncated,
+                    hits,
+                }
+            }
+            35 => {
+                let title_len = usize::from(take::<1>(&mut fields)?[0]);
+                let title = text(take_slice(&mut fields, title_len)?)?.to_owned();
+                validate_title(&title)?;
+                let link_count = usize::from(take::<1>(&mut fields)?[0]);
+                if link_count > MAX_HYPERLINKS {
+                    return Err(invalid("too many hyperlinks in terminal metadata"));
+                }
+                let mut hyperlinks = Vec::with_capacity(link_count);
+                for _ in 0..link_count {
+                    let row = u16::from_be_bytes(take(&mut fields)?);
+                    let start_col = u16::from_be_bytes(take(&mut fields)?);
+                    let end_col = u16::from_be_bytes(take(&mut fields)?);
+                    let uri_len = usize::from(u16::from_be_bytes(take(&mut fields)?));
+                    let uri = text(take_slice(&mut fields, uri_len)?)?.to_owned();
+                    let link = HyperlinkSpan {
+                        row,
+                        start_col,
+                        end_col,
+                        uri,
+                    };
+                    validate_hyperlink(&link)?;
+                    hyperlinks.push(link);
+                }
+                Self::TerminalMeta { title, hyperlinks }
+            }
             _ => return Err(invalid("unknown message tag or invalid payload")),
         };
         if !fields.is_empty() {
@@ -858,6 +1247,19 @@ impl Message {
         }
         Ok(message)
     }
+}
+
+fn frame_from_payload(tag: u8, payload: Vec<u8>, limit: usize) -> io::Result<Vec<u8>> {
+    if payload.len() >= limit {
+        return Err(invalid("frame exceeds size limit"));
+    }
+    let length =
+        u32::try_from(payload.len() + 1).map_err(|_| invalid("frame exceeds size limit"))?;
+    let mut out = Vec::with_capacity(payload.len() + 5);
+    out.extend(length.to_be_bytes());
+    out.push(tag);
+    out.extend(payload);
+    Ok(out)
 }
 
 fn take<const N: usize>(fields: &mut &[u8]) -> io::Result<[u8; N]> {
@@ -929,6 +1331,11 @@ impl Incoming {
             (Self::Requests, 28) => 10..=9 + MAX_NAME,
             (Self::Requests, 29) => 8..=7 + MAX_NAME + MAX_TITLE,
             (Self::Requests, 30) => 8..=7 + MAX_NAME,
+            (Self::Requests, 31) => 10..=9 + MAX_NAME,
+            (Self::Responses, 32) => 11..=MAX_RESPONSE,
+            (Self::Requests, 33) => 10..=8 + MAX_NAME + MAX_SEARCH_QUERY,
+            (Self::Responses, 34) => 10..=MAX_RESPONSE,
+            (Self::Responses, 35) => 3..=MAX_RESPONSE,
             _ => return false,
         };
         sizes.contains(&size)
@@ -1082,11 +1489,33 @@ mod tests {
                 pane_id: 2,
                 share_milli: 600,
             },
+            Message::ScrollbackQuery {
+                target: PaneTarget::Session(name.clone()),
+                offset: 120,
+                limit: 64,
+            },
+            Message::ScrollbackQuery {
+                target: PaneTarget::Pane(3),
+                offset: 0,
+                limit: 32,
+            },
+            Message::SearchQuery {
+                target: PaneTarget::Session(name.clone()),
+                query: "error.*timeout".into(),
+                flags: SEARCH_CASE_SENSITIVE | SEARCH_REGEX,
+                max_matches: 200,
+            },
         ];
         let responses = [
             Message::Welcome {
                 version: 1,
-                capabilities: ANSI_DISPLAY | HISTORY | SERVER_CONTROL | MULTI_ATTACH | MULTIPLEX,
+                capabilities: ANSI_DISPLAY
+                    | HISTORY
+                    | SERVER_CONTROL
+                    | MULTI_ATTACH
+                    | MULTIPLEX
+                    | SCROLLBACK
+                    | TERMINAL_META,
             },
             Message::Ok,
             Message::Error {
@@ -1144,6 +1573,31 @@ mod tests {
                     },
                 }],
             }),
+            Message::ScrollbackSlice {
+                total_lines: 1024,
+                offset: 64,
+                rows: vec!["\x1b[32mok\x1b[0m".into(), "plain line".into()],
+            },
+            Message::SearchResults {
+                total_scrollback: 1024,
+                screen_rows: 24,
+                truncated: true,
+                hits: vec![SearchHit {
+                    line: 42,
+                    col: 7,
+                    len: 5,
+                    preview: "found error here".into(),
+                }],
+            },
+            Message::TerminalMeta {
+                title: "nvim src/main.rs".into(),
+                hyperlinks: vec![HyperlinkSpan {
+                    row: 2,
+                    start_col: 4,
+                    end_col: 18,
+                    uri: "https://example.com/docs".into(),
+                }],
+            },
         ];
         assert_eq!(
             Message::hello().encode().unwrap(),
@@ -1219,6 +1673,12 @@ mod tests {
             (Incoming::Requests, [0, 0, 0, 21, 19]),
             (Incoming::Responses, [0, 0, 0, 20, 19]),
             (Incoming::Responses, [0, 0, 0, 1, 18]),
+            (Incoming::Requests, [0, 0, 0, 9, 31]),
+            (Incoming::Responses, [0, 0, 0, 10, 32]),
+            (Incoming::Requests, [0, 0, 0, 9, 33]),
+            (Incoming::Responses, [0, 0, 0, 9, 34]),
+            (Incoming::Responses, [0, 0, 0, 2, 35]),
+            (Incoming::Requests, [0, 0, 0, 3, 35]),
         ] {
             let (mut output, input) = tokio::io::duplex(16);
             output.write_all(&prefix).await.unwrap();
@@ -1247,7 +1707,7 @@ mod tests {
             input.push(if iteration % 3 == 0 {
                 next()
             } else {
-                next() % 32
+                next() % 40
             });
             input.extend((0..length).map(|_| next()));
             for incoming in [Incoming::Requests, Incoming::Responses] {
