@@ -7,7 +7,7 @@ running. The Linux milestone requires real PTY I/O, kernel resize, independent
 session and client lifetimes, a fresh screen snapshot on attach, deterministic
 leader reaping, resource cleanup, integration coverage and clean Cargo checks.
 
-The workspace has four crates. The dependency direction is:
+The workspace has five crates. The dependency direction is:
 
 - `teatime-protocol` defines bounded messages and framing over an asynchronous
   byte stream. It has no Unix or terminal dependency.
@@ -15,6 +15,8 @@ The workspace has four crates. The dependency direction is:
   shared local transport identity and descriptor helpers.
 - `teatimed` uses both libraries and owns the Unix listener, session registry,
   PTY and terminal state. The PTY module is the Unix process boundary.
+- `teatime-config` handles user preferences, XDG storage, bounded Lua evaluation,
+  keybindings and config migration for the CLI and GUI.
 - `teatime` owns the native GUI, local TTY and shared session client. The
   optional `gui` feature enables graphics. Both `teatime server` and the
   independent `teatimed` binary use the same headless daemon library.
