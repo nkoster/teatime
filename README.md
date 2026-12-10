@@ -59,11 +59,22 @@ before or after the command. The default socket is
 path and a private parent directory owned by the account. The daemon creates
 the immediate parent if necessary.
 
-The daemon allows one attachment per session. The GUI's **View → History**
-reads up to 128 retained rows from the server. Sessions live until the shell
-exits or the daemon stops. For remote sessions, add an OpenSSH destination in
-Settings. The destination needs `teatime` on its remote PATH and a working
-OpenSSH authentication setup.
+The CLI can also inspect and manage server-owned windows and split panes,
+attach multiple clients concurrently (`--exclusive` for single-client mode),
+and control running graphical windows over UID-verified client IPC:
+
+```sh
+target/debug/teatime session layout dev --json
+target/debug/teatime pane split dev 1 right
+target/debug/teatime window new dev logs
+target/debug/teatime clients --json
+target/debug/teatime -C gui-1234 action client.sidebar.toggle
+```
+
+The GUI's **View → History** reads up to 128 retained rows from the server.
+Sessions live until the shell exits or the daemon stops. For remote sessions,
+add an OpenSSH destination in Settings. The destination needs `teatime` on its
+remote PATH and a working OpenSSH authentication setup.
 
 On Linux, `make release` installs the binaries under `~/.local/bin`.
 `make install-desktop` installs the launcher and icon under the XDG data
