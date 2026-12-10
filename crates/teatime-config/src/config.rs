@@ -10,12 +10,14 @@ use teatime_protocol::invalid;
 use crate::{
     action::Action,
     keybind::{
-        ActiveBinding, BindingEntry, KeybindingsConfig, locate_json_binding_lines, resolve_bindings,
+        ActiveBinding, BindingEntry, BindingSource, KeybindingsConfig, locate_json_binding_lines,
+        resolve_bindings,
     },
     storage::{self, Paths},
 };
 
-const VERSION: u64 = 2;
+const VERSION: u64 = 3;
+const THEME_VERSION: u64 = 2;
 const MAX_THEMES: usize = 32;
 
 macro_rules! options {
@@ -31,6 +33,11 @@ options!(Scheme {
     Dark
 });
 options!(Interface { Classic, Glass });
+options!(Icon {
+    Classic,
+    Midnight,
+    Porcelain
+});
 options!(Toolbar {
     Above,
     Below,
@@ -53,6 +60,7 @@ pub struct Appearance {
     pub light_theme: String,
     pub dark_theme: String,
     pub opacity: f32,
+    pub icon: Icon,
 }
 
 impl Default for Appearance {
@@ -65,6 +73,7 @@ impl Default for Appearance {
             light_theme: "Porcelain".into(),
             dark_theme: "Juniper".into(),
             opacity: 0.88,
+            icon: Icon::Classic,
         }
     }
 }
@@ -91,6 +100,8 @@ impl Default for Window {
 #[serde(default, deny_unknown_fields)]
 pub struct Terminal {
     pub font_file: Option<PathBuf>,
+    pub font_family: Option<String>,
+    pub mouse_reporting: bool,
     pub font_size: f32,
     pub line_height: f32,
     pub cursor: Cursor,
@@ -105,6 +116,8 @@ impl Default for Terminal {
     fn default() -> Self {
         Self {
             font_file: None,
+            font_family: None,
+            mouse_reporting: true,
             font_size: 15.0,
             line_height: 1.24,
             cursor: Cursor::Block,
@@ -152,6 +165,8 @@ pub struct Config {
     pub server: Server,
     pub custom_themes: Vec<Theme>,
     pub remote_hosts: Vec<Remote>,
+    #[serde(skip)]
+    pub(crate) binding_sources: std::collections::BTreeMap<String, BindingSource>,
 }
 
 impl Default for Config {
@@ -166,12 +181,18 @@ impl Default for Config {
             server: Server::default(),
             custom_themes: Vec::new(),
             remote_hosts: Vec::new(),
+            binding_sources: Default::default(),
         }
     }
 }
 
 impl Config {
     pub fn load(paths: &Paths) -> io::Result<Self> {
+        let base = Self::load_json(paths)?;
+        crate::lua::Layer::load(paths)?.apply(&base)
+    }
+
+    pub fn load_json(paths: &Paths) -> io::Result<Self> {
         let Some(mut value) = storage::read::<Value>(&paths.config_file())? else {
             return Ok(Self::default());
         };
@@ -205,6 +226,9 @@ impl Config {
         }
         if version == 1 {
             migrate_v1_shortcuts(object)?;
+            version = 2;
+        }
+        if version == 2 {
             version = VERSION;
         }
         if version != VERSION {
@@ -220,19 +244,28 @@ impl Config {
         let path = paths.map(Paths::config_file);
         let lines = match &path {
             Some(file) if !self.keybindings.bindings.is_empty() => {
-                let text = std::fs::read_to_string(file).unwrap_or_default();
-                locate_json_binding_lines(&text, &self.keybindings.bindings)
+                let text = storage::read_bytes(file)?.unwrap_or_default();
+                locate_json_binding_lines(
+                    &String::from_utf8_lossy(&text),
+                    &self.keybindings.bindings,
+                )
             }
             _ => Vec::new(),
         };
-        resolve_bindings(&self.keybindings, path.as_deref(), &lines)
+        let mut bindings = resolve_bindings(&self.keybindings, path.as_deref(), &lines)?;
+        for binding in &mut bindings {
+            if let Some(source) = self.binding_sources.get(&binding.keys) {
+                binding.source = source.clone();
+            }
+        }
+        Ok(bindings)
     }
 
     pub fn save(&self, paths: &Paths, expected: &Self) -> io::Result<()> {
         self.validate()?;
         let path = paths.config_file();
         let _lock = storage::lock(&path)?;
-        if &Self::load(paths)? != expected {
+        if &Self::load_json(paths)? != expected {
             return Err(io::Error::other(
                 "configuration changed on disk; reload before saving",
             ));
@@ -268,6 +301,14 @@ impl Config {
             .is_some_and(|path| !path.is_absolute())
         {
             return Err(invalid("the terminal font file must be an absolute path"));
+        }
+        if self
+            .terminal
+            .font_family
+            .as_ref()
+            .is_some_and(|family| !valid_label(family))
+        {
+            return Err(invalid("invalid terminal font family"));
         }
         self.keybindings.validate()?;
         if self.remote_hosts.len() > 16 {
@@ -356,7 +397,6 @@ fn migrate_v1_shortcuts(object: &mut serde_json::Map<String, Value>) -> io::Resu
     Ok(())
 }
 
-#[cfg(feature = "gui")]
 pub fn fallback_theme(dark: bool) -> &'static Theme {
     let [juniper, porcelain, _] = &*BUILTINS;
     if dark { juniper } else { porcelain }
@@ -436,7 +476,7 @@ impl Theme {
     pub fn import(path: &Path) -> io::Result<Self> {
         let file: ThemeFile = storage::read(path)?
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "theme file not found"))?;
-        if file.version != VERSION {
+        if file.version != THEME_VERSION {
             return Err(invalid("unsupported theme version"));
         }
         file.theme.validate()?;
@@ -448,7 +488,7 @@ impl Theme {
         storage::write(
             path,
             &ThemeFile {
-                version: VERSION,
+                version: THEME_VERSION,
                 theme: self.clone(),
             },
         )
@@ -509,7 +549,7 @@ mod tests {
         )
         .unwrap();
         let old = Config::load(&paths).unwrap();
-        assert_eq!(old.version, 2);
+        assert_eq!(old.version, 3);
         assert_eq!(old.appearance.dark_theme, "Ember");
         assert!(defaults.save(&paths, &defaults).is_err());
         defaults.save(&paths, &old).unwrap();
@@ -517,7 +557,7 @@ mod tests {
     }
 
     #[test]
-    fn migrates_v1_shortcuts_into_v2_keybindings_and_tracks_lines() {
+    fn migrates_v1_shortcuts_and_tracks_lines() {
         let temp = Temp::new();
         let paths = temp.paths();
         storage::write(
@@ -532,7 +572,7 @@ mod tests {
         )
         .unwrap();
         let migrated = Config::load(&paths).unwrap();
-        assert_eq!(migrated.version, 2);
+        assert_eq!(migrated.version, 3);
         let active = migrated.active_bindings(None).unwrap();
         assert!(
             active
