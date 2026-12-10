@@ -1,0 +1,16 @@
+[keys]
+prefix = "ctrl+space"
+split_vertical = "prefix+v"
+split_horizontal = "prefix+minus"
+focus_pane_left = ["prefix+h", "alt+h"]
+new_tab = "prefix+c"
+[[keys.command]]
+key = "prefix+x"
+command = "external shell command"
+
+[ui]
+copy_on_select = false
+mouse_capture = false
+
+[advanced]
+scrollback_limit_bytes = 9000000
