@@ -2,7 +2,7 @@
 
 //! Teatime v1 message schema and framing for reliable byte streams.
 
-use std::{fmt, io, num::NonZeroU16, str::FromStr};
+use std::{collections::BTreeSet, fmt, io, num::NonZeroU16, str::FromStr};
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
@@ -37,6 +37,66 @@ pub const MAX_PANES_PER_WINDOW: usize = 16;
 pub const MAX_PANES: usize = 64;
 pub const MAX_TITLE: usize = 64;
 const MAX_NAME: usize = 64;
+
+/// Accept only the complete sequences used by the ANSI screen projection.
+/// Validate an entire frame before forwarding it to a physical terminal.
+pub fn validate_display_ansi(input: &str) -> io::Result<()> {
+    validate_ansi(input, false)
+}
+
+fn validate_ansi(mut input: &str, sgr_only: bool) -> io::Result<()> {
+    const BAD: &str = "unexpected control sequence in terminal projection";
+    loop {
+        let (plain, rest) = input.split_once('\x1b').unwrap_or((input, ""));
+        if plain
+            .chars()
+            .any(|ch| ch.is_control() && !matches!(ch, '\r' | '\n' | '\t' | '\x08'))
+        {
+            return Err(invalid(BAD));
+        }
+        if plain.len() == input.len() {
+            return Ok(());
+        }
+        if let Some(csi) = rest.strip_prefix('[') {
+            let index = csi
+                .bytes()
+                .take(64)
+                .position(|b| (0x40..=0x7e).contains(&b))
+                .ok_or_else(|| invalid(BAD))?;
+            let (params, command) = csi.split_at(index);
+            let final_byte = command.as_bytes()[0];
+            let numeric = || params.bytes().all(|b| b.is_ascii_digit() || b == b';');
+            let valid = match final_byte {
+                b'm' => numeric(),
+                b'H' | b'C' | b'X' if !sgr_only => numeric(),
+                b'J' if !sgr_only => matches!(params, "" | "0" | "2"),
+                b'K' if !sgr_only => matches!(params, "" | "0"),
+                b'q' if !sgr_only => {
+                    matches!(params, "0 " | "1 " | "2 " | "3 " | "4 " | "5 " | "6 ")
+                }
+                b'h' | b'l' if !sgr_only => matches!(
+                    params,
+                    "?1" | "?9" | "?25" | "?1000" | "?1002" | "?1003" | "?1005" | "?1006" | "?2004"
+                ),
+                _ => false,
+            };
+            if !valid {
+                return Err(invalid(BAD));
+            }
+            input = &command[1..];
+        } else if !sgr_only && matches!(rest.as_bytes().first(), Some(b'7' | b'8' | b'=' | b'>')) {
+            input = &rest[1..];
+        } else {
+            return Err(invalid(BAD));
+        }
+    }
+}
+
+fn display_text(fields: &[u8]) -> io::Result<String> {
+    let ansi = text(fields)?;
+    validate_display_ansi(ansi)?;
+    Ok(ansi.to_owned())
+}
 
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub struct Name(String);
@@ -277,6 +337,55 @@ pub struct SessionLayout {
     pub session: Name,
     pub active_window: u32,
     pub windows: Vec<WindowLayout>,
+}
+
+impl SessionLayout {
+    fn validate(&self) -> io::Result<()> {
+        if self.windows.is_empty() || self.windows.len() > MAX_WINDOWS_PER_SESSION {
+            return Err(invalid("invalid window count in session layout"));
+        }
+        let mut windows = BTreeSet::new();
+        let mut panes = BTreeSet::new();
+        for window in &self.windows {
+            if window.id == 0 || !windows.insert(window.id) {
+                return Err(invalid("invalid or duplicate window ID"));
+            }
+            let mut ids = BTreeSet::new();
+            window.root.collect_panes(&mut ids, 0)?;
+            if !ids.contains(&window.active_pane) {
+                return Err(invalid("active pane is not in its window"));
+            }
+            for pane in ids {
+                if !panes.insert(pane) || panes.len() > MAX_PANES {
+                    return Err(invalid("duplicate pane ID or too many panes in session"));
+                }
+            }
+        }
+        if !windows.contains(&self.active_window) {
+            return Err(invalid("active window is not in its session"));
+        }
+        Ok(())
+    }
+}
+
+impl LayoutNode {
+    fn collect_panes(&self, ids: &mut BTreeSet<u32>, depth: usize) -> io::Result<()> {
+        if depth > MAX_PANES_PER_WINDOW {
+            return Err(invalid("layout tree exceeds depth limit"));
+        }
+        match self {
+            Self::Leaf { pane_id, .. } => {
+                if *pane_id == 0 || !ids.insert(*pane_id) || ids.len() > MAX_PANES_PER_WINDOW {
+                    return Err(invalid("invalid pane ID or too many panes in window"));
+                }
+            }
+            Self::Split { first, second, .. } => {
+                first.collect_panes(ids, depth + 1)?;
+                second.collect_panes(ids, depth + 1)?;
+            }
+        }
+        Ok(())
+    }
 }
 
 fn validate_title(title: &str) -> io::Result<()> {
@@ -542,9 +651,7 @@ impl Message {
             Self::Shutdown => (20, 0),
             Self::LayoutQuery(name) => (21, name.0.len()),
             Self::Layout(layout) => {
-                if layout.windows.is_empty() || layout.windows.len() > MAX_WINDOWS_PER_SESSION {
-                    return Err(invalid("invalid window count in session layout"));
-                }
+                layout.validate()?;
                 let mut payload = Vec::new();
                 payload.push(layout.session.0.len() as u8);
                 payload.extend(layout.session.0.as_bytes());
@@ -960,11 +1067,11 @@ impl Message {
             13 => Self::Snapshot {
                 seq: u64::from_be_bytes(take(&mut fields)?),
                 size: size(&mut fields)?,
-                ansi: text(std::mem::take(&mut fields))?.to_owned(),
+                ansi: display_text(std::mem::take(&mut fields))?,
             },
             14 => Self::Update {
                 seq: u64::from_be_bytes(take(&mut fields)?),
-                ansi: text(std::mem::take(&mut fields))?.to_owned(),
+                ansi: display_text(std::mem::take(&mut fields))?,
             },
             15 => Self::Exit(i32::from_be_bytes(take(&mut fields)?)),
             16 => {
@@ -977,7 +1084,16 @@ impl Message {
                     name: text(std::mem::take(&mut fields))?.parse()?,
                 }
             }
-            17 => Self::HistoryText(text(std::mem::take(&mut fields))?.to_owned()),
+            17 => {
+                let plain = text(std::mem::take(&mut fields))?;
+                if plain
+                    .chars()
+                    .any(|ch| ch.is_control() && !matches!(ch, '\r' | '\n' | '\t'))
+                {
+                    return Err(invalid("history text contains terminal controls"));
+                }
+                Self::HistoryText(plain.to_owned())
+            }
             18 => Self::Status,
             19 => Self::ServerStatus(ServerStatus {
                 pid: u32::from_be_bytes(take(&mut fields)?),
@@ -1020,11 +1136,13 @@ impl Message {
                         root,
                     });
                 }
-                Self::Layout(SessionLayout {
+                let layout = SessionLayout {
                     session,
                     active_window,
                     windows,
-                })
+                };
+                layout.validate()?;
+                Self::Layout(layout)
             }
             23 => {
                 let pane_id = u32::from_be_bytes(take(&mut fields)?);
@@ -1143,8 +1261,9 @@ impl Message {
                 let mut rows = Vec::with_capacity(row_count);
                 for _ in 0..row_count {
                     let row_len = usize::from(u16::from_be_bytes(take(&mut fields)?));
-                    let row = text(take_slice(&mut fields, row_len)?)?.to_owned();
-                    rows.push(row);
+                    let row = text(take_slice(&mut fields, row_len)?)?;
+                    validate_ansi(row, true)?;
+                    rows.push(row.to_owned());
                 }
                 Self::ScrollbackSlice {
                     total_lines,

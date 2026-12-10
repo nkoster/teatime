@@ -8,4 +8,5 @@ license.workspace = true
 tokio = { workspace = true, features = ["io-util"] }
 
 [dev-dependencies]
+proptest = { version = "1.11", default-features = false, features = ["std"] }
 tokio = { workspace = true, features = ["macros", "rt"] }
