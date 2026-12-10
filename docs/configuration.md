@@ -1,0 +1,86 @@
+# Configuration
+
+Run `teatime config paths` to locate `config.json` and `init.lua`. On Linux
+they live under `$XDG_CONFIG_HOME/teatime`, with `~/.config/teatime` as the
+fallback. Teatime starts with built-in defaults, overlays the JSON file, then
+applies Lua declarations in order. Settings and `teatime config set` edit
+JSON. `teatime config show` shows the effective configuration.
+
+## init.lua
+
+```lua
+teatime.config {
+  appearance = { toolbar = "left", icon = "midnight" },
+  terminal = { font_family = "DejaVu Sans Mono", font_size = 16 },
+  keybindings = { prefix = "Ctrl+A" },
+}
+
+teatime.bind {
+  keys = "Prefix V",
+  action = "pane.split",
+  args = { direction = "right" },
+}
+
+teatime.bind { keys = "F11", action = "client.window.fullscreen", enabled = false }
+teatime.remote { label = "Dev", host = "niels@dev.example.com" }
+```
+
+- `teatime.config` accepts partial `appearance`, `window`, `terminal`,
+  `server` and `keybindings` tables. Settings use the names and types shown
+  by `config show`. Set the prefix before declaring bindings. Theme selection
+  can refer to themes already defined in JSON or earlier in Lua.
+- `teatime.bind` accepts the same `keys`, `action`, `args` and optional
+  `enabled` properties as JSON. It replaces a binding with the same normalized
+  sequence, including built-ins. An entry with `enabled = false` disables the
+  sequence. Use `teatime config list-bindings --json` to see the action, its
+  arguments and the Lua call site.
+- `teatime.theme` accepts a theme table with `name`, `foreground`,
+  `background`, `cursor`, `selection` and `palette`. Colors use `#RRGGBB`
+  and `palette` is a Lua array with 16 entries. Names match case-sensitively
+  and replace custom themes with the same name.
+- `teatime.remote` accepts a `label` and SSH `host`. The destination is the
+  merge key for entries from JSON and Lua.
+
+Only the Teatime API is available globally. Use local variables and functions
+for reuse. The file watcher checks both files, including replacement and
+removal. `client.config.reload` (Ctrl+Shift+R by default) reloads immediately.
+If a reload fails, the GUI reports the source location and continues using its
+last accepted preferences and live terminal attachments. Server scrollback
+limits are applied when the daemon starts. Open attachments keep their
+existing connection when the configured socket changes.
+
+## Import settings
+
+```sh
+teatime config migrate tmux --file ~/.tmux.conf --dry-run
+teatime config migrate ghostty --dry-run --json
+teatime config migrate herd --file ~/.config/herdr/config.toml
+```
+
+Without `--file`, import checks the usual config files for the source program.
+A dry run prints the same per-directive report and JSON candidate that would
+be applied. JSON output also shows the effective configuration after Lua.
+Import changes the compatible JSON fields and leaves unrelated settings in
+place. Source files are read as data. Includes, shell commands and plugin
+directives are reported as skipped.
+
+| Source | Supported |
+| --- | --- |
+| tmux | Global prefix, history limit, mouse reporting preference, simple `bind-key` and `unbind-key` entries for the root and prefix tables, and compatible split, pane and window actions. |
+| Ghostty | Monospace font family and size, supported opacity, foreground/background/cursor/selection colors, ANSI palette indexes 0–15, simple bindings, and single local named themes. The importer looks for theme files under the source directory's `themes/`, the Ghostty user directories, `$GHOSTTY_RESOURCES_DIR/themes` and standard shared-data locations. Inline colors take precedence over a named theme. |
+| Herdr (`herd`) | A single prefix, compatible pane and tab bindings (including arrays of shortcuts), mouse capture and copy on selection. Herdr's byte-based history limit has no direct conversion to Teatime's line limit. |
+
+Teatime maps imported mouse preferences to graphical terminal mouse reporting.
+Font families resolve against the installed fonts visible to the graphical
+client. Teatime uses its bundled monospace font if the requested face is absent
+or unusable. Window icon support depends on the compositor.
+
+The first-run wizard can preview and apply detected imports, select an icon
+variant, add a CLI symlink in `~/.local/bin`, and install a Linux launcher under
+`$XDG_DATA_HOME`. CLI and launcher setup run when their respective buttons are
+clicked. Existing files at those destinations are preserved.
+
+Source formats are documented in the [tmux manual](https://www.man7.org/linux/man-pages/man1/tmux.1.html),
+[Ghostty configuration reference](https://ghostty.org/docs/config/reference),
+[Ghostty action reference](https://ghostty.org/docs/config/keybind/reference)
+and [Herdr config reference](https://herdr.dev/tui/docs/config-reference/).
