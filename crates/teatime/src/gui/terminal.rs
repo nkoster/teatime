@@ -4,7 +4,9 @@ use eframe::egui::{
     self, Color32, Event, FontId, Key, Modifiers, PointerButton, Pos2, Rect, Response, Sense,
     Stroke, Ui, Vec2, pos2, vec2,
 };
-use teatime_protocol::{ANSI_DISPLAY, ErrorCode, HISTORY, MAX_INPUT, Message, Name, Size, invalid};
+use teatime_protocol::{
+    ANSI_DISPLAY, ErrorCode, HISTORY, MAX_INPUT, MULTI_ATTACH, Message, Name, Size, invalid,
+};
 use tokio::{
     runtime::Handle,
     sync::{mpsc, watch},
@@ -712,11 +714,28 @@ async fn drive(
             }
         }
     }
-    let mut client = Client::connect(&connection.target).await?;
+    let mut client =
+        Client::connect_negotiated(&connection.target, ANSI_DISPLAY, MULTI_ATTACH, IO_TIMEOUT)
+            .await?;
     let size = *sizes.borrow_and_update();
     client.send(Message::Attach { name, size }).await?;
     let initial = client.receive().await?;
-    if !matches!(initial, Message::Snapshot { seq: 0, size: actual, .. } if actual == size) {
+    let valid_size = match &initial {
+        Message::Snapshot {
+            seq: 0,
+            size: actual,
+            ..
+        } if client.supports(MULTI_ATTACH) => {
+            actual.rows() <= size.rows() && actual.cols() <= size.cols()
+        }
+        Message::Snapshot {
+            seq: 0,
+            size: actual,
+            ..
+        } => *actual == size,
+        _ => false,
+    };
+    if !valid_size {
         return Err(invalid(
             "expected an initial snapshot at the requested size",
         ));
