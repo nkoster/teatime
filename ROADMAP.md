@@ -4,7 +4,7 @@ This document provides a comprehensive, evidence-based feature gap analysis of t
 
 > **Relationship to existing roadmap:** This document expands and operationalizes the high-level phases in [docs/roadmap.md](docs/roadmap.md) with concrete feature mappings, architectural prerequisites, protocol/crate impacts, and acceptance criteria.
 >
-> **Implementation progress:** **P0** ([ADR 0006](docs/adr/0006-server-lifecycle-and-cli.md)), **P1** ([ADR 0007](docs/adr/0007-action-dispatcher-and-keybindings.md)), **P2** ([ADR 0008](docs/adr/0008-server-multiplexing-and-client-ipc.md)), and **P3** ([ADR 0009](docs/adr/0009-deep-scrollback-search-and-terminal-fidelity.md)) are implemented and verified. Remaining roadmap milestones are **P4**, **P5**, and **P6**.
+> **Implementation progress:** **P0** ([ADR 0006](docs/adr/0006-server-lifecycle-and-cli.md)), **P1** ([ADR 0007](docs/adr/0007-action-dispatcher-and-keybindings.md)), **P2** ([ADR 0008](docs/adr/0008-server-multiplexing-and-client-ipc.md)), **P3** ([ADR 0009](docs/adr/0009-deep-scrollback-search-and-terminal-fidelity.md)), and **P4** ([ADR 0010](docs/adr/0010-layered-configuration-and-lua.md)) are implemented and verified. Remaining roadmap milestones are **P5** and **P6**.
 
 ---
 
@@ -28,7 +28,10 @@ Teatime currently consists of four Rust crates (`edition = "2024"`, workspace ve
 3. **Bounded resources & explicit safety boundaries:** Checked wire sizes before allocation, bounded queues with lag eviction, `O_NOFOLLOW` lock files, UID verification on both server and client, documented `unsafe` blocks, and strong headless integration tests (`crates/teatimed/tests/headless.rs`, `crates/teatime/tests/restore.rs`, `crates/teatime/tests/commands.rs`).
 4. **Atomic versioned storage:** XDG-compliant config (`config.json`) and layout state (`desktop.json`) with `flock` + optimistic conflict detection and atomic rename + `fsync`.
 
-### Gap Summary Across `FEATURES.md`
+### Original gap analysis across `FEATURES.md`
+
+Sections 1–3 capture the baseline before P0. The implementation status above
+links to the accepted decisions for completed milestones.
 
 | Status | Count | Summary |
 |---|---:|---|
@@ -173,13 +176,13 @@ Before implementing major roadmap items, the following structural decisions shou
 2. **ADR 0007 — Unified Action Dispatcher & Client-Control IPC (`-C/--client`)**
    - **Problem:** GUI actions are hardcoded in a private enum; CLI and agents cannot invoke `pane.*` or `client.*` actions or target a running GUI client.
    - **Design direction:** Introduce a typed, serializable action catalog (`pane.*`, `client.*`, `session.*`) with validated structured arguments. Server-targeted actions (`pane.*`, `session.*`) travel over the daemon protocol (`-S/--server`); presentation-targeted actions (`client.*`) route to a live client via a UID-verified per-client control socket under `$XDG_RUNTIME_DIR/teatime/clients/<id>.sock` (or daemon-brokered client registry), keeping `teatimed` presentation-free.
-3. **ADR 0008 — Layered Configuration (`config.json` + `init.lua`) & Keybinding Engine**
+3. **[ADR 0010](docs/adr/0010-layered-configuration-and-lua.md) — Layered Configuration (`config.json` + `init.lua`) & Keybinding Engine**
    - **Problem:** Settings UI edits validated JSON atomically with optimistic locking, while `FEATURES.md` requires programmable Lua configuration (`init.lua`), dynamic action-mapped keybindings, prefix chords, and `file:line` binding introspection.
    - **Design direction:** Extract `crates/teatime-config`. Preserve `config.json` as the atomic GUI-writable preference store, and evaluate optional `init.lua` via `mlua` (with bounded instruction/memory hooks and no blocking I/O during reload) as a layered declarative/binding override. Record source provenance (`Builtin`, `ConfigJson`, `Lua { file, line }`) on every effective binding so `list-bindings` is exact and deterministic.
 4. **ADR 0009 — Configurable Deep Scrollback, Search & Terminal Delta Transport**
    - **Problem:** `MAX_HISTORY = 128` is too small for production terminal workloads; `History` returns plain text only in a modal; `teatimed` clones `vt100::Screen` per chunk and `gui/terminal.rs` lays out text cell-by-cell.
    - **Design direction:** Introduce configurable bounded scrollback (e.g., default `10_000` lines, hard memory cap per session), server-side viewport offset / range-fetch & search queries (keeping scrollback server-owned so search works across detached output without streaming megabytes upfront), row-run rendering batching in GUI, and evaluate structured cell-damage deltas vs ANSI projection (and `vt100` vs `alacritty_terminal` / custom VT grid) backed by `cargo bench` measurements.
-5. **ADR 0010 — Pluggable Remote Transport, Auto-Reconnect & Tailscale Boundary**
+5. **ADR 0011 — Pluggable Remote Transport, Auto-Reconnect & Tailscale Boundary**
    - **Problem:** `Target::Ssh` is GUI-only, lacks auto-reconnect, and Tailscale requires a security boundary beyond OpenSSH.
    - **Design direction:** Unify `Target` (`Local`, `Ssh`, future `Tailscale`) across CLI and GUI; add bounded exponential backoff + snapshot resync for streaming attachments; require `cargo-fuzz` coverage of `teatime-protocol` and the VT parser before enabling any non-SSH network transport (per `docs/security.md`).
 6. **ADR 0011 — Provider-Neutral Agent Skill & Hook Registry**
@@ -318,7 +321,7 @@ Phases are ordered by architectural dependency, operational leverage, and risk r
 - **Onboarding & Appearance Polish:**
   - Extend first-run onboarding with optional steps for desktop/CLI integration setup, existing configuration import detection, and application icon variant selection.
 
-**Protocol / Doc Impact:** Write ADR 0008 (Layered Config & Lua Runtime).
+**Protocol / Doc Impact:** [ADR 0010](docs/adr/0010-layered-configuration-and-lua.md) documents configuration layering and the Lua runtime. [Configuration guide](docs/configuration.md).
 
 **Acceptance Criteria:**
 - Unit/integration tests verify JSON+Lua precedence, malformed/infinite-loop Lua rejection without crashing open sessions, `file:line` binding introspection, and fixture-based migration tests for tmux, Ghostty, and Herd configs.
@@ -341,7 +344,7 @@ Phases are ordered by architectural dependency, operational leverage, and risk r
 - **Tailscale Integration (`teatime server tailscale`):**
   - Implement Tailscale node status/enable/disable/auth management and authenticated Tailscale transport behind the pluggable transport trait, reusing peer-identity verification and the existing versioned Teatime protocol without custom cryptography.
 
-**Protocol / Doc Impact:** Write ADR 0010 (Transport Abstraction & Tailscale Security Boundary); update `docs/security.md`.
+**Protocol / Doc Impact:** Write ADR 0011 (Transport Abstraction & Tailscale Security Boundary); update `docs/security.md`.
 
 **Acceptance Criteria:**
 - Reconnection integration tests kill/sever the proxy mid-stream and verify automatic snapshot resynchronization with intact shell state.
@@ -365,7 +368,7 @@ Phases are ordered by architectural dependency, operational leverage, and risk r
   - Validate and test on **Linux** (`x86_64`, `aarch64`), **FreeBSD**, and **macOS** (isolating PTY, `peer_cred`, XDG/platform paths, service install, and compositor transparency behind clean platform modules).
   - Finalize release packaging (Linux desktop/tarball/packages, macOS bundle, FreeBSD port metadata).
 
-**Protocol / Doc Impact:** Write ADR 0011 (Agent Skill & Hook Registry).
+**Protocol / Doc Impact:** Write ADR 0012 (Agent Skill & Hook Registry).
 
 **Acceptance Criteria:**
 - Integration tests run `teatime skill setup` in isolated temporary `$HOME` fixtures verifying fresh install, idempotent `unchanged` detection, agent-specific paths, and skipped hooks for hookless agents.
