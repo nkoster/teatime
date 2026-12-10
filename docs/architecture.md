@@ -43,17 +43,20 @@ exposes a UID-verified client-control socket (`-C/--client`) for live `Action`
 dispatch while keeping `teatimed` presentation-free, and consumes the same ANSI
 projection as the TTY. Scrollback requests retrieve history from the session
 owner independently of attach. The OpenSSH adapter relays the existing protocol
-through a remote Unix socket. See [ADR 0005](adr/0005-native-desktop.md) and
-[ADR 0008](adr/0008-server-multiplexing-and-client-ipc.md).
+through a remote Unix socket. See [ADR 0005](adr/0005-native-desktop.md),
+[ADR 0008](adr/0008-server-multiplexing-and-client-ipc.md), and
+[ADR 0009](adr/0009-deep-scrollback-search-and-terminal-fidelity.md).
 
 ## Operational limits
 
 The daemon admits up to 64 simultaneous connections, 16 sessions, 64 total
 panes (up to 16 windows per session and 16 panes per window), and 8 concurrent
-shared attachments per pane. Each pane has 128 scrollback lines, a 16-command
-mailbox, up to 32 KiB of pending PTY input and sixteen queued display messages
-per attachment, plus a possible message in flight. If an attachment's display queue
-fills, the daemon evicts only that lagging connection and keeps processing the
-PTY and healthy peers. Handshake, writes and completion of started frames have
-deadlines. The benchmark measures terminal parsing and ANSI projection and
-excludes socket and UI costs.
+shared attachments per pane. Each pane retains configurable bounded scrollback
+(default 10,000 lines, configurable 0–50,000 lines, capped at 16 MiB per pane),
+a 16-command mailbox, up to 32 KiB of pending PTY input and sixteen queued display
+messages per attachment, plus a possible message in flight. Grids are bounded to
+500 rows by 1000 columns with checked frame-size fallback. If an attachment's
+display queue fills, the daemon evicts only that lagging connection and keeps
+processing the PTY and healthy peers. Handshake, writes and completion of started
+frames have deadlines. The benchmark measures terminal parsing, deep scrollback
+retention, ANSI projection and server-side search and excludes socket and UI costs.
