@@ -1,6 +1,9 @@
 use std::{env, ffi::OsString, io, os::fd::AsFd, path::PathBuf, time::Duration};
 
-use teatime_protocol::{Name, SplitAxis, invalid};
+use teatime_protocol::{
+    MAX_SCROLLBACK_LINES, MAX_SCROLLBACK_SLICE, MAX_SEARCH_MATCHES, MAX_SEARCH_QUERY, Name,
+    PaneTarget, SplitAxis, invalid,
+};
 use teatime_unix::is_terminal;
 
 use crate::client::IO_TIMEOUT;
@@ -20,6 +23,8 @@ Commands:
   attach [TARGET]           Attach to a session (NAME or HOST/NAME)
   connect HOST [SESSION]    Connect to a remote host and attach or create a shell
   kill TARGET               End and reap a session (NAME or HOST/NAME)
+  history NAME [OPTIONS]    Read retained scrollback lines from a session or pane
+  search NAME QUERY [OPTS]  Search retained scrollback and live screen on the server
   session layout NAME       Inspect server-owned windows and pane tree for a session
   window [SUBCOMMAND]       Create or rename server-owned windows in a session
   pane [SUBCOMMAND]         Split, close, select or attach server-owned panes
@@ -58,12 +63,13 @@ Subcommands:
 Run `teatime server <SUBCOMMAND> --help` for subcommand details.";
 
 const SERVER_RUN_USAGE: &str =
-    "Usage: teatime server run [--socket PATH | -S PATH] [-v] [--color WHEN]
+    "Usage: teatime server run [--socket PATH | -S PATH] [--scrollback LINES] [-v] [--color WHEN]
 
-Run the headless Teatime session daemon in the foreground.";
+Run the headless Teatime session daemon in the foreground.
+  --scrollback LINES        Retained scrollback lines per pane (0–50000, default from config)";
 
 const SERVER_START_USAGE: &str =
-    "Usage: teatime server start [--socket PATH | -S PATH] [--timeout DURATION] [--json]
+    "Usage: teatime server start [--socket PATH | -S PATH] [--scrollback LINES] [--timeout DURATION] [--json]
 
 Start a detached local Teatime daemon if one is not already listening.";
 
@@ -123,6 +129,24 @@ or reports existing session names when multiple sessions are running.";
 const KILL_USAGE: &str = "Usage: teatime kill <NAME | HOST/NAME> [-S TARGET] [--timeout DURATION]
 
 Terminate and reap a session and release its name.";
+
+const HISTORY_USAGE: &str =
+    "Usage: teatime history <SESSION | --pane ID> [OPTIONS] [-S TARGET] [--json]
+
+Read retained scrollback rows above the live terminal viewport.
+  --pane ID                 Target a specific server pane ID instead of a session name
+  -n, --lines N             Number of rows to retrieve (1–512, default: 100)
+  --offset N                Lines above the live screen to skip (default: 0)
+  --ansi                    Preserve SGR ANSI styling sequences in output";
+
+const SEARCH_USAGE: &str =
+    "Usage: teatime search <SESSION | --pane ID> <QUERY> [OPTIONS] [-S TARGET] [--json]
+
+Search retained scrollback and the live terminal screen on the server.
+  --pane ID                 Target a specific server pane ID instead of a session name
+  -s, --case-sensitive      Match case sensitively (default: case-insensitive)
+  -E, --regex               Interpret QUERY as a regular expression
+  -m, --max N               Maximum number of matches to return (1–1000, default: 100)";
 
 const PROXY_USAGE: &str =
     "Usage: teatime proxy [--socket PATH] [--autostart | --no-autostart] [--timeout DURATION]
@@ -286,8 +310,8 @@ pub enum PaneCommand {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ServerCommand {
-    Run,
-    Start,
+    Run { scrollback: Option<u32> },
+    Start { scrollback: Option<u32> },
     Stop,
     Status,
     Logs { lines: usize, follow: bool },
@@ -314,6 +338,19 @@ pub enum Command {
         session: Option<Name>,
     },
     Kill(SessionTarget),
+    History {
+        target: PaneTarget,
+        offset: u32,
+        lines: u16,
+        ansi: bool,
+    },
+    Search {
+        target: PaneTarget,
+        query: String,
+        case_sensitive: bool,
+        regex: bool,
+        max_matches: u16,
+    },
     Session(SessionCommand),
     Window(WindowCommand),
     Pane(PaneCommand),
@@ -550,6 +587,8 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> io::Result<ParseOutcom
             let arg = take_one_str(rest, "expected a session name")?;
             Command::Kill(parse_session_target(arg)?)
         }
+        "history" => parse_history_cmd(rest)?,
+        "search" => parse_search_cmd(rest)?,
         "session" => Command::Session(parse_session_cmd(rest)?),
         "window" => Command::Window(parse_window_cmd(rest)?),
         "pane" => Command::Pane(parse_pane_cmd(rest)?),
@@ -611,6 +650,8 @@ fn help_for(positionals: &[OsString]) -> &'static str {
         Some("attach") => ATTACH_USAGE,
         Some("connect") => CONNECT_USAGE,
         Some("kill") => KILL_USAGE,
+        Some("history") => HISTORY_USAGE,
+        Some("search") => SEARCH_USAGE,
         Some("session") => SESSION_USAGE,
         Some("window") => WINDOW_USAGE,
         Some("pane") => PANE_USAGE,
@@ -631,6 +672,203 @@ fn help_for(positionals: &[OsString]) -> &'static str {
         },
         Some(_) => MAIN_USAGE,
     }
+}
+
+fn parse_history_cmd(args: &[OsString]) -> io::Result<Command> {
+    let mut pane_id: Option<u32> = None;
+    let mut session: Option<Name> = None;
+    let mut lines: u16 = 100;
+    let mut offset: u32 = 0;
+    let mut ansi = false;
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        let text = as_str(arg)?;
+        match text {
+            "--ansi" => ansi = true,
+            "--pane" => {
+                let value = iter
+                    .next()
+                    .ok_or_else(|| invalid("--pane requires a pane ID"))?;
+                pane_id = Some(parse_u32_id(as_str(value)?, "pane ID")?);
+            }
+            flag if flag.starts_with("--pane=") => {
+                pane_id = Some(parse_u32_id(&flag["--pane=".len()..], "pane ID")?);
+            }
+            "-n" | "--lines" => {
+                let value = iter
+                    .next()
+                    .ok_or_else(|| invalid("--lines requires a row count"))?;
+                lines = parse_slice_lines(as_str(value)?)?;
+            }
+            flag if flag.starts_with("--lines=") => {
+                lines = parse_slice_lines(&flag["--lines=".len()..])?;
+            }
+            flag if flag.starts_with("-n") && flag.len() > 2 => {
+                lines = parse_slice_lines(&flag[2..])?;
+            }
+            "--offset" => {
+                let value = iter
+                    .next()
+                    .ok_or_else(|| invalid("--offset requires a non-negative integer"))?;
+                offset = as_str(value)?
+                    .parse::<u32>()
+                    .map_err(|_| invalid("--offset expects a non-negative integer"))?;
+            }
+            flag if flag.starts_with("--offset=") => {
+                offset = flag["--offset=".len()..]
+                    .parse::<u32>()
+                    .map_err(|_| invalid("--offset expects a non-negative integer"))?;
+            }
+            flag if flag.starts_with('-') => {
+                return Err(invalid("unknown option for `history`"));
+            }
+            name => {
+                if session.is_some() {
+                    return Err(invalid("unexpected arguments for `history`"));
+                }
+                session = Some(name.parse()?);
+            }
+        }
+    }
+    let target = match (session, pane_id) {
+        (Some(name), None) => PaneTarget::Session(name),
+        (None, Some(id)) => PaneTarget::Pane(id),
+        (Some(_), Some(_)) => {
+            return Err(invalid(
+                "specify either a session name or --pane ID, not both",
+            ));
+        }
+        (None, None) => return Err(invalid("history requires a session name or --pane ID")),
+    };
+    Ok(Command::History {
+        target,
+        offset,
+        lines,
+        ansi,
+    })
+}
+
+fn parse_search_cmd(args: &[OsString]) -> io::Result<Command> {
+    let mut pane_id: Option<u32> = None;
+    let mut positionals: Vec<&str> = Vec::new();
+    let mut case_sensitive = false;
+    let mut regex = false;
+    let mut max_matches: u16 = 100;
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        let text = as_str(arg)?;
+        match text {
+            "-s" | "--case-sensitive" => case_sensitive = true,
+            "-i" | "--ignore-case" => case_sensitive = false,
+            "-E" | "--regex" => regex = true,
+            "--pane" => {
+                let value = iter
+                    .next()
+                    .ok_or_else(|| invalid("--pane requires a pane ID"))?;
+                pane_id = Some(parse_u32_id(as_str(value)?, "pane ID")?);
+            }
+            flag if flag.starts_with("--pane=") => {
+                pane_id = Some(parse_u32_id(&flag["--pane=".len()..], "pane ID")?);
+            }
+            "-m" | "--max" => {
+                let value = iter
+                    .next()
+                    .ok_or_else(|| invalid("--max requires a match count"))?;
+                max_matches = parse_max_matches(as_str(value)?)?;
+            }
+            flag if flag.starts_with("--max=") => {
+                max_matches = parse_max_matches(&flag["--max=".len()..])?;
+            }
+            flag if flag.starts_with('-') && positionals.is_empty() && pane_id.is_none() => {
+                return Err(invalid("unknown option for `search`"));
+            }
+            value => positionals.push(value),
+        }
+    }
+    let (target, query) = match (pane_id, positionals.as_slice()) {
+        (Some(id), [query]) => (PaneTarget::Pane(id), (*query).to_owned()),
+        (None, [session, query]) => (PaneTarget::Session(session.parse()?), (*query).to_owned()),
+        _ => {
+            return Err(invalid(
+                "usage: teatime search <SESSION | --pane ID> <QUERY> [-s] [-E] [-m N]",
+            ));
+        }
+    };
+    if query.is_empty() || query.len() > MAX_SEARCH_QUERY {
+        return Err(invalid(format!(
+            "search query must be 1–{MAX_SEARCH_QUERY} UTF-8 bytes"
+        )));
+    }
+    Ok(Command::Search {
+        target,
+        query,
+        case_sensitive,
+        regex,
+        max_matches,
+    })
+}
+
+fn parse_slice_lines(text: &str) -> io::Result<u16> {
+    let count = text.parse::<u16>().map_err(|_| {
+        invalid(format!(
+            "--lines expects an integer between 1 and {MAX_SCROLLBACK_SLICE}"
+        ))
+    })?;
+    if !(1..=MAX_SCROLLBACK_SLICE).contains(&count) {
+        return Err(invalid(format!(
+            "--lines expects an integer between 1 and {MAX_SCROLLBACK_SLICE}"
+        )));
+    }
+    Ok(count)
+}
+
+fn parse_max_matches(text: &str) -> io::Result<u16> {
+    let count = text.parse::<u16>().map_err(|_| {
+        invalid(format!(
+            "--max expects an integer between 1 and {MAX_SEARCH_MATCHES}"
+        ))
+    })?;
+    if !(1..=MAX_SEARCH_MATCHES).contains(&count) {
+        return Err(invalid(format!(
+            "--max expects an integer between 1 and {MAX_SEARCH_MATCHES}"
+        )));
+    }
+    Ok(count)
+}
+
+fn parse_scrollback_opt(args: &[OsString], sub: &str) -> io::Result<Option<u32>> {
+    let mut scrollback = None;
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        let text = as_str(arg)?;
+        match text {
+            "--scrollback" => {
+                let value = iter
+                    .next()
+                    .ok_or_else(|| invalid("--scrollback requires a line count"))?;
+                scrollback = Some(parse_scrollback_lines(as_str(value)?)?);
+            }
+            flag if flag.starts_with("--scrollback=") => {
+                scrollback = Some(parse_scrollback_lines(&flag["--scrollback=".len()..])?);
+            }
+            _ => return Err(invalid(format!("unknown option for `server {sub}`"))),
+        }
+    }
+    Ok(scrollback)
+}
+
+fn parse_scrollback_lines(text: &str) -> io::Result<u32> {
+    let count = text.parse::<u32>().map_err(|_| {
+        invalid(format!(
+            "--scrollback expects an integer between 0 and {MAX_SCROLLBACK_LINES}"
+        ))
+    })?;
+    if count > MAX_SCROLLBACK_LINES {
+        return Err(invalid(format!(
+            "--scrollback expects an integer between 0 and {MAX_SCROLLBACK_LINES}"
+        )));
+    }
+    Ok(count)
 }
 
 fn parse_session_cmd(args: &[OsString]) -> io::Result<SessionCommand> {
@@ -734,18 +972,16 @@ fn parse_u32_id(text: &str, label: &str) -> io::Result<u32> {
 
 fn parse_server(args: &[OsString]) -> io::Result<ServerCommand> {
     let Some(first) = args.first() else {
-        return Ok(ServerCommand::Run);
+        return Ok(ServerCommand::Run { scrollback: None });
     };
     let rest = &args[1..];
     match first.to_str() {
-        Some("run") => {
-            expect_empty(rest)?;
-            Ok(ServerCommand::Run)
-        }
-        Some("start") => {
-            expect_empty(rest)?;
-            Ok(ServerCommand::Start)
-        }
+        Some("run") => Ok(ServerCommand::Run {
+            scrollback: parse_scrollback_opt(rest, "run")?,
+        }),
+        Some("start") => Ok(ServerCommand::Start {
+            scrollback: parse_scrollback_opt(rest, "start")?,
+        }),
         Some("stop") => {
             expect_empty(rest)?;
             Ok(ServerCommand::Stop)
@@ -976,7 +1212,41 @@ mod tests {
             parse_strs(&["server"]).unwrap(),
             ParseOutcome::Run(
                 GlobalOptions::default(),
-                Command::Server(ServerCommand::Run)
+                Command::Server(ServerCommand::Run { scrollback: None })
+            )
+        );
+        assert_eq!(
+            parse_strs(&["server", "run", "--scrollback", "20000"]).unwrap(),
+            ParseOutcome::Run(
+                GlobalOptions::default(),
+                Command::Server(ServerCommand::Run {
+                    scrollback: Some(20_000)
+                })
+            )
+        );
+        assert_eq!(
+            parse_strs(&["history", "dev", "-n", "250", "--offset", "10", "--ansi"]).unwrap(),
+            ParseOutcome::Run(
+                GlobalOptions::default(),
+                Command::History {
+                    target: PaneTarget::Session("dev".parse().unwrap()),
+                    offset: 10,
+                    lines: 250,
+                    ansi: true,
+                }
+            )
+        );
+        assert_eq!(
+            parse_strs(&["search", "--pane", "3", "err.*", "-E", "-s", "-m", "50"]).unwrap(),
+            ParseOutcome::Run(
+                GlobalOptions::default(),
+                Command::Search {
+                    target: PaneTarget::Pane(3),
+                    query: "err.*".into(),
+                    case_sensitive: true,
+                    regex: true,
+                    max_matches: 50,
+                }
             )
         );
     }
