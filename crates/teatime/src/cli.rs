@@ -1,6 +1,6 @@
 use std::{env, ffi::OsString, io, os::fd::AsFd, path::PathBuf, time::Duration};
 
-use teatime_protocol::{Name, invalid};
+use teatime_protocol::{Name, SplitAxis, invalid};
 use teatime_unix::is_terminal;
 
 use crate::client::IO_TIMEOUT;
@@ -20,14 +20,22 @@ Commands:
   attach [TARGET]           Attach to a session (NAME or HOST/NAME)
   connect HOST [SESSION]    Connect to a remote host and attach or create a shell
   kill TARGET               End and reap a session (NAME or HOST/NAME)
+  session layout NAME       Inspect server-owned windows and pane tree for a session
+  window [SUBCOMMAND]       Create or rename server-owned windows in a session
+  pane [SUBCOMMAND]         Split, close, select or attach server-owned panes
+  clients                   List running graphical clients with control IPC
+  action NAME [ARGS_JSON]   Dispatch a typed action to a running client (-C/--client)
   config [SUBCOMMAND]       Open settings or manage versioned configuration
   proxy                     Relay wire frames over stdio to the local daemon
 
 Global options:
   -S, --server TARGET       Target server by label, socket path, unix:// or ssh://
+  -C, --client ID|LABEL     Target running graphical client for `action`
+  --client-label LABEL      Assign a label to this graphical client instance
   --socket PATH             Local Unix socket path (alias for -S PATH)
   --autostart[=BOOL]        Start a missing local server automatically
   --no-autostart            Do not start a missing local server automatically
+  --exclusive               Request exclusive single-client attachment on attach
   --timeout DURATION        Connection/request timeout (e.g. 5s, 500ms; default: 8s)
   --color WHEN              Colorize output: auto, always, never (default: auto)
   -v, --verbose             Increase diagnostic verbosity (repeatable)
@@ -133,6 +141,35 @@ Subcommands:
   import-theme FILE         Import a Teatime JSON theme
   export-theme NAME FILE    Export a named theme to JSON";
 
+const SESSION_USAGE: &str = "Usage: teatime session layout NAME [-S TARGET] [--json]
+
+Inspect server-owned windows and split pane topology for session NAME.";
+
+const WINDOW_USAGE: &str = "Usage: teatime window <SUBCOMMAND> [ARGS] [-S TARGET] [--json]
+
+Subcommands:
+  new SESSION [TITLE]       Create a new window and PTY pane inside SESSION
+  rename SESSION WIN TITLE  Rename a server-owned window";
+
+const PANE_USAGE: &str = "Usage: teatime pane <SUBCOMMAND> [ARGS] [-S TARGET] [--json]
+
+Subcommands:
+  split SESSION PANE right|down   Split a server-owned pane horizontally or vertically
+  close SESSION PANE              Terminate and reap a specific pane
+  select SESSION WIN PANE         Select the active window and pane in SESSION
+  resize SESSION PANE PERMILLE    Resize split proportion (150..=850 permille)
+  attach PANE                     Attach the current terminal directly to PANE";
+
+const CLIENTS_USAGE: &str = "Usage: teatime clients [--json] [--timeout DURATION]
+
+List running graphical Teatime clients exposing UID-verified control IPC.";
+
+const ACTION_USAGE: &str =
+    "Usage: teatime action <ACTION_NAME> [ARGS_JSON] [-C ID|LABEL] [--timeout DURATION]
+
+Dispatch a typed action (e.g. `client.sidebar.toggle` or `pane.split '{\"direction\":\"right\"}'`)
+to a running graphical Teatime client.";
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ColorMode {
     #[default]
@@ -177,7 +214,10 @@ pub enum ServerSpec {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GlobalOptions {
     pub server: Option<ServerSpec>,
+    pub client: Option<String>,
+    pub client_label: Option<String>,
     pub autostart: Option<bool>,
+    pub exclusive: bool,
     pub timeout: Duration,
     pub color: ColorMode,
     pub verbose: u8,
@@ -188,13 +228,60 @@ impl Default for GlobalOptions {
     fn default() -> Self {
         Self {
             server: None,
+            client: None,
+            client_label: None,
             autostart: None,
+            exclusive: false,
             timeout: IO_TIMEOUT,
             color: ColorMode::Auto,
             verbose: 0,
             json: false,
         }
     }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SessionCommand {
+    Layout(Name),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WindowCommand {
+    New {
+        session: Name,
+        title: String,
+    },
+    Rename {
+        session: Name,
+        window_id: u32,
+        title: String,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PaneCommand {
+    Split {
+        session: Name,
+        pane_id: u32,
+        axis: SplitAxis,
+    },
+    Close {
+        session: Name,
+        pane_id: u32,
+    },
+    Select {
+        session: Name,
+        window_id: u32,
+        pane_id: u32,
+    },
+    Resize {
+        session: Name,
+        pane_id: u32,
+        share_milli: u16,
+    },
+    Attach {
+        pane_id: u32,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -227,6 +314,14 @@ pub enum Command {
         session: Option<Name>,
     },
     Kill(SessionTarget),
+    Session(SessionCommand),
+    Window(WindowCommand),
+    Pane(PaneCommand),
+    Clients,
+    Action {
+        name: String,
+        args_json: Option<String>,
+    },
     Proxy,
 }
 
@@ -259,12 +354,14 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> io::Result<ParseOutcom
             positionals.push(arg);
             continue;
         };
-        // Once inside `config set <key> <json>`, keep the JSON argument verbatim so
-        // values like `-1` or `"-S"` are never misinterpreted as flags.
-        if positionals.first().and_then(|s| s.to_str()) == Some("config")
+        // For `config set <key> <json>` (index 3) and `action <name> <json>` (index 2),
+        // keep a JSON literal verbatim while still allowing global `--...` flags afterward.
+        let first_pos = positionals.first().and_then(|s| s.to_str());
+        let is_json_slot = (first_pos == Some("config")
             && positionals.get(1).and_then(|s| s.to_str()) == Some("set")
-            && positionals.len() >= 3
-        {
+            && positionals.len() == 3)
+            || (first_pos == Some("action") && positionals.len() == 2);
+        if is_json_slot && !text.starts_with("--") && text != "-h" {
             positionals.push(arg);
             continue;
         }
@@ -272,10 +369,48 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> io::Result<ParseOutcom
             "--" => after_double_dash = true,
             "-h" | "--help" => help = true,
             "--json" => options.json = true,
+            "--exclusive" => options.exclusive = true,
             "--autostart" => options.autostart = Some(true),
             "--no-autostart" => options.autostart = Some(false),
             flag if flag.starts_with("--autostart=") => {
                 options.autostart = Some(parse_bool(&flag["--autostart=".len()..])?);
+            }
+            "-C" | "--client" => {
+                let value = iter
+                    .next()
+                    .and_then(|v| v.into_string().ok())
+                    .filter(|v| !v.is_empty())
+                    .ok_or_else(|| invalid("--client requires a client ID or label"))?;
+                options.client = Some(value);
+            }
+            flag if flag.starts_with("--client=") => {
+                let value = &flag["--client=".len()..];
+                if value.is_empty() {
+                    return Err(invalid("--client requires a client ID or label"));
+                }
+                options.client = Some(value.to_owned());
+            }
+            flag if flag.starts_with("-C") && flag.len() > 2 => {
+                let value = flag[2..].strip_prefix('=').unwrap_or(&flag[2..]);
+                if value.is_empty() {
+                    return Err(invalid("-C requires a client ID or label"));
+                }
+                options.client = Some(value.to_owned());
+            }
+            "--client-label" => {
+                let value = iter
+                    .next()
+                    .and_then(|v| v.into_string().ok())
+                    .filter(|v| !v.is_empty())
+                    .ok_or_else(|| invalid("--client-label requires a label"))?;
+                options.client_label = Some(value);
+            }
+            flag if flag.starts_with("--client-label=") => {
+                let value = &flag["--client-label=".len()..];
+                if value.is_empty() {
+                    return Err(invalid("--client-label requires a label"));
+                }
+                options.client_label = Some(value.to_owned());
             }
             "--socket" => {
                 let value = iter
@@ -415,6 +550,37 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> io::Result<ParseOutcom
             let arg = take_one_str(rest, "expected a session name")?;
             Command::Kill(parse_session_target(arg)?)
         }
+        "session" => Command::Session(parse_session_cmd(rest)?),
+        "window" => Command::Window(parse_window_cmd(rest)?),
+        "pane" => Command::Pane(parse_pane_cmd(rest)?),
+        "clients" => {
+            expect_empty(rest)?;
+            Command::Clients
+        }
+        "action" => match rest {
+            [name] => Command::Action {
+                name: name
+                    .to_str()
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| invalid("expected an action name"))?
+                    .to_owned(),
+                args_json: None,
+            },
+            [name, args] => Command::Action {
+                name: name
+                    .to_str()
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| invalid("expected an action name"))?
+                    .to_owned(),
+                args_json: Some(
+                    args.to_str()
+                        .ok_or_else(|| invalid("expected UTF-8 action arguments"))?
+                        .to_owned(),
+                ),
+            },
+            [] => return Err(invalid("action requires an action name")),
+            _ => return Err(invalid("unexpected arguments")),
+        },
         "proxy" => {
             expect_empty(rest)?;
             Command::Proxy
@@ -445,6 +611,11 @@ fn help_for(positionals: &[OsString]) -> &'static str {
         Some("attach") => ATTACH_USAGE,
         Some("connect") => CONNECT_USAGE,
         Some("kill") => KILL_USAGE,
+        Some("session") => SESSION_USAGE,
+        Some("window") => WINDOW_USAGE,
+        Some("pane") => PANE_USAGE,
+        Some("clients") => CLIENTS_USAGE,
+        Some("action") => ACTION_USAGE,
         Some("proxy") => PROXY_USAGE,
         Some("config") => CONFIG_USAGE,
         Some("server") => match positionals.get(1).and_then(|s| s.to_str()) {
@@ -460,6 +631,105 @@ fn help_for(positionals: &[OsString]) -> &'static str {
         },
         Some(_) => MAIN_USAGE,
     }
+}
+
+fn parse_session_cmd(args: &[OsString]) -> io::Result<SessionCommand> {
+    match args {
+        [sub, name] if sub.to_str() == Some("layout") => {
+            let name = name
+                .to_str()
+                .ok_or_else(|| invalid("expected a session name"))?
+                .parse()?;
+            Ok(SessionCommand::Layout(name))
+        }
+        _ => Err(invalid("expected `session layout <NAME>`")),
+    }
+}
+
+fn parse_window_cmd(args: &[OsString]) -> io::Result<WindowCommand> {
+    let sub = args
+        .first()
+        .and_then(|s| s.to_str())
+        .ok_or_else(|| invalid("expected a window subcommand (new, rename)"))?;
+    match (sub, &args[1..]) {
+        ("new", [session]) => Ok(WindowCommand::New {
+            session: as_str(session)?.parse()?,
+            title: String::new(),
+        }),
+        ("new", [session, title]) => Ok(WindowCommand::New {
+            session: as_str(session)?.parse()?,
+            title: as_str(title)?.to_owned(),
+        }),
+        ("rename", [session, window_id, title]) => Ok(WindowCommand::Rename {
+            session: as_str(session)?.parse()?,
+            window_id: parse_u32_id(as_str(window_id)?, "window ID")?,
+            title: as_str(title)?.to_owned(),
+        }),
+        _ => Err(invalid(
+            "invalid window command; see `teatime window --help`",
+        )),
+    }
+}
+
+fn parse_pane_cmd(args: &[OsString]) -> io::Result<PaneCommand> {
+    let sub = args.first().and_then(|s| s.to_str()).ok_or_else(|| {
+        invalid("expected a pane subcommand (split, close, select, resize, attach)")
+    })?;
+    match (sub, &args[1..]) {
+        ("split", [session, pane_id, dir]) => {
+            let axis = match as_str(dir)? {
+                "right" | "horizontal" | "h" => SplitAxis::Horizontal,
+                "down" | "vertical" | "v" => SplitAxis::Vertical,
+                _ => return Err(invalid("split direction must be `right` or `down`")),
+            };
+            Ok(PaneCommand::Split {
+                session: as_str(session)?.parse()?,
+                pane_id: parse_u32_id(as_str(pane_id)?, "pane ID")?,
+                axis,
+            })
+        }
+        ("close", [session, pane_id]) => Ok(PaneCommand::Close {
+            session: as_str(session)?.parse()?,
+            pane_id: parse_u32_id(as_str(pane_id)?, "pane ID")?,
+        }),
+        ("select", [session, window_id, pane_id]) => Ok(PaneCommand::Select {
+            session: as_str(session)?.parse()?,
+            window_id: parse_u32_id(as_str(window_id)?, "window ID")?,
+            pane_id: parse_u32_id(as_str(pane_id)?, "pane ID")?,
+        }),
+        ("resize", [session, pane_id, share]) => {
+            let share_milli = as_str(share)?
+                .parse::<u16>()
+                .map_err(|_| invalid("share must be an integer between 150 and 850"))?;
+            if !(150..=850).contains(&share_milli) {
+                return Err(invalid("share must be between 150 and 850 permille"));
+            }
+            Ok(PaneCommand::Resize {
+                session: as_str(session)?.parse()?,
+                pane_id: parse_u32_id(as_str(pane_id)?, "pane ID")?,
+                share_milli,
+            })
+        }
+        ("attach", [pane_id]) => Ok(PaneCommand::Attach {
+            pane_id: parse_u32_id(as_str(pane_id)?, "pane ID")?,
+        }),
+        _ => Err(invalid("invalid pane command; see `teatime pane --help`")),
+    }
+}
+
+fn as_str(arg: &OsString) -> io::Result<&str> {
+    arg.to_str()
+        .ok_or_else(|| invalid("expected UTF-8 argument"))
+}
+
+fn parse_u32_id(text: &str, label: &str) -> io::Result<u32> {
+    let id = text
+        .parse::<u32>()
+        .map_err(|_| invalid(format!("{label} must be a positive integer")))?;
+    if id == 0 {
+        return Err(invalid(format!("{label} must be a positive integer")));
+    }
+    Ok(id)
 }
 
 fn parse_server(args: &[OsString]) -> io::Result<ServerCommand> {
