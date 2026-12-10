@@ -11,11 +11,17 @@ pub const VERSION: u16 = 1;
 pub const ANSI_DISPLAY: u32 = 1;
 pub const HISTORY: u32 = 2;
 pub const SERVER_CONTROL: u32 = 4;
+pub const MULTI_ATTACH: u32 = 8;
+pub const MULTIPLEX: u32 = 16;
 pub const MAX_HISTORY: u16 = 128;
 pub const MAX_INPUT: usize = 4096;
 pub const MAX_REQUEST: usize = MAX_INPUT + 1;
 pub const MAX_RESPONSE: usize = 4 * 1024 * 1024;
 pub const MAX_SESSIONS: usize = 16;
+pub const MAX_WINDOWS_PER_SESSION: usize = 16;
+pub const MAX_PANES_PER_WINDOW: usize = 16;
+pub const MAX_PANES: usize = 64;
+pub const MAX_TITLE: usize = 64;
 const MAX_NAME: usize = 64;
 
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -126,6 +132,148 @@ pub struct ServerStatus {
     pub max_connections: u16,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u8)]
+pub enum SplitAxis {
+    Horizontal = 1,
+    Vertical = 2,
+}
+
+impl TryFrom<u8> for SplitAxis {
+    type Error = io::Error;
+
+    fn try_from(value: u8) -> io::Result<Self> {
+        match value {
+            1 => Ok(Self::Horizontal),
+            2 => Ok(Self::Vertical),
+            _ => Err(invalid("unknown split axis")),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum LayoutNode {
+    Leaf {
+        pane_id: u32,
+        pid: u32,
+        attachments: u16,
+    },
+    Split {
+        axis: SplitAxis,
+        share_milli: u16,
+        first: Box<LayoutNode>,
+        second: Box<LayoutNode>,
+    },
+}
+
+impl LayoutNode {
+    fn encode(&self, out: &mut Vec<u8>) -> io::Result<()> {
+        self.encode_depth(out, 0)
+    }
+
+    fn encode_depth(&self, out: &mut Vec<u8>, depth: usize) -> io::Result<()> {
+        if depth > MAX_PANES_PER_WINDOW {
+            return Err(invalid("layout tree exceeds depth limit"));
+        }
+        match self {
+            Self::Leaf {
+                pane_id,
+                pid,
+                attachments,
+            } => {
+                if *pane_id == 0 {
+                    return Err(invalid("pane_id must be non-zero"));
+                }
+                out.push(0);
+                out.extend(pane_id.to_be_bytes());
+                out.extend(pid.to_be_bytes());
+                out.extend(attachments.to_be_bytes());
+            }
+            Self::Split {
+                axis,
+                share_milli,
+                first,
+                second,
+            } => {
+                if !(150..=850).contains(share_milli) {
+                    return Err(invalid("split share must be within 150..=850 permille"));
+                }
+                out.push(1);
+                out.push(*axis as u8);
+                out.extend(share_milli.to_be_bytes());
+                first.encode_depth(out, depth + 1)?;
+                second.encode_depth(out, depth + 1)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn decode(fields: &mut &[u8], depth: usize, leaves: &mut usize) -> io::Result<Self> {
+        if depth > MAX_PANES_PER_WINDOW {
+            return Err(invalid("layout tree exceeds depth limit"));
+        }
+        match take::<1>(fields)?[0] {
+            0 => {
+                *leaves += 1;
+                if *leaves > MAX_PANES_PER_WINDOW {
+                    return Err(invalid("window exceeds pane limit"));
+                }
+                let pane_id = u32::from_be_bytes(take(fields)?);
+                if pane_id == 0 {
+                    return Err(invalid("pane_id must be non-zero"));
+                }
+                let pid = u32::from_be_bytes(take(fields)?);
+                let attachments = u16::from_be_bytes(take(fields)?);
+                Ok(Self::Leaf {
+                    pane_id,
+                    pid,
+                    attachments,
+                })
+            }
+            1 => {
+                let axis = SplitAxis::try_from(take::<1>(fields)?[0])?;
+                let share_milli = u16::from_be_bytes(take(fields)?);
+                if !(150..=850).contains(&share_milli) {
+                    return Err(invalid("split share must be within 150..=850 permille"));
+                }
+                let first = Box::new(Self::decode(fields, depth + 1, leaves)?);
+                let second = Box::new(Self::decode(fields, depth + 1, leaves)?);
+                Ok(Self::Split {
+                    axis,
+                    share_milli,
+                    first,
+                    second,
+                })
+            }
+            _ => Err(invalid("unknown layout node tag")),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct WindowLayout {
+    pub id: u32,
+    pub title: String,
+    pub active_pane: u32,
+    pub root: LayoutNode,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SessionLayout {
+    pub session: Name,
+    pub active_window: u32,
+    pub windows: Vec<WindowLayout>,
+}
+
+fn validate_title(title: &str) -> io::Result<()> {
+    if title.len() > MAX_TITLE || title.chars().any(char::is_control) {
+        return Err(invalid(
+            "window title must be at most 64 UTF-8 bytes without control characters",
+        ));
+    }
+    Ok(())
+}
+
 #[derive(Debug, Eq, PartialEq)]
 pub enum Message {
     Hello {
@@ -171,6 +319,45 @@ pub enum Message {
     Status,
     ServerStatus(ServerStatus),
     Shutdown,
+    LayoutQuery(Name),
+    Layout(SessionLayout),
+    SplitPane {
+        session: Name,
+        pane_id: u32,
+        axis: SplitAxis,
+    },
+    PaneCreated {
+        window_id: u32,
+        pane_id: u32,
+        pid: u32,
+    },
+    NewWindow {
+        session: Name,
+        title: String,
+    },
+    ClosePane {
+        session: Name,
+        pane_id: u32,
+    },
+    AttachPane {
+        pane_id: u32,
+        size: Size,
+    },
+    SelectPane {
+        session: Name,
+        window_id: u32,
+        pane_id: u32,
+    },
+    RenameWindow {
+        session: Name,
+        window_id: u32,
+        title: String,
+    },
+    ResizeSplit {
+        session: Name,
+        pane_id: u32,
+        share_milli: u16,
+    },
 }
 
 impl Message {
@@ -215,8 +402,103 @@ impl Message {
             Self::Status => (18, 0),
             Self::ServerStatus(_) => (19, 20),
             Self::Shutdown => (20, 0),
+            Self::LayoutQuery(name) => (21, name.0.len()),
+            Self::Layout(layout) => {
+                if layout.windows.is_empty() || layout.windows.len() > MAX_WINDOWS_PER_SESSION {
+                    return Err(invalid("invalid window count in session layout"));
+                }
+                let mut payload = Vec::new();
+                payload.push(layout.session.0.len() as u8);
+                payload.extend(layout.session.0.as_bytes());
+                payload.extend(layout.active_window.to_be_bytes());
+                payload.push(layout.windows.len() as u8);
+                for window in &layout.windows {
+                    if window.id == 0 || window.active_pane == 0 {
+                        return Err(invalid("window and pane IDs must be non-zero"));
+                    }
+                    validate_title(&window.title)?;
+                    payload.extend(window.id.to_be_bytes());
+                    payload.push(window.title.len() as u8);
+                    payload.extend(window.title.as_bytes());
+                    payload.extend(window.active_pane.to_be_bytes());
+                    window.root.encode(&mut payload)?;
+                }
+                if payload.len() >= MAX_RESPONSE {
+                    return Err(invalid("frame exceeds size limit"));
+                }
+                let length = u32::try_from(payload.len() + 1)
+                    .map_err(|_| invalid("frame exceeds size limit"))?;
+                let mut out = Vec::with_capacity(payload.len() + 5);
+                out.extend(length.to_be_bytes());
+                out.push(22);
+                out.extend(payload);
+                return Ok(out);
+            }
+            Self::SplitPane {
+                session, pane_id, ..
+            } => {
+                if *pane_id == 0 {
+                    return Err(invalid("pane_id must be non-zero"));
+                }
+                (23, 5 + session.0.len())
+            }
+            Self::PaneCreated {
+                window_id, pane_id, ..
+            } => {
+                if *window_id == 0 || *pane_id == 0 {
+                    return Err(invalid("window_id and pane_id must be non-zero"));
+                }
+                (24, 12)
+            }
+            Self::NewWindow { session, title } => {
+                validate_title(title)?;
+                (25, 2 + session.0.len() + title.len())
+            }
+            Self::ClosePane { session, pane_id } => {
+                if *pane_id == 0 {
+                    return Err(invalid("pane_id must be non-zero"));
+                }
+                (26, 4 + session.0.len())
+            }
+            Self::AttachPane { pane_id, .. } => {
+                if *pane_id == 0 {
+                    return Err(invalid("pane_id must be non-zero"));
+                }
+                (27, 8)
+            }
+            Self::SelectPane {
+                session,
+                window_id,
+                pane_id,
+            } => {
+                if *window_id == 0 || *pane_id == 0 {
+                    return Err(invalid("window_id and pane_id must be non-zero"));
+                }
+                (28, 8 + session.0.len())
+            }
+            Self::RenameWindow {
+                session,
+                window_id,
+                title,
+            } => {
+                if *window_id == 0 {
+                    return Err(invalid("window_id must be non-zero"));
+                }
+                validate_title(title)?;
+                (29, 6 + session.0.len() + title.len())
+            }
+            Self::ResizeSplit {
+                session,
+                pane_id,
+                share_milli,
+            } => {
+                if *pane_id == 0 || !(150..=850).contains(share_milli) {
+                    return Err(invalid("invalid pane_id or split share"));
+                }
+                (30, 6 + session.0.len())
+            }
         };
-        let limit = if matches!(tag, 1 | 3..=9 | 16 | 18 | 20) {
+        let limit = if matches!(tag, 1 | 3..=9 | 16 | 18 | 20 | 21 | 23 | 25..=30) {
             MAX_REQUEST
         } else {
             MAX_RESPONSE
@@ -245,7 +527,9 @@ impl Message {
                 out.extend(version.to_be_bytes());
                 out.extend(capabilities.to_be_bytes());
             }
-            Self::New(name) | Self::Kill(name) => out.extend(name.0.as_bytes()),
+            Self::New(name) | Self::Kill(name) | Self::LayoutQuery(name) => {
+                out.extend(name.0.as_bytes())
+            }
             Self::List | Self::Detach | Self::Ok | Self::Status | Self::Shutdown => {}
             Self::Attach { name, size } => {
                 size.encode(&mut out);
@@ -286,6 +570,68 @@ impl Message {
                 out.extend(status.max_sessions.to_be_bytes());
                 out.extend(status.connection_count.to_be_bytes());
                 out.extend(status.max_connections.to_be_bytes());
+            }
+            Self::Layout(_) => unreachable!("Layout returns early"),
+            Self::SplitPane {
+                session,
+                pane_id,
+                axis,
+            } => {
+                out.extend(pane_id.to_be_bytes());
+                out.push(*axis as u8);
+                out.extend(session.0.as_bytes());
+            }
+            Self::PaneCreated {
+                window_id,
+                pane_id,
+                pid,
+            } => {
+                out.extend(window_id.to_be_bytes());
+                out.extend(pane_id.to_be_bytes());
+                out.extend(pid.to_be_bytes());
+            }
+            Self::NewWindow { session, title } => {
+                out.push(session.0.len() as u8);
+                out.extend(session.0.as_bytes());
+                out.push(title.len() as u8);
+                out.extend(title.as_bytes());
+            }
+            Self::ClosePane { session, pane_id } => {
+                out.extend(pane_id.to_be_bytes());
+                out.extend(session.0.as_bytes());
+            }
+            Self::AttachPane { pane_id, size } => {
+                out.extend(pane_id.to_be_bytes());
+                size.encode(&mut out);
+            }
+            Self::SelectPane {
+                session,
+                window_id,
+                pane_id,
+            } => {
+                out.extend(window_id.to_be_bytes());
+                out.extend(pane_id.to_be_bytes());
+                out.extend(session.0.as_bytes());
+            }
+            Self::RenameWindow {
+                session,
+                window_id,
+                title,
+            } => {
+                out.extend(window_id.to_be_bytes());
+                out.push(session.0.len() as u8);
+                out.extend(session.0.as_bytes());
+                out.push(title.len() as u8);
+                out.extend(title.as_bytes());
+            }
+            Self::ResizeSplit {
+                session,
+                pane_id,
+                share_milli,
+            } => {
+                out.extend(pane_id.to_be_bytes());
+                out.extend(share_milli.to_be_bytes());
+                out.extend(session.0.as_bytes());
             }
         }
         Ok(out)
@@ -373,6 +719,138 @@ impl Message {
                 max_connections: u16::from_be_bytes(take(&mut fields)?),
             }),
             20 => Self::Shutdown,
+            21 => Self::LayoutQuery(text(std::mem::take(&mut fields))?.parse()?),
+            22 => {
+                let name_len = usize::from(take::<1>(&mut fields)?[0]);
+                let name_bytes = take_slice(&mut fields, name_len)?;
+                let session: Name = text(name_bytes)?.parse()?;
+                let active_window = u32::from_be_bytes(take(&mut fields)?);
+                let window_count = usize::from(take::<1>(&mut fields)?[0]);
+                if window_count == 0 || window_count > MAX_WINDOWS_PER_SESSION {
+                    return Err(invalid("invalid window count in session layout"));
+                }
+                let mut windows = Vec::with_capacity(window_count);
+                for _ in 0..window_count {
+                    let id = u32::from_be_bytes(take(&mut fields)?);
+                    if id == 0 {
+                        return Err(invalid("window_id must be non-zero"));
+                    }
+                    let title_len = usize::from(take::<1>(&mut fields)?[0]);
+                    let title = text(take_slice(&mut fields, title_len)?)?.to_owned();
+                    validate_title(&title)?;
+                    let active_pane = u32::from_be_bytes(take(&mut fields)?);
+                    if active_pane == 0 {
+                        return Err(invalid("active_pane must be non-zero"));
+                    }
+                    let mut leaves = 0usize;
+                    let root = LayoutNode::decode(&mut fields, 0, &mut leaves)?;
+                    windows.push(WindowLayout {
+                        id,
+                        title,
+                        active_pane,
+                        root,
+                    });
+                }
+                Self::Layout(SessionLayout {
+                    session,
+                    active_window,
+                    windows,
+                })
+            }
+            23 => {
+                let pane_id = u32::from_be_bytes(take(&mut fields)?);
+                if pane_id == 0 {
+                    return Err(invalid("pane_id must be non-zero"));
+                }
+                let axis = SplitAxis::try_from(take::<1>(&mut fields)?[0])?;
+                let session = text(std::mem::take(&mut fields))?.parse()?;
+                Self::SplitPane {
+                    session,
+                    pane_id,
+                    axis,
+                }
+            }
+            24 => {
+                let window_id = u32::from_be_bytes(take(&mut fields)?);
+                let pane_id = u32::from_be_bytes(take(&mut fields)?);
+                let pid = u32::from_be_bytes(take(&mut fields)?);
+                if window_id == 0 || pane_id == 0 {
+                    return Err(invalid("window_id and pane_id must be non-zero"));
+                }
+                Self::PaneCreated {
+                    window_id,
+                    pane_id,
+                    pid,
+                }
+            }
+            25 => {
+                let name_len = usize::from(take::<1>(&mut fields)?[0]);
+                let session: Name = text(take_slice(&mut fields, name_len)?)?.parse()?;
+                let title_len = usize::from(take::<1>(&mut fields)?[0]);
+                let title = text(take_slice(&mut fields, title_len)?)?.to_owned();
+                validate_title(&title)?;
+                Self::NewWindow { session, title }
+            }
+            26 => {
+                let pane_id = u32::from_be_bytes(take(&mut fields)?);
+                if pane_id == 0 {
+                    return Err(invalid("pane_id must be non-zero"));
+                }
+                let session = text(std::mem::take(&mut fields))?.parse()?;
+                Self::ClosePane { session, pane_id }
+            }
+            27 => {
+                let pane_id = u32::from_be_bytes(take(&mut fields)?);
+                if pane_id == 0 {
+                    return Err(invalid("pane_id must be non-zero"));
+                }
+                Self::AttachPane {
+                    pane_id,
+                    size: size(&mut fields)?,
+                }
+            }
+            28 => {
+                let window_id = u32::from_be_bytes(take(&mut fields)?);
+                let pane_id = u32::from_be_bytes(take(&mut fields)?);
+                if window_id == 0 || pane_id == 0 {
+                    return Err(invalid("window_id and pane_id must be non-zero"));
+                }
+                let session = text(std::mem::take(&mut fields))?.parse()?;
+                Self::SelectPane {
+                    session,
+                    window_id,
+                    pane_id,
+                }
+            }
+            29 => {
+                let window_id = u32::from_be_bytes(take(&mut fields)?);
+                if window_id == 0 {
+                    return Err(invalid("window_id must be non-zero"));
+                }
+                let name_len = usize::from(take::<1>(&mut fields)?[0]);
+                let session: Name = text(take_slice(&mut fields, name_len)?)?.parse()?;
+                let title_len = usize::from(take::<1>(&mut fields)?[0]);
+                let title = text(take_slice(&mut fields, title_len)?)?.to_owned();
+                validate_title(&title)?;
+                Self::RenameWindow {
+                    session,
+                    window_id,
+                    title,
+                }
+            }
+            30 => {
+                let pane_id = u32::from_be_bytes(take(&mut fields)?);
+                let share_milli = u16::from_be_bytes(take(&mut fields)?);
+                if pane_id == 0 || !(150..=850).contains(&share_milli) {
+                    return Err(invalid("invalid pane_id or split share"));
+                }
+                let session = text(std::mem::take(&mut fields))?.parse()?;
+                Self::ResizeSplit {
+                    session,
+                    pane_id,
+                    share_milli,
+                }
+            }
             _ => return Err(invalid("unknown message tag or invalid payload")),
         };
         if !fields.is_empty() {
@@ -388,6 +866,14 @@ fn take<const N: usize>(fields: &mut &[u8]) -> io::Result<[u8; N]> {
         .ok_or_else(|| invalid("truncated field"))?;
     *fields = rest;
     Ok(*value)
+}
+
+fn take_slice<'a>(fields: &mut &'a [u8], len: usize) -> io::Result<&'a [u8]> {
+    let (value, rest) = fields
+        .split_at_checked(len)
+        .ok_or_else(|| invalid("truncated variable field"))?;
+    *fields = rest;
+    Ok(value)
 }
 
 fn size(fields: &mut &[u8]) -> io::Result<Size> {
@@ -422,9 +908,9 @@ impl Incoming {
     fn valid_size(self, tag: u8, size: usize) -> bool {
         let sizes = match (self, tag) {
             (Self::Requests, 1) => 9..=9,
-            (Self::Requests, 3 | 6) => 2..=1 + MAX_NAME,
+            (Self::Requests, 3 | 6 | 21) => 2..=1 + MAX_NAME,
             (Self::Requests, 4 | 9 | 18 | 20) | (Self::Responses, 10) => 1..=1,
-            (Self::Requests, 5) => 6..=5 + MAX_NAME,
+            (Self::Requests, 5 | 26) => 6..=5 + MAX_NAME,
             (Self::Requests, 7) => 2..=MAX_REQUEST,
             (Self::Requests, 8) | (Self::Responses, 15) => 5..=5,
             (Self::Responses, 2) => 7..=7,
@@ -435,6 +921,14 @@ impl Incoming {
             (Self::Requests, 16) => 4..=3 + MAX_NAME,
             (Self::Responses, 17) => 1..=MAX_RESPONSE,
             (Self::Responses, 19) => 21..=21,
+            (Self::Responses, 22) => 28..=MAX_RESPONSE,
+            (Self::Requests, 23) => 7..=6 + MAX_NAME,
+            (Self::Responses, 24) => 13..=13,
+            (Self::Requests, 25) => 4..=3 + MAX_NAME + MAX_TITLE,
+            (Self::Requests, 27) => 9..=9,
+            (Self::Requests, 28) => 10..=9 + MAX_NAME,
+            (Self::Requests, 29) => 8..=7 + MAX_NAME + MAX_TITLE,
+            (Self::Requests, 30) => 8..=7 + MAX_NAME,
             _ => return false,
         };
         sizes.contains(&size)
@@ -558,18 +1052,51 @@ mod tests {
             },
             Message::Status,
             Message::Shutdown,
+            Message::LayoutQuery(name.clone()),
+            Message::SplitPane {
+                session: name.clone(),
+                pane_id: 2,
+                axis: SplitAxis::Horizontal,
+            },
+            Message::NewWindow {
+                session: name.clone(),
+                title: "logs".into(),
+            },
+            Message::ClosePane {
+                session: name.clone(),
+                pane_id: 2,
+            },
+            Message::AttachPane { pane_id: 2, size },
+            Message::SelectPane {
+                session: name.clone(),
+                window_id: 1,
+                pane_id: 2,
+            },
+            Message::RenameWindow {
+                session: name.clone(),
+                window_id: 1,
+                title: "editor".into(),
+            },
+            Message::ResizeSplit {
+                session: name.clone(),
+                pane_id: 2,
+                share_milli: 600,
+            },
         ];
         let responses = [
             Message::Welcome {
                 version: 1,
-                capabilities: ANSI_DISPLAY | HISTORY | SERVER_CONTROL,
+                capabilities: ANSI_DISPLAY | HISTORY | SERVER_CONTROL | MULTI_ATTACH | MULTIPLEX,
             },
             Message::Ok,
             Message::Error {
                 code: ErrorCode::Missing,
                 detail: "gone".into(),
             },
-            Message::Sessions(vec![SessionInfo { name, pid: 321 }]),
+            Message::Sessions(vec![SessionInfo {
+                name: name.clone(),
+                pid: 321,
+            }]),
             Message::Snapshot {
                 seq: 0,
                 size,
@@ -588,6 +1115,34 @@ mod tests {
                 max_sessions: 16,
                 connection_count: 2,
                 max_connections: 32,
+            }),
+            Message::PaneCreated {
+                window_id: 1,
+                pane_id: 2,
+                pid: 999,
+            },
+            Message::Layout(SessionLayout {
+                session: name,
+                active_window: 1,
+                windows: vec![WindowLayout {
+                    id: 1,
+                    title: "main".into(),
+                    active_pane: 2,
+                    root: LayoutNode::Split {
+                        axis: SplitAxis::Horizontal,
+                        share_milli: 500,
+                        first: Box::new(LayoutNode::Leaf {
+                            pane_id: 1,
+                            pid: 321,
+                            attachments: 2,
+                        }),
+                        second: Box::new(LayoutNode::Leaf {
+                            pane_id: 2,
+                            pid: 322,
+                            attachments: 0,
+                        }),
+                    },
+                }],
             }),
         ];
         assert_eq!(
@@ -692,7 +1247,7 @@ mod tests {
             input.push(if iteration % 3 == 0 {
                 next()
             } else {
-                next() % 22
+                next() % 32
             });
             input.extend((0..length).map(|_| next()));
             for incoming in [Incoming::Requests, Incoming::Responses] {
