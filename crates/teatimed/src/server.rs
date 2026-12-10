@@ -13,9 +13,10 @@ use std::{
 };
 
 use teatime_protocol::{
-    ANSI_DISPLAY, ErrorCode, FrameReader, HISTORY, Incoming, MAX_PANES, MAX_SESSIONS, MULTI_ATTACH,
-    MULTIPLEX, Message, Name, SERVER_CONTROL, ServerStatus, SessionInfo, SessionLayout, Size,
-    SplitAxis, VERSION, invalid, write_frame,
+    ANSI_DISPLAY, DEFAULT_SCROLLBACK_LINES, ErrorCode, FrameReader, HISTORY, Incoming, MAX_PANES,
+    MAX_SCROLLBACK_LINES, MAX_SESSIONS, MULTI_ATTACH, MULTIPLEX, Message, Name, PaneTarget,
+    SCROLLBACK, SERVER_CONTROL, ServerStatus, SessionInfo, SessionLayout, Size, SplitAxis,
+    TERMINAL_META, VERSION, invalid, write_frame,
 };
 use teatime_unix::verify_peer;
 use tokio::{
@@ -33,6 +34,7 @@ use crate::{
     pty::Pty,
     session::{self, Command},
     socket::Socket,
+    terminal::SearchOutcome,
 };
 
 const MAX_CONNECTIONS: usize = 64;
@@ -109,6 +111,19 @@ impl Sessions {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ServerConfig {
+    pub scrollback_lines: u32,
+}
+
+impl Default for ServerConfig {
+    fn default() -> Self {
+        Self {
+            scrollback_lines: DEFAULT_SCROLLBACK_LINES,
+        }
+    }
+}
+
 struct Registry {
     state: Mutex<Sessions>,
     spawn: tokio::sync::Mutex<()>,
@@ -116,10 +131,11 @@ struct Registry {
     started: Instant,
     connections: AtomicU16,
     stop: watch::Sender<bool>,
+    scrollback_lines: usize,
 }
 
 impl Registry {
-    fn new(stop: watch::Sender<bool>) -> Self {
+    fn new(stop: watch::Sender<bool>, scrollback_lines: usize) -> Self {
         Self {
             state: Mutex::default(),
             spawn: tokio::sync::Mutex::new(()),
@@ -127,6 +143,7 @@ impl Registry {
             started: Instant::now(),
             connections: AtomicU16::new(0),
             stop,
+            scrollback_lines: scrollback_lines.min(MAX_SCROLLBACK_LINES as usize),
         }
     }
 
@@ -214,12 +231,16 @@ impl Drop for ConnectionGuard {
 }
 
 pub async fn serve(path: &Path) -> io::Result<()> {
+    serve_with_config(path, ServerConfig::default()).await
+}
+
+pub async fn serve_with_config(path: &Path, config: ServerConfig) -> io::Result<()> {
     let mut interrupt = signal(SignalKind::interrupt())?;
     let mut terminate = signal(SignalKind::terminate())?;
     let mut hangup = signal(SignalKind::hangup())?;
     let socket = Socket::bind(path).await?;
     let (stop_tx, mut stop_rx) = watch::channel(false);
-    let registry = Arc::new(Registry::new(stop_tx));
+    let registry = Arc::new(Registry::new(stop_tx, config.scrollback_lines as usize));
     let (shutdown, _) = watch::channel(false);
     let mut connections = JoinSet::new();
     let mut connection_id = 0u64;
@@ -326,6 +347,7 @@ fn publish_pane(
     session_name: &Name,
     pty: Pty,
     shutdown: watch::Receiver<bool>,
+    scrollback_lines: usize,
 ) -> Result<(u32, u32), Fault> {
     let pane_id = state.alloc_pane_id()?;
     let pid = pty.pid as u32;
@@ -341,6 +363,7 @@ fn publish_pane(
             shutdown,
             stopping,
             attachments.clone(),
+            scrollback_lines,
         ))
         .id();
     state.panes.insert(
@@ -377,7 +400,8 @@ async fn create(
     let (window_id, pane_id, pid) = {
         let mut state = registry.lock();
         let window_id = state.alloc_window_id()?;
-        let (pane_id, pid) = publish_pane(&mut state, &name, pty, shutdown)?;
+        let (pane_id, pid) =
+            publish_pane(&mut state, &name, pty, shutdown, registry.scrollback_lines)?;
         state
             .sessions
             .insert(name.clone(), ServerSession::new(window_id, pane_id));
@@ -411,7 +435,13 @@ async fn split_pane(
             .and_then(|s| s.can_split(target_pane_id));
         match can_still {
             Ok(_) => {
-                let (pane_id, pid) = publish_pane(&mut state, &session_name, pty, shutdown)?;
+                let (pane_id, pid) = publish_pane(
+                    &mut state,
+                    &session_name,
+                    pty,
+                    shutdown,
+                    registry.scrollback_lines,
+                )?;
                 let window_id = state
                     .sessions
                     .get_mut(&session_name)
@@ -463,7 +493,13 @@ async fn new_window(
         match can_still {
             Ok(()) => {
                 let window_id = state.alloc_window_id()?;
-                let (pane_id, pid) = publish_pane(&mut state, &session_name, pty, shutdown)?;
+                let (pane_id, pid) = publish_pane(
+                    &mut state,
+                    &session_name,
+                    pty,
+                    shutdown,
+                    registry.scrollback_lines,
+                )?;
                 state
                     .sessions
                     .get_mut(&session_name)
@@ -589,7 +625,13 @@ async fn connection(
         message = timeout(IO_TIMEOUT, reader.read()) => message??,
     };
     let Some(hello) = hello else { return Ok(()) };
-    let supported = ANSI_DISPLAY | HISTORY | SERVER_CONTROL | MULTI_ATTACH | MULTIPLEX;
+    let supported = ANSI_DISPLAY
+        | HISTORY
+        | SERVER_CONTROL
+        | MULTI_ATTACH
+        | MULTIPLEX
+        | SCROLLBACK
+        | TERMINAL_META;
     let capabilities = match hello {
         Message::Hello {
             min,
@@ -626,6 +668,8 @@ async fn connection(
     };
     let shared_attach = capabilities & MULTI_ATTACH != 0;
     let multiplex = capabilities & MULTIPLEX != 0;
+    let scrollback_cap = capabilities & SCROLLBACK != 0;
+    let meta_cap = capabilities & TERMINAL_META != 0;
     let response = match request {
         Message::New(name) => create(name, registry, shutdown).await.map(|()| Message::Ok),
         Message::List => {
@@ -654,6 +698,40 @@ async fn connection(
             biased;
             _ = shutdown.changed() => return Ok(()),
             result = history(&registry, &name, lines) => result.map(Message::HistoryText),
+        },
+        Message::ScrollbackQuery {
+            target,
+            offset,
+            limit,
+        } if scrollback_cap => tokio::select! {
+            biased;
+            _ = shutdown.changed() => return Ok(()),
+            result = scrollback_slice(&registry, &target, offset, limit) => {
+                result.map(|(total_lines, offset, rows)| Message::ScrollbackSlice {
+                    total_lines,
+                    offset,
+                    rows,
+                })
+            }
+        },
+        Message::SearchQuery {
+            target,
+            query,
+            flags,
+            max_matches,
+        } if scrollback_cap => tokio::select! {
+            biased;
+            _ = shutdown.changed() => return Ok(()),
+            result = search_pane(&registry, &target, query, flags, max_matches) => {
+                result.map(|outcome| {
+                    Message::SearchResults {
+                        total_scrollback: outcome.total_scrollback,
+                        screen_rows: outcome.screen_rows,
+                        truncated: outcome.truncated,
+                        hits: outcome.hits,
+                    }
+                })
+            }
         },
         Message::Status if capabilities & SERVER_CONTROL != 0 => {
             Ok(Message::ServerStatus(registry.status()))
@@ -736,7 +814,7 @@ async fn connection(
                 return tokio::select! {
                     biased;
                     _ = shutdown.changed() => Ok(()),
-                    result = attach(id, size, shared_attach, entry, &mut reader, &mut writer) => result,
+                    result = attach(id, size, shared_attach, meta_cap, entry, &mut reader, &mut writer) => result,
                 };
             }
             Err(fault) => Err(fault),
@@ -747,7 +825,7 @@ async fn connection(
                 return tokio::select! {
                     biased;
                     _ = shutdown.changed() => Ok(()),
-                    result = attach(id, size, shared_attach, entry, &mut reader, &mut writer) => result,
+                    result = attach(id, size, shared_attach, meta_cap, entry, &mut reader, &mut writer) => result,
                 };
             }
             Err(fault) => Err(fault),
@@ -760,6 +838,13 @@ async fn connection(
     send(&mut writer, response.unwrap_or_else(Fault::message)).await
 }
 
+fn lookup_target(registry: &Registry, target: &PaneTarget) -> Result<PaneEntry, Fault> {
+    match target {
+        PaneTarget::Session(name) => lookup_session_pane(registry, name),
+        PaneTarget::Pane(pane_id) => lookup_pane(registry, *pane_id),
+    }
+}
+
 async fn history(registry: &Registry, name: &Name, lines: u16) -> Result<String, Fault> {
     let entry = lookup_session_pane(registry, name)?;
     let (respond, reply) = oneshot::channel();
@@ -770,10 +855,59 @@ async fn history(registry: &Registry, name: &Name, lines: u16) -> Result<String,
         .map_err(|_| Fault::gone())
 }
 
+async fn scrollback_slice(
+    registry: &Registry,
+    target: &PaneTarget,
+    offset: u32,
+    limit: u16,
+) -> Result<(u32, u32, Vec<String>), Fault> {
+    let entry = lookup_target(registry, target)?;
+    let (reply, rx) = oneshot::channel();
+    send_command(
+        &entry,
+        Command::Scrollback {
+            offset,
+            limit,
+            reply,
+        },
+    )
+    .await?;
+    timeout(IO_TIMEOUT, rx)
+        .await
+        .map_err(|_| Fault::new(ErrorCode::Capacity, "scrollback request timed out"))?
+        .map_err(|_| Fault::gone())
+}
+
+async fn search_pane(
+    registry: &Registry,
+    target: &PaneTarget,
+    query: String,
+    flags: u8,
+    max_matches: u16,
+) -> Result<SearchOutcome, Fault> {
+    let entry = lookup_target(registry, target)?;
+    let (reply, rx) = oneshot::channel();
+    send_command(
+        &entry,
+        Command::Search {
+            query,
+            flags,
+            max_matches,
+            reply,
+        },
+    )
+    .await?;
+    timeout(IO_TIMEOUT, rx)
+        .await
+        .map_err(|_| Fault::new(ErrorCode::Capacity, "search request timed out"))?
+        .map_err(|_| Fault::gone())?
+}
+
 async fn attach(
     id: u64,
     size: Size,
     shared: bool,
+    meta: bool,
     entry: PaneEntry,
     reader: &mut FrameReader<tokio::net::unix::OwnedReadHalf>,
     writer: &mut tokio::net::unix::OwnedWriteHalf,
@@ -788,6 +922,7 @@ async fn attach(
                 id,
                 size,
                 shared,
+                meta,
                 events,
                 done,
                 lagging,
@@ -880,7 +1015,7 @@ mod tests {
     #[tokio::test]
     async fn session_task_failure_releases_registry_entry_and_notifies_waiters() {
         let (stop, _) = watch::channel(false);
-        let registry = Registry::new(stop);
+        let registry = Registry::new(stop, DEFAULT_SCROLLBACK_LINES as usize);
         let name = "failed".parse::<Name>().unwrap();
         let (finished, mut result) = watch::channel(None);
         {
