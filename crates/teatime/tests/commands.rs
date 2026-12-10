@@ -7,8 +7,11 @@ use std::{
     time::Duration,
 };
 
-use teatime_protocol::{FrameReader, Incoming, Message, write_frame};
-use tokio::time::{sleep, timeout};
+use teatime_protocol::{ANSI_DISPLAY, FrameReader, Incoming, Message, Size, VERSION, write_frame};
+use tokio::{
+    net::UnixStream,
+    time::{sleep, timeout},
+};
 
 const WAIT: Duration = Duration::from_secs(8);
 static SERIAL: AtomicU32 = AtomicU32::new(0);
@@ -575,6 +578,96 @@ async fn cli_server_multiplexing_and_client_control_ipc() {
     assert_eq!(actions.len(), 1);
     assert_eq!(actions[0]["action"], "pane.split");
     assert_eq!(actions[0]["args"]["direction"], "right");
+
+    assert!(fixture.call(&["server", "stop"]).status.success());
+}
+
+#[tokio::test]
+async fn cli_history_and_search_query_deep_scrollback_and_json() {
+    let fixture = Fixture::new();
+    let _guard = StopOnDrop(&fixture);
+    let started = fixture.call(&["server", "start", "--scrollback", "1500", "--json"]);
+    assert!(started.status.success(), "{started:?}");
+    assert!(fixture.call(&["new", "hist"]).status.success());
+
+    // Populate >200 lines of output via protocol Attach so deep scrollback is exercised.
+    let socket = fixture.0.join("teatime/control.sock");
+    let stream = UnixStream::connect(&socket).await.unwrap();
+    let (read_half, mut write_half) = stream.into_split();
+    let mut reader = FrameReader::new(read_half, Incoming::Responses);
+    write_frame(
+        &mut write_half,
+        &Message::Hello {
+            min: VERSION,
+            max: VERSION,
+            capabilities: ANSI_DISPLAY,
+        },
+    )
+    .await
+    .unwrap();
+    let _ = reader.read().await.unwrap();
+    write_frame(
+        &mut write_half,
+        &Message::Attach {
+            name: "hist".parse().unwrap(),
+            size: Size::new(8, 80).unwrap(),
+        },
+    )
+    .await
+    .unwrap();
+    let _ = reader.read().await.unwrap();
+    let script_path = fixture.0.join("gen_hist.sh");
+    fs::write(
+        &script_path,
+        "i=0\nwhile [ $i -lt 250 ]; do\n  printf '\\033[32mline-%03d\\033[0m\\n' $i\n  i=$((i+1))\ndone\necho HIST_CLI_READY\n",
+    )
+    .unwrap();
+    let run_cmd = format!("sh {}\n", script_path.display());
+    write_frame(&mut write_half, &Message::Input(run_cmd.into_bytes()))
+        .await
+        .unwrap();
+
+    let mut seen = String::new();
+    timeout(WAIT, async {
+        while !seen.contains("HIST_CLI_READY") {
+            if let Ok(Some(Message::Snapshot { ansi, .. } | Message::Update { ansi, .. })) =
+                reader.read().await
+            {
+                seen.push_str(&ansi);
+            }
+        }
+    })
+    .await
+    .unwrap();
+    write_frame(&mut write_half, &Message::Detach)
+        .await
+        .unwrap();
+    let _ = reader.read().await.unwrap();
+
+    // `teatime history` retrieves paginated rows with JSON and ANSI modes.
+    let hist_json = fixture.call(&["history", "hist", "-n", "40", "--offset", "20", "--json"]);
+    assert!(hist_json.status.success(), "{hist_json:?}");
+    let parsed: serde_json::Value = serde_json::from_slice(&hist_json.stdout).unwrap();
+    assert!(parsed["total_lines"].as_u64().unwrap() >= 200);
+    assert_eq!(parsed["offset"], 20);
+    assert_eq!(parsed["rows"].as_array().unwrap().len(), 40);
+
+    let hist_ansi = fixture.call(&["history", "hist", "-n", "10", "--ansi"]);
+    assert!(hist_ansi.status.success(), "{hist_ansi:?}");
+    let ansi_text = String::from_utf8(hist_ansi.stdout).unwrap();
+    assert!(
+        ansi_text.contains("\x1b["),
+        "expected ANSI codes in --ansi output"
+    );
+
+    // `teatime search` supports regex + JSON and fails cleanly on invalid regex.
+    let search_json = fixture.call(&["search", "hist", "line-0[12]0", "-E", "--json"]);
+    assert!(search_json.status.success(), "{search_json:?}");
+    let search_val: serde_json::Value = serde_json::from_slice(&search_json.stdout).unwrap();
+    assert_eq!(search_val["hits"].as_array().unwrap().len(), 2);
+
+    let bad_regex = fixture.call(&["search", "hist", "[bad", "-E"]);
+    assert!(!bad_regex.status.success());
 
     assert!(fixture.call(&["server", "stop"]).status.success());
 }
