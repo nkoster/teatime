@@ -972,7 +972,7 @@ impl App {
 
     fn connection(&self, host: Option<&str>) -> Connection {
         let target = match host {
-            Some(host) => Target::Ssh(host.into()),
+            Some(host) => Target::remote(host),
             None => Target::Local(socket_for(self.socket.clone(), &self.config)),
         };
         Connection {
@@ -2254,6 +2254,7 @@ fn toolbar(
                 let info = match status {
                     Status::Attached => None,
                     Status::Connecting => Some("Connecting…".to_string()),
+                    Status::Reconnecting => Some("Reconnecting…".to_string()),
                     Status::Exited(status) if config.terminal.notify_on_exit => {
                         Some(format!("Shell exited with status {status}"))
                     }
@@ -2436,7 +2437,7 @@ fn sidebar_entry(
 ) {
     let indicator = match status {
         Some(Status::Attached) => "●",
-        Some(Status::Connecting) => "○",
+        Some(Status::Connecting | Status::Reconnecting) => "○",
         Some(Status::Exited(_)) => "■",
         Some(Status::Failed(_)) | None => "!",
     };

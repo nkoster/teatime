@@ -34,6 +34,15 @@ struct Client {
 
 impl Client {
     fn start() -> Self {
+        Self::start_with(|command, directory| {
+            command
+                .arg("--socket")
+                .arg(directory.join("control.sock"))
+                .args(["attach", "fixture"]);
+        })
+    }
+
+    fn start_with(configure: impl FnOnce(&mut Command, &std::path::Path)) -> Self {
         let directory = loop {
             let path = std::env::temp_dir().join(format!(
                 "teatime-client-{}-{}",
@@ -52,10 +61,8 @@ impl Client {
         let saved = attributes(&slave);
         assert_ne!(saved.c_lflag & libc::ICANON, 0);
         let mut command = Command::new(env!("CARGO_BIN_EXE_teatime"));
+        configure(&mut command, &directory);
         command
-            .arg("--socket")
-            .arg(socket)
-            .args(["attach", "fixture"])
             .stdin(Stdio::from(slave.try_clone().unwrap()))
             .stdout(Stdio::null())
             .stderr(Stdio::null());
@@ -260,4 +267,147 @@ async fn signal_restores_termios_before_blocked_screen_cleanup() {
     client.assert_restored();
     client.read_through(b"\x1b[?1049l").await;
     assert_eq!(client.exit().await.code(), Some(143));
+}
+
+#[tokio::test]
+async fn ssh_attach_gets_a_fresh_snapshot_after_proxy_loss_without_replaying_input() {
+    use std::{os::unix::fs::PermissionsExt as _, time::Instant};
+
+    struct Daemon(Child);
+
+    impl Drop for Daemon {
+        fn drop(&mut self) {
+            // SAFETY: this foreground daemon is the child owned by this guard.
+            unsafe { libc::kill(self.0.id().try_into().unwrap(), libc::SIGTERM) };
+            for _ in 0..100 {
+                if self.0.try_wait().unwrap().is_some() {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    let executable = env!("CARGO_BIN_EXE_teatime");
+    let mut daemon = None;
+    let mut client = Client::start_with(|command, directory| {
+        let socket = directory.join("server.sock");
+        let binary_dir = directory.join("bin");
+        fs::create_dir(&binary_dir).unwrap();
+        let script = binary_dir.join("ssh");
+        fs::write(
+            &script,
+            r#"#!/bin/sh
+set -eu
+[ ! -f "$RECONNECT_FIXTURE/offline" ] || exit 255
+echo $$ > "$RECONNECT_FIXTURE/ssh.pid"
+exec "$RECONNECT_TEATIME" --socket "$RECONNECT_FIXTURE/server.sock" proxy
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
+        let private_environment = |command: &mut Command| {
+            command
+                .env("XDG_CONFIG_HOME", directory.join("config"))
+                .env("XDG_STATE_HOME", directory.join("state"))
+                .env("XDG_CACHE_HOME", directory.join("cache"))
+                .env("XDG_RUNTIME_DIR", directory)
+                .env("SHELL", "/bin/sh")
+                .env_remove("ENV")
+                .env_remove("BASH_ENV");
+        };
+        let mut server = Command::new(executable);
+        private_environment(&mut server);
+        daemon = Some(Daemon(
+            server
+                .arg("--socket")
+                .arg(&socket)
+                .args(["server", "run", "--scrollback", "300"])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap(),
+        ));
+        let deadline = Instant::now() + WAIT;
+        while !socket.exists() {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let status = Command::new(executable)
+            .arg("--socket")
+            .arg(&socket)
+            .args(["new", "fixture"])
+            .status()
+            .unwrap();
+        assert!(status.success());
+        private_environment(command);
+        let path = std::env::join_paths(std::iter::once(binary_dir).chain(std::env::split_paths(
+            &std::env::var_os("PATH").unwrap_or_default(),
+        )))
+        .unwrap();
+        command
+            .args([
+                "-S",
+                "ssh://fixture",
+                "attach",
+                "fixture",
+                "--exclusive",
+                "--timeout",
+                "2s",
+            ])
+            .env("PATH", path)
+            .env("RECONNECT_FIXTURE", directory)
+            .env("RECONNECT_TEATIME", executable);
+    });
+
+    client.read_through(b"$ ").await;
+    client
+        .master
+        .write_all(b"RECONNECT_VALUE=persistent; printf 'old-%s\\n' surface\r")
+        .await
+        .unwrap();
+    client.read_through(b"old-surface").await;
+    let list_sessions = || {
+        Command::new(executable)
+            .arg("--socket")
+            .arg(client.directory.join("server.sock"))
+            .args(["list", "--json"])
+            .output()
+            .unwrap()
+            .stdout
+    };
+    let sessions = list_sessions();
+
+    fs::write(client.directory.join("offline"), "").unwrap();
+    let pid: libc::pid_t = fs::read_to_string(client.directory.join("ssh.pid"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    // SAFETY: the PID file identifies the fixture's live SSH proxy.
+    assert_eq!(unsafe { libc::kill(pid, libc::SIGTERM) }, 0);
+    client.read_through(b"Reconnecting to Teatime").await;
+    client
+        .master
+        .write_all(b"RECONNECT_VALUE=wrong\r")
+        .await
+        .unwrap();
+    sleep(Duration::from_millis(500)).await;
+    fs::remove_file(client.directory.join("offline")).unwrap();
+    client.read_through(b"old-surface").await;
+    assert_eq!(list_sessions(), sessions);
+    client
+        .master
+        .write_all(b"printf 'state=%s\\n' \"$RECONNECT_VALUE\"\r")
+        .await
+        .unwrap();
+    client.read_through(b"state=persistent").await;
+    client.master.write_all(b"\x1d").await.unwrap();
+    client.read_through(b"\x1b[?1049l").await;
+    assert_eq!(client.exit().await.code(), Some(0));
+    client.assert_restored();
+
+    drop(daemon);
 }

@@ -5,8 +5,10 @@ mod client;
 mod control;
 #[cfg(feature = "gui")]
 mod gui;
+mod remote;
 mod service;
 mod storage;
+mod transport;
 mod tty;
 
 use std::{
@@ -20,7 +22,7 @@ use std::{
 use teatime_protocol::{
     ANSI_DISPLAY, ErrorCode, HISTORY, LayoutNode, MAX_HISTORY, MAX_INPUT, MULTI_ATTACH, MULTIPLEX,
     Message, Name, PaneTarget, SCROLLBACK, SEARCH_CASE_SENSITIVE, SEARCH_REGEX, SessionLayout,
-    Size, SplitAxis, VERSION, invalid,
+    SplitAxis, VERSION, invalid,
 };
 use teatime_unix::default_socket;
 use tokio::{
@@ -41,7 +43,7 @@ use cli::{
     Command, GlobalOptions, MAIN_USAGE, PaneCommand, ParseOutcome, ServerCommand, ServerSpec,
     SessionCommand, SessionTarget, WindowCommand,
 };
-use client::{Client, StartOutcome, Target, require_response};
+use client::{AttachTarget, Client, Reconnect, Snapshot, StartOutcome, Target, require_response};
 use config::{Config, Theme};
 use storage::Paths;
 use tty::Tty;
@@ -63,6 +65,10 @@ fn main() -> ExitCode {
     };
     let color = options.color;
     let result = match command {
+        Command::Version => {
+            println!("teatime {} protocol {VERSION}", env!("CARGO_PKG_VERSION"));
+            Ok(0)
+        }
         Command::Gui => graphical(&options, false),
         Command::Config(args) if args.is_empty() => graphical(&options, true),
         Command::Config(args) => {
@@ -121,7 +127,7 @@ fn graphical(options: &GlobalOptions, settings: bool) -> io::Result<u8> {
             let config = Config::load(&Paths::discover()?)?;
             match Target::resolve_server_str(raw, &config)? {
                 Target::Local(path) => Some(path),
-                Target::Ssh(_) => {
+                Target::Ssh(_) | Target::Tailscale(_) => {
                     return Err(invalid(
                         "graphical launch accepts a local socket path; configure remote hosts in Settings",
                     ));
@@ -168,13 +174,24 @@ fn load_paths_and_config(
 fn dispatch_cli(options: GlobalOptions, command: Command) -> io::Result<u8> {
     let is_daemon = matches!(command, Command::Server(ServerCommand::Run { .. }));
     init_tracing(options.verbose, is_daemon);
-    let (paths, config) = load_paths_and_config(&options, &command)?;
+    let (paths, config) = if matches!(
+        command,
+        Command::Remote(_) | Command::Server(ServerCommand::Tailscale(_))
+    ) {
+        (None, Config::default())
+    } else {
+        load_paths_and_config(&options, &command)?
+    };
 
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
     let result = runtime.block_on(async {
         match command {
+            Command::Remote(subcommand) => remote::run(&options, subcommand).await.map(|()| 0),
+            Command::Server(ServerCommand::Tailscale(subcommand)) => {
+                remote::tailscale(&options, subcommand).await.map(|()| 0)
+            }
             Command::Server(subcommand) => {
                 run_server_command(&options, paths.as_ref(), &config, subcommand).await
             }
@@ -210,6 +227,7 @@ async fn run_server_command(
 ) -> io::Result<u8> {
     let target = Target::resolve(options.server.as_ref(), config)?;
     match command {
+        ServerCommand::Tailscale(_) => Err(invalid("unexpected local server subcommand")),
         ServerCommand::Run { scrollback } => {
             let path = require_local_target(&target, "server run")?;
             let scrollback_lines = scrollback.unwrap_or(config.terminal.scrollback_lines);
@@ -651,7 +669,14 @@ async fn run_session_command(
                 auto_start,
             )
             .await?;
-            attach(client, AttachTarget::Session(name)).await
+            attach(
+                client,
+                &target,
+                AttachTarget::Session(name),
+                ANSI_DISPLAY,
+                optional,
+            )
+            .await
         }
         Command::Connect { server, session } => {
             if options.server.is_some() {
@@ -715,7 +740,14 @@ async fn run_session_command(
                 auto_start,
             )
             .await?;
-            attach(client, AttachTarget::Session(name)).await
+            attach(
+                client,
+                &target,
+                AttachTarget::Session(name),
+                ANSI_DISPLAY,
+                optional,
+            )
+            .await
         }
         Command::Session(SessionCommand::Layout(name)) => {
             let target = Target::resolve(options.server.as_ref(), config)?;
@@ -910,7 +942,14 @@ async fn run_session_command(
                         auto_start,
                     )
                     .await?;
-                    attach(client, AttachTarget::Pane(pane_id)).await
+                    attach(
+                        client,
+                        &target,
+                        AttachTarget::Pane(pane_id),
+                        ANSI_DISPLAY | MULTIPLEX,
+                        optional,
+                    )
+                    .await
                 }
             }
         }
@@ -1168,11 +1207,6 @@ fn migrate_config(paths: &Paths, source: Source, options: &[&str], json: bool) -
     Ok(())
 }
 
-enum AttachTarget {
-    Session(Name),
-    Pane(u32),
-}
-
 fn parse_cli_action(name: &str, args_json: Option<&str>) -> io::Result<Action> {
     let payload = match args_json {
         Some(raw) => {
@@ -1289,96 +1323,120 @@ fn print_layout_node(out: &mut impl Write, node: &LayoutNode, indent: usize) -> 
     }
 }
 
-async fn attach(mut client: Client, target: AttachTarget) -> io::Result<u8> {
+async fn attach(
+    mut client: Client,
+    target: &Target,
+    attachment: AttachTarget,
+    required: u32,
+    optional: u32,
+) -> io::Result<u8> {
     let mut tty = Tty::open()?;
-    let size = tty.size()?;
-    let resize = signal(SignalKind::window_change())?;
+    let mut resize = signal(SignalKind::window_change())?;
     let mut interrupt = signal(SignalKind::interrupt())?;
     let mut terminate = signal(SignalKind::terminate())?;
     let mut hangup = signal(SignalKind::hangup())?;
     let mut quit = signal(SignalKind::quit())?;
+    let io_timeout = client.timeout();
+    let session = async {
+        let mut initial = client.attach(&attachment, tty.size()?).await?;
+        timeout(io_timeout, tty.enter()).await??;
+        loop {
+            let last_size = initial.size;
+            let result = present(&mut client, &tty, initial, &mut resize).await;
+            if !result.as_ref().is_err_and(Reconnect::transport_lost)
+                || target.local_path().is_some()
+            {
+                return result;
+            }
+            // Retire the broken channel before retrying. Unacknowledged input is discarded.
+            drop(client);
+            let banner = format!(
+                "\x1b7\x1b[{};1H\x1b[0m\x1b[2KReconnecting to Teatime... (Ctrl-] to detach)\x1b8",
+                last_size.rows()
+            );
+            timeout(io_timeout, tty.file.write_all(banner.as_bytes())).await??;
+            let mut reconnect = Reconnect::new();
+            let reattach = reconnect.attach(
+                target,
+                &attachment,
+                || tty.size(),
+                required,
+                optional,
+                io_timeout,
+            );
+            let mut discarded = [0; MAX_INPUT];
+            let detach = async {
+                loop {
+                    let count = tty.file.read(&mut discarded).await?;
+                    if count == 0 || discarded[..count].contains(&DETACH_KEY) {
+                        return Ok(0);
+                    }
+                }
+            };
+            tokio::select! {
+                biased;
+                result = detach => return result,
+                result = reattach => {
+                    (client, initial) = result?;
+                }
+            }
+        }
+    };
     let result = tokio::select! {
         biased;
         _ = interrupt.recv() => Ok(130),
         _ = terminate.recv() => Ok(143),
         _ = hangup.recv() => Ok(129),
         _ = quit.recv() => Ok(131),
-        result = start_attachment(&mut client, &mut tty, target, size, resize) => result,
+        result = session => result,
     };
-    drop(client);
     let restored = timeout(Duration::from_secs(1), tty.leave()).await;
     let status = result?;
     restored??;
     Ok(status)
 }
 
-async fn start_attachment(
-    client: &mut Client,
-    tty: &mut Tty,
-    target: AttachTarget,
-    size: Size,
-    resize: Signal,
-) -> io::Result<u8> {
-    let io_timeout = client.timeout();
-    let request = match target {
-        AttachTarget::Session(name) => Message::Attach { name, size },
-        AttachTarget::Pane(pane_id) => Message::AttachPane { pane_id, size },
-    };
-    client.send(request).await?;
-    let Message::Snapshot {
-        seq: 0,
-        size: actual,
-        ansi,
-    } = client.receive().await?
-    else {
-        return Err(invalid("expected initial terminal snapshot"));
-    };
-    let valid_size = if client.supports(MULTI_ATTACH) {
-        actual.rows() <= size.rows() && actual.cols() <= size.cols()
-    } else {
-        size == actual
-    };
-    if !valid_size {
-        return Err(invalid("daemon attached at an unexpected terminal size"));
-    }
-
-    timeout(io_timeout, tty.enter()).await??;
-    present(client, tty, actual, ansi, resize).await
-}
-
 async fn present(
     client: &mut Client,
     tty: &Tty,
-    mut size: Size,
-    initial: String,
-    mut resize: Signal,
+    initial: Snapshot,
+    resize: &mut Signal,
 ) -> io::Result<u8> {
     let io_timeout = client.timeout();
-    timeout(io_timeout, tty.file.write_all(initial.as_bytes())).await??;
+    let mut viewport = tty.size().map_err(io::Error::other)?;
+    let mut visible = viewport == initial.requested;
+    if visible {
+        write_display(tty, &initial.ansi, io_timeout).await?;
+    } else {
+        client.send(Message::Resize(viewport)).await?;
+    }
     let mut seq = 0u64;
-    let mut visible = true;
     let mut response_deadline = None;
     let mut detach_deadline = None;
     let mut buffer = [0; MAX_INPUT];
     loop {
         tokio::select! {
             _ = resize.recv(), if detach_deadline.is_none() => {
-                let latest = tty.size()?;
-                if latest != size {
-                    size = latest;
+                let latest = tty.size().map_err(io::Error::other)?;
+                if latest != viewport {
+                    viewport = latest;
                     visible = false;
-                    client.send(Message::Resize(size)).await?;
+                    client.send(Message::Resize(viewport)).await?;
                 }
             }
             result = tty.file.read(&mut buffer), if detach_deadline.is_none() => {
-                let count = result?;
+                let count = result.map_err(io::Error::other)?;
                 let key = buffer[..count].iter().position(|byte| *byte == DETACH_KEY);
                 let input = &buffer[..key.unwrap_or(count)];
-                if !input.is_empty() {
-                    client.send(Message::Input(input.to_vec())).await?;
+                if !input.is_empty()
+                    && let Err(error) = client.send(Message::Input(input.to_vec())).await
+                {
+                    return if key.is_some() && Reconnect::transport_lost(&error) { Ok(0) } else { Err(error) };
                 }
                 if key.is_some() || count == 0 {
-                    client.send(Message::Detach).await?;
+                    if let Err(error) = client.send(Message::Detach).await {
+                        return if Reconnect::transport_lost(&error) { Ok(0) } else { Err(error) };
+                    }
                     detach_deadline = Some(Instant::now() + io_timeout);
                 }
             }
@@ -1390,21 +1448,28 @@ async fn present(
                     *response_deadline.get_or_insert_with(|| Instant::now() + io_timeout)
                 });
                 timeout_at(end, client.reader.read()).await?.and_then(require_response)
-            } => match message? {
+            } => match match message {
+                Err(error) if detach_deadline.is_some() && Reconnect::transport_lost(&error) => return Ok(0),
+                message => message?,
+            } {
                 Message::Ok if detach_deadline.is_some() => return Ok(0),
                 Message::Snapshot { seq: next, size: drawn, ansi } if seq.checked_add(1) == Some(next) => {
                     response_deadline = None;
                     seq = next;
-                    visible = size == drawn;
+                    visible = if client.supports(MULTI_ATTACH) {
+                        drawn.rows() <= viewport.rows() && drawn.cols() <= viewport.cols()
+                    } else {
+                        viewport == drawn
+                    };
                     if visible && detach_deadline.is_none() {
-                        timeout(io_timeout, tty.file.write_all(ansi.as_bytes())).await??;
+                        write_display(tty, &ansi, io_timeout).await?;
                     }
                 }
                 Message::Update { seq: next, ansi } if seq.checked_add(1) == Some(next) => {
                     response_deadline = None;
                     seq = next;
                     if visible && detach_deadline.is_none() {
-                        timeout(io_timeout, tty.file.write_all(ansi.as_bytes())).await??;
+                        write_display(tty, &ansi, io_timeout).await?;
                     }
                 }
                 Message::Exit(status) => return Ok(u8::try_from(status).unwrap_or(1)),
@@ -1412,6 +1477,13 @@ async fn present(
             }
         }
     }
+}
+
+async fn write_display(tty: &Tty, ansi: &str, io_timeout: Duration) -> io::Result<()> {
+    timeout(io_timeout, tty.file.write_all(ansi.as_bytes()))
+        .await
+        .map_err(io::Error::other)?
+        .map_err(io::Error::other)
 }
 
 pub(crate) fn strip_sgr(input: &str) -> String {

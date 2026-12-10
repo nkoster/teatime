@@ -908,3 +908,199 @@ fn external_migrations_preview_and_apply_the_same_validated_candidate() {
         assert_eq!(actual, *config);
     }
 }
+
+#[test]
+fn tailscale_transport_keeps_node_auth_and_the_local_socket_boundary() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let fixture = Fixture::new();
+    let _guard = StopOnDrop(&fixture);
+    assert!(fixture.call(&["server", "start"]).status.success());
+    // Propagate only the fields used for node status and intercept the SSH adapter before
+    // contacting any external service.
+    let directory = fixture.0.join("bin");
+    fs::create_dir(&directory).unwrap();
+    let tool = directory.join("tailscale");
+    fs::write(&tool, r#"#!/bin/sh
+set -eu
+case "$1" in
+    status)
+        [ "$2" = "--json" ] && [ "$3" = "--peers=false" ]
+        printf '%s\n' '{"BackendState":"Running","Self":{"DNSName":"desktop.example.ts.net.","Online":true},"TailscaleIPs":["100.64.0.5"]}'
+        exit
+        ;;
+    set)
+        case "$2" in --ssh=true|--ssh=false) exit 0 ;; esac
+        exit 1
+        ;;
+    login) exit 0 ;;
+    ssh) shift ;;
+    *) exit 2 ;;
+esac
+target="$1"
+shift
+[ "$1" = -F ] && [ "$2" = /dev/null ] || exit 2
+shift 2
+host_key=0
+global=0
+public=0
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        -T) shift ;;
+        -o)
+            case "$2" in
+                StrictHostKeyChecking=yes) host_key=1 ;;
+                GlobalKnownHostsFile=/dev/null) global=1 ;;
+                PubkeyAuthentication=no) public=1 ;;
+            esac
+            shift 2 ;;
+        --) shift; break ;;
+        *) exit 2 ;;
+    esac
+done
+[ "$host_key$global$public" = 111 ] && [ "$#" = 1 ] || exit 2
+if [ "$target" != 'tester@allowed.example.ts.net' ]; then
+    echo 'Permission denied (tailnet policy).' >&2
+    exit 255
+fi
+exec "$TEST_TEATIME" proxy
+"#).unwrap();
+    fs::set_permissions(&tool, fs::Permissions::from_mode(0o700)).unwrap();
+    let path = format!(
+        "{}:{}",
+        directory.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let call = |args: &[&str]| {
+        fixture
+            .command(args)
+            .env("PATH", &path)
+            .env("TEST_TEATIME", env!("CARGO_BIN_EXE_teatime"))
+            .output()
+            .unwrap()
+    };
+    let node = call(&["server", "tailscale", "status", "--json"]);
+    assert!(node.status.success(), "{node:?}");
+    let status: serde_json::Value = serde_json::from_slice(&node.stdout).unwrap();
+    assert_eq!(status["online"], true);
+    for action in ["enable", "disable", "auth"] {
+        let output = call(&["server", "tailscale", action]);
+        assert!(output.status.success(), "{output:?}");
+    }
+    let add = call(&[
+        "remote",
+        "add",
+        "lab",
+        "tailscale://tester@allowed.example.ts.net",
+    ]);
+    assert!(add.status.success(), "{add:?}");
+    let list = call(&["remote", "list", "--json"]);
+    let hosts: serde_json::Value = serde_json::from_slice(&list.stdout).unwrap();
+    assert_eq!(hosts[0]["label"], "lab");
+    let probe = call(&["remote", "test", "lab", "--json"]);
+    assert!(probe.status.success(), "{probe:?}");
+    let denied = call(&["remote", "test", "tailscale://tester@denied.example.ts.net"]);
+    assert!(!denied.status.success());
+    assert!(
+        String::from_utf8_lossy(&denied.stderr).contains("Permission denied (tailnet policy).")
+    );
+    assert!(call(&["remote", "remove", "lab"]).status.success());
+}
+
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+#[test]
+fn remote_install_requires_consent_and_checks_the_upload_before_replacing_the_binary() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let fixture = Fixture::new();
+    let directory = fixture.0.join("bin");
+    let remote_home = fixture.0.join("remote-home");
+    fs::create_dir(&directory).unwrap();
+    fs::create_dir(&remote_home).unwrap();
+    let tool = directory.join("ssh");
+    fs::write(
+        &tool,
+        r#"#!/bin/sh
+set -eu
+echo called >> "$TEST_HOME/ssh.log"
+while [ "$1" != -- ]; do
+    case "$1" in -T) shift ;; -o) shift 2 ;; *) exit 2 ;; esac
+done
+shift
+[ "$1" = 'tester@remote.test' ]
+shift
+export HOME="$TEST_HOME"
+if [ "$TEST_CORRUPT" = yes ]; then
+    printf corrupted | /bin/sh -c "$1"
+else
+    exec /bin/sh -c "$1"
+fi
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&tool, fs::Permissions::from_mode(0o700)).unwrap();
+    let small_binary = fixture.0.join("teatime");
+    let source = fixture.0.join("version.c");
+    fs::write(&source, format!(
+        "#include <stdio.h>\nint main(void) {{ puts(\"teatime fixture protocol {VERSION}\"); }}\n",
+    )).unwrap();
+    let compiler = Command::new("cc")
+        .arg(&source)
+        .arg("-o")
+        .arg(&small_binary)
+        .output()
+        .unwrap();
+    assert!(compiler.status.success(), "{compiler:?}");
+    let path = format!(
+        "{}:{}",
+        directory.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let call = |options: &[&str], corrupt: &str| {
+        fixture
+            .command(&[
+                "remote",
+                "install",
+                "tester@remote.test",
+                "--binary",
+                small_binary.to_str().unwrap(),
+            ])
+            .args(options)
+            .env("PATH", &path)
+            .env("TEST_HOME", &remote_home)
+            .env("TEST_CORRUPT", corrupt)
+            .output()
+            .unwrap()
+    };
+
+    let denied = call(&[], "no");
+    assert!(!denied.status.success() && String::from_utf8_lossy(&denied.stderr).contains("--yes"));
+    assert!(!remote_home.join("ssh.log").exists());
+    let output = call(&["--yes", "--json"], "no");
+    assert!(output.status.success(), "{output:?}");
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["installed"], true);
+    assert_eq!(report["sha256"].as_str().unwrap().len(), 64);
+    let installed = remote_home.join(".local/bin/teatime");
+    assert_eq!(
+        fs::read(&installed).unwrap(),
+        fs::read(&small_binary).unwrap()
+    );
+    let corrupted = call(&["--yes"], "yes");
+    assert!(!corrupted.status.success(), "{corrupted:?}");
+    assert!(
+        String::from_utf8_lossy(&corrupted.stderr).contains("checksum mismatch"),
+        "{corrupted:?}"
+    );
+    assert_eq!(
+        fs::read(&installed).unwrap(),
+        fs::read(&small_binary).unwrap()
+    );
+    assert_eq!(
+        fs::read_dir(installed.parent().unwrap()).unwrap().count(),
+        1
+    );
+}

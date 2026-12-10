@@ -30,11 +30,12 @@ Commands:
   pane [SUBCOMMAND]         Split, close, select or attach server-owned panes
   clients                   List running graphical clients with control IPC
   action NAME [ARGS_JSON]   Dispatch a typed action to a running client (-C/--client)
+  remote [SUBCOMMAND]       Manage SSH and Tailscale hosts
   config [SUBCOMMAND]       Open settings or manage versioned configuration
   proxy                     Relay wire frames over stdio to the local daemon
 
 Global options:
-  -S, --server TARGET       Target server by label, socket path, unix:// or ssh://
+  -S, --server TARGET       Target server by label, socket path, unix://, ssh:// or tailscale://
   -C, --client ID|LABEL     Target running graphical client for `action`
   --client-label LABEL      Assign a label to this graphical client instance
   --socket PATH             Local Unix socket path (alias for -S PATH)
@@ -45,6 +46,7 @@ Global options:
   --color WHEN              Colorize output: auto, always, never (default: auto)
   -v, --verbose             Increase diagnostic verbosity (repeatable)
   --json                    Emit machine-readable JSON where supported
+  --version                 Print the Teatime and wire protocol versions
   -h, --help                Show help for teatime or a subcommand
 
 Press Ctrl-] inside a TTY attachment to detach.";
@@ -59,6 +61,7 @@ Subcommands:
   logs [-n N] [-f]          Read or follow detached server logs
   install [--no-enable]     Install OS user service to start at login/boot
   uninstall [--no-disable]  Remove OS user service
+  tailscale                 Manage local Tailscale SSH and node authentication
 
 Run `teatime server <SUBCOMMAND> --help` for subcommand details.";
 
@@ -100,6 +103,23 @@ const SERVER_UNINSTALL_USAGE: &str = "Usage: teatime server uninstall [--no-disa
 
 Remove the user-level OS service definition.
   --no-disable              Remove the service definition without calling systemctl/launchctl";
+
+const REMOTE_USAGE: &str = "Usage: teatime remote <SUBCOMMAND> [--json] [--timeout DURATION]
+
+  add LABEL HOST                         Register an SSH or tailscale:// destination
+  list                                   Show effective remote hosts
+  remove LABEL                           Remove a host from config.json
+  test HOST                              Verify the protocol connection to a host or label
+  install HOST --yes [--binary PATH] [--enable-service]
+                                         Install a verified Linux executable via SSH
+                                         under ~/.local/bin/teatime on the remote host";
+
+const TAILSCALE_USAGE: &str = "Usage: teatime server tailscale <status|enable|disable|auth>
+
+  status                     Print local Tailscale node status
+  enable                     Enable Tailscale SSH on this node
+  disable                    Disable Tailscale SSH on this node
+  auth                       Authenticate this node through the Tailscale CLI";
 
 const GUI_USAGE: &str = "Usage: teatime gui [--socket PATH]
 
@@ -311,7 +331,33 @@ pub enum PaneCommand {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TailscaleCommand {
+    Status,
+    Enable,
+    Disable,
+    Auth,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RemoteCommand {
+    Add {
+        label: String,
+        host: String,
+    },
+    List,
+    Remove(String),
+    Test(String),
+    Install {
+        host: String,
+        binary: Option<PathBuf>,
+        confirmed: bool,
+        enable_service: bool,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ServerCommand {
+    Tailscale(TailscaleCommand),
     Run { scrollback: Option<u32> },
     Start { scrollback: Option<u32> },
     Stop,
@@ -329,9 +375,11 @@ pub enum SessionTarget {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Command {
+    Version,
     Gui,
     Server(ServerCommand),
     Config(Vec<String>),
+    Remote(RemoteCommand),
     New(Name),
     List,
     Attach(Option<SessionTarget>),
@@ -540,6 +588,12 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> io::Result<ParseOutcom
             Command::Gui
         }
         "server" => Command::Server(parse_server(rest)?),
+        "remote" => Command::Remote(parse_remote(rest)?),
+        "--version" => {
+            expect_empty(rest)?;
+            Command::Version
+        }
+
         "new" => {
             let name = take_one_str(rest, "expected a session name")?.parse()?;
             Command::New(name)
@@ -661,6 +715,7 @@ fn help_for(positionals: &[OsString]) -> &'static str {
         Some("action") => ACTION_USAGE,
         Some("proxy") => PROXY_USAGE,
         Some("config") => CONFIG_USAGE,
+        Some("remote") => REMOTE_USAGE,
         Some("server") => match positionals.get(1).and_then(|s| s.to_str()) {
             None => SERVER_USAGE,
             Some("run") => SERVER_RUN_USAGE,
@@ -670,6 +725,7 @@ fn help_for(positionals: &[OsString]) -> &'static str {
             Some("logs") => SERVER_LOGS_USAGE,
             Some("install") => SERVER_INSTALL_USAGE,
             Some("uninstall") => SERVER_UNINSTALL_USAGE,
+            Some("tailscale") => TAILSCALE_USAGE,
             Some(_) => SERVER_USAGE,
         },
         Some(_) => MAIN_USAGE,
@@ -972,6 +1028,63 @@ fn parse_u32_id(text: &str, label: &str) -> io::Result<u32> {
     Ok(id)
 }
 
+fn parse_remote(args: &[OsString]) -> io::Result<RemoteCommand> {
+    let bad_usage = || {
+        invalid("expected remote add, list, remove, test, or install; see teatime remote --help")
+    };
+    let [command, rest @ ..] = args else {
+        return Err(bad_usage());
+    };
+    match command.to_str() {
+        Some("add") => {
+            let [label, host] = rest else {
+                return Err(bad_usage());
+            };
+            let label = label.to_str().ok_or_else(bad_usage)?.to_owned();
+            let host = host.to_str().ok_or_else(bad_usage)?.to_owned();
+            Ok(RemoteCommand::Add { label, host })
+        }
+        Some("list") if rest.is_empty() => Ok(RemoteCommand::List),
+        Some("remove") => Ok(RemoteCommand::Remove(
+            take_one_str(rest, "expected a remote label")?.into(),
+        )),
+        Some("test") => Ok(RemoteCommand::Test(
+            take_one_str(rest, "expected a remote host or label")?.into(),
+        )),
+        Some("install") => {
+            let Some((host, rest)) = rest.split_first() else {
+                return Err(bad_usage());
+            };
+            let host = host.to_str().ok_or_else(bad_usage)?.to_owned();
+            let mut binary = None;
+            let mut confirmed = false;
+            let mut enable_service = false;
+            let mut options = rest.iter();
+            while let Some(option) = options.next() {
+                match option.to_str() {
+                    Some("--yes") if !confirmed => confirmed = true,
+                    Some("--enable-service") if !enable_service => enable_service = true,
+                    Some("--binary") if binary.is_none() => {
+                        binary = Some(PathBuf::from(
+                            options
+                                .next()
+                                .ok_or_else(|| invalid("--binary requires a path"))?,
+                        ));
+                    }
+                    _ => return Err(bad_usage()),
+                }
+            }
+            Ok(RemoteCommand::Install {
+                host,
+                binary,
+                confirmed,
+                enable_service,
+            })
+        }
+        _ => Err(bad_usage()),
+    }
+}
+
 fn parse_server(args: &[OsString]) -> io::Result<ServerCommand> {
     let Some(first) = args.first() else {
         return Ok(ServerCommand::Run { scrollback: None });
@@ -993,6 +1106,29 @@ fn parse_server(args: &[OsString]) -> io::Result<ServerCommand> {
             Ok(ServerCommand::Status)
         }
         Some("logs") => parse_logs(rest),
+        Some("tailscale") => {
+            let action = match rest {
+                [arg] => match arg.to_str() {
+                    Some("status") => TailscaleCommand::Status,
+                    Some("enable") => TailscaleCommand::Enable,
+                    Some("disable") => TailscaleCommand::Disable,
+                    Some("auth") => TailscaleCommand::Auth,
+                    _ => {
+                        return Err(invalid(
+                            "expected tailscale status, enable, disable, or auth",
+                        ));
+                    }
+                },
+                [] => TailscaleCommand::Status,
+                _ => {
+                    return Err(invalid(
+                        "expected tailscale status, enable, disable, or auth",
+                    ));
+                }
+            };
+            Ok(ServerCommand::Tailscale(action))
+        }
+
         Some("install") => {
             let mut enable = true;
             for arg in rest {
@@ -1014,7 +1150,7 @@ fn parse_server(args: &[OsString]) -> io::Result<ServerCommand> {
             Ok(ServerCommand::Uninstall { disable })
         }
         _ => Err(invalid(
-            "unknown server subcommand; expected run, start, stop, status, logs, install or uninstall",
+            "unknown server subcommand; expected run, start, stop, status, logs, install, uninstall, or tailscale",
         )),
     }
 }
@@ -1056,8 +1192,10 @@ fn parse_line_count(text: &str) -> io::Result<usize> {
 }
 
 fn parse_session_target(text: &str) -> io::Result<SessionTarget> {
-    if let Some((server, name)) = text.split_once('/') {
-        if server.is_empty() || name.contains('/') {
+    if let Some((server, name)) = text.rsplit_once('/') {
+        if server.is_empty()
+            || (server.contains('/') && !crate::config::valid_remote_endpoint(server))
+        {
             return Err(invalid(
                 "expected NAME or HOST/NAME (session names cannot contain '/')",
             ));

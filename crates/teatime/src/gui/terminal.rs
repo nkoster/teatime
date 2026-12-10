@@ -20,7 +20,9 @@ use vt100::{Color, MouseProtocolEncoding, MouseProtocolMode, Screen};
 
 use super::layout::Session;
 use crate::{
-    client::{self, Client, IO_TIMEOUT, Target, require_response},
+    client::{
+        self, AttachTarget, Client, IO_TIMEOUT, Reconnect, Snapshot, Target, require_response,
+    },
     config::{self, Config, Theme},
     keybind::{KeyCode, KeyStroke, ModMask},
 };
@@ -49,6 +51,7 @@ pub struct ServerSearchResults {
 #[derive(Clone, Debug)]
 pub enum Status {
     Connecting,
+    Reconnecting,
     Attached,
     Exited(i32),
     Failed(String),
@@ -57,6 +60,7 @@ pub enum Status {
 #[derive(Clone)]
 struct Display {
     status: Status,
+    generation: u64,
     screen: Option<Arc<Screen>>,
     title: String,
     hyperlinks: Vec<HyperlinkSpan>,
@@ -301,7 +305,8 @@ struct ScrollRequest {
 pub struct Terminal {
     display: watch::Receiver<Display>,
     size: watch::Sender<Size>,
-    input: mpsc::Sender<Vec<u8>>,
+    input: mpsc::Sender<(u64, Vec<u8>)>,
+    generation: u64,
     worker: JoinHandle<()>,
     scroll_worker: JoinHandle<()>,
     scroll_req: watch::Sender<Option<ScrollRequest>>,
@@ -373,6 +378,7 @@ impl Terminal {
     ) -> Self {
         let (display_tx, display) = watch::channel(Display {
             status: Status::Connecting,
+            generation: 0,
             screen: None,
             title: String::new(),
             hyperlinks: Vec::new(),
@@ -422,6 +428,7 @@ impl Terminal {
             display,
             size,
             input,
+            generation: 0,
             worker,
             scroll_worker,
             scroll_req,
@@ -594,6 +601,12 @@ impl Terminal {
     pub fn show(&mut self, ui: &mut Ui, region: Rect, style: &Presentation<'_>) -> Response {
         let response = ui.allocate_rect(region, Sense::click_and_drag());
         let display = self.display.borrow().clone();
+        if self.generation != display.generation {
+            self.generation = display.generation;
+            self.clipboard = None;
+            self.paste = None;
+            self.selection = None;
+        }
         let theme = style.theme;
         let painter = ui.painter().with_clip_rect(region);
         painter.rect_filled(
@@ -605,10 +618,10 @@ impl Terminal {
             painter.text(
                 region.center(),
                 egui::Align2::CENTER_CENTER,
-                if matches!(display.status, Status::Connecting) {
-                    "Connecting to Teatime…"
-                } else {
-                    "Terminal unavailable"
+                match display.status {
+                    Status::Connecting => "Connecting to Teatime…",
+                    Status::Reconnecting => "Reconnecting to Teatime…",
+                    _ => "Terminal unavailable",
                 },
                 FontId::proportional(14.0),
                 rgb(theme.foreground),
@@ -817,6 +830,20 @@ impl Terminal {
                     }
                 }
             }
+        }
+
+        if matches!(display.status, Status::Reconnecting) {
+            let badge = painter.layout_no_wrap(
+                "Reconnecting…".into(),
+                FontId::proportional(14.0),
+                rgb(theme.foreground),
+            );
+            let rect = Rect::from_min_size(
+                region.left_bottom() + vec2(12., -badge.size().y - 16.),
+                badge.size(),
+            );
+            painter.rect_filled(rect.expand(6.), 5, rgb(theme.background));
+            painter.galley(rect.min, badge, rgb(theme.foreground));
         }
 
         if scroll_offset > 0 {
@@ -1102,9 +1129,14 @@ impl Terminal {
     }
 
     fn send(&mut self, bytes: Vec<u8>) {
-        if bytes.is_empty() {
+        let current = self.display.borrow();
+        if bytes.is_empty()
+            || current.generation != self.generation
+            || !matches!(current.status, Status::Attached)
+        {
             return;
         }
+        drop(current);
         if let Some(request) = &mut self.clipboard {
             if request.after.len() + bytes.len() <= MAX_PASTE {
                 request.after.extend(bytes);
@@ -1113,7 +1145,7 @@ impl Terminal {
             }
             return;
         }
-        self.input_notice = if self.input.try_send(bytes).is_err() {
+        self.input_notice = if self.input.try_send((self.generation, bytes)).is_err() {
             Some("Terminal input queue is busy")
         } else {
             None
@@ -1524,7 +1556,7 @@ async fn drive(
     session: &Session,
     create: bool,
     mut sizes: watch::Receiver<Size>,
-    mut input: mpsc::Receiver<Vec<u8>>,
+    mut input: mpsc::Receiver<(u64, Vec<u8>)>,
     updates: &Updates<'_>,
 ) -> io::Result<i32> {
     let name = session.name.parse::<Name>()?;
@@ -1546,39 +1578,54 @@ async fn drive(
             }
         }
     }
-    let mut client = Client::connect_negotiated(
-        &connection.target,
-        ANSI_DISPLAY,
-        MULTI_ATTACH | TERMINAL_META,
-        IO_TIMEOUT,
-    )
-    .await?;
+    let attachment = AttachTarget::Session(name);
+    let optional = MULTI_ATTACH | TERMINAL_META;
+    let mut client =
+        Client::connect_negotiated(&connection.target, ANSI_DISPLAY, optional, IO_TIMEOUT).await?;
     let size = *sizes.borrow_and_update();
-    client.send(Message::Attach { name, size }).await?;
-    let initial = client.receive().await?;
-    let valid_size = match &initial {
-        Message::Snapshot {
-            seq: 0,
-            size: actual,
-            ..
-        } if client.supports(MULTI_ATTACH) => {
-            actual.rows() <= size.rows() && actual.cols() <= size.cols()
+    let mut initial = client.attach(&attachment, size).await?;
+    loop {
+        let result = drive_attached(&mut client, &mut sizes, &mut input, updates, initial).await;
+        if !result.as_ref().is_err_and(Reconnect::transport_lost)
+            || connection.target.local_path().is_some()
+        {
+            return result;
         }
-        Message::Snapshot {
-            seq: 0,
-            size: actual,
-            ..
-        } => *actual == size,
-        _ => false,
-    };
-    if !valid_size {
-        return Err(invalid(
-            "expected an initial snapshot at the requested size",
-        ));
+        drop(client);
+        updates.reconnecting();
+        while input.try_recv().is_ok() {}
+        (client, initial) = Reconnect::new()
+            .attach(
+                &connection.target,
+                &attachment,
+                || Ok(*sizes.borrow()),
+                ANSI_DISPLAY,
+                optional,
+                IO_TIMEOUT,
+            )
+            .await?;
+        while input.try_recv().is_ok() {}
     }
+}
+
+async fn drive_attached(
+    client: &mut Client,
+    sizes: &mut watch::Receiver<Size>,
+    input: &mut mpsc::Receiver<(u64, Vec<u8>)>,
+    updates: &Updates<'_>,
+    initial: Snapshot,
+) -> io::Result<i32> {
     let mut projection = Projection::new();
-    projection.apply(initial)?;
-    updates.publish(&projection);
+    projection.apply(Message::Snapshot {
+        seq: 0,
+        size: initial.size,
+        ansi: initial.ansi,
+    })?;
+    let generation = updates.publish_initial(&projection);
+    let latest = *sizes.borrow_and_update();
+    if latest != initial.requested {
+        client.send(Message::Resize(latest)).await?;
+    }
     let mut deadline = None;
     loop {
         tokio::select! {
@@ -1588,7 +1635,8 @@ async fn drive(
                 client.send(Message::Resize(size)).await?;
             }
             bytes = input.recv() => {
-                let Some(bytes) = bytes else { return Ok(0); };
+                let Some((epoch, bytes)) = bytes else { return Ok(0); };
+                if epoch != generation { continue; }
                 for chunk in bytes.chunks(MAX_INPUT) {
                     client.send(Message::Input(chunk.to_vec())).await?;
                 }
@@ -1621,6 +1669,24 @@ struct Updates<'a> {
 }
 
 impl Updates<'_> {
+    fn reconnecting(&self) {
+        self.display
+            .send_modify(|display| display.status = Status::Reconnecting);
+        self.ctx.request_repaint_of(self.viewport);
+    }
+
+    fn publish_initial(&self, projection: &Projection) -> u64 {
+        self.display.send_modify(|display| {
+            display.status = Status::Attached;
+            display.generation = display.generation.wrapping_add(1);
+            display.screen = Some(Arc::new(projection.parser.screen().clone()));
+            display.title.clear();
+            display.hyperlinks.clear();
+        });
+        self.ctx.request_repaint_of(self.viewport);
+        self.display.borrow().generation
+    }
+
     fn publish(&self, projection: &Projection) {
         let screen = Arc::new(projection.parser.screen().clone());
         self.display.send_modify(|display| {

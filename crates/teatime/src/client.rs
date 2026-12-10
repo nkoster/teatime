@@ -1,17 +1,19 @@
 use std::{
-    fs, io,
+    fmt, fs,
+    hash::{BuildHasher, RandomState},
+    io,
     path::{Path, PathBuf},
     process::Stdio,
     time::Duration,
 };
 
 use teatime_protocol::{
-    ANSI_DISPLAY, FrameReader, Incoming, Message, SERVER_CONTROL, ServerStatus, VERSION, invalid,
-    write_frame,
+    ANSI_DISPLAY, ErrorCode, FrameReader, Incoming, MULTI_ATTACH, Message, Name, SERVER_CONTROL,
+    ServerStatus, Size, VERSION, invalid, write_frame,
 };
 use teatime_unix::{default_socket, verify_peer};
 use tokio::{
-    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
+    io::AsyncWriteExt,
     net::UnixStream,
     process::{Child, Command},
     task::JoinHandle,
@@ -21,10 +23,10 @@ use tokio::{
 use crate::{
     cli::ServerSpec,
     config::{Config, valid_host},
+    transport::{Channel, Reader, Ssh, Transport, Writer, safe_diagnostic},
 };
 
 pub const IO_TIMEOUT: Duration = Duration::from_secs(8);
-const MAX_SSH_STDERR: usize = 4096;
 const MAX_LOG_BYTES: u64 = 4 * 1024 * 1024;
 const STDERR_GRACE: Duration = Duration::from_millis(250);
 
@@ -32,6 +34,7 @@ const STDERR_GRACE: Duration = Duration::from_millis(250);
 pub enum Target {
     Local(PathBuf),
     Ssh(String),
+    Tailscale(String),
 }
 
 impl Target {
@@ -56,11 +59,11 @@ impl Target {
             }
             return Ok(Self::Local(path));
         }
-        if let Some(host) = raw.strip_prefix("ssh://") {
-            if !valid_host(host) {
-                return Err(invalid("invalid ssh:// destination"));
+        if raw.starts_with("ssh://") || raw.starts_with("tailscale://") {
+            if !crate::config::valid_remote_endpoint(raw) {
+                return Err(invalid("invalid remote destination"));
             }
-            return Ok(Self::Ssh(host.to_owned()));
+            return Ok(Self::remote(raw));
         }
         if raw.starts_with('/') {
             return Ok(Self::Local(PathBuf::from(raw)));
@@ -69,27 +72,50 @@ impl Target {
             return Ok(Self::Local(default_local_socket(config)));
         }
         if let Some(remote) = config.remote_hosts.iter().find(|r| r.label == raw) {
-            return Ok(Self::Ssh(remote.host.clone()));
+            return Ok(Self::remote(&remote.host));
         }
         if valid_host(raw) {
             return Ok(Self::Ssh(raw.to_owned()));
         }
         Err(invalid(
-            "invalid server target; use a label, absolute socket path, unix://PATH or ssh://HOST",
+            "invalid server target; use a label, absolute socket path, unix://PATH, ssh://HOST, or tailscale://HOST",
         ))
+    }
+
+    pub fn remote(endpoint: &str) -> Self {
+        if let Some(host) = endpoint.strip_prefix("tailscale://") {
+            Self::Tailscale(host.into())
+        } else {
+            Self::Ssh(endpoint.strip_prefix("ssh://").unwrap_or(endpoint).into())
+        }
+    }
+
+    pub fn ssh(&self) -> Option<Ssh<'_>> {
+        match self {
+            Self::Ssh(host) => Some(Ssh {
+                host,
+                tailscale: false,
+            }),
+            Self::Tailscale(host) => Some(Ssh {
+                host,
+                tailscale: true,
+            }),
+            Self::Local(_) => None,
+        }
     }
 
     pub fn display_address(&self) -> String {
         match self {
             Self::Local(path) => format!("unix://{}", path.display()),
             Self::Ssh(host) => format!("ssh://{host}"),
+            Self::Tailscale(host) => format!("tailscale://{host}"),
         }
     }
 
     pub fn local_path(&self) -> Option<&Path> {
         match self {
             Self::Local(path) => Some(path),
-            Self::Ssh(_) => None,
+            Self::Ssh(_) | Self::Tailscale(_) => None,
         }
     }
 }
@@ -106,9 +132,6 @@ pub enum StartOutcome {
     AlreadyRunning,
     Started,
 }
-
-type Reader = Box<dyn AsyncRead + Unpin + Send>;
-type Writer = Box<dyn AsyncWrite + Unpin + Send>;
 
 pub struct Client {
     pub reader: FrameReader<Reader>,
@@ -140,47 +163,19 @@ impl Client {
         io_timeout: Duration,
     ) -> io::Result<Self> {
         let advertised = required | optional;
-        let (reader, writer, proxy, stderr): (Reader, Writer, _, _) = match target {
-            Target::Local(path) => {
-                let stream = timeout(io_timeout, UnixStream::connect(path))
+        let Channel {
+            reader,
+            writer,
+            child,
+            stderr,
+        } = match target {
+            Target::Local(path) => path.as_path().open(io_timeout).await?,
+            Target::Ssh(_) | Target::Tailscale(_) => {
+                target
+                    .ssh()
+                    .ok_or_else(|| invalid("expected an SSH destination"))?
+                    .open(io_timeout)
                     .await?
-                    .map_err(|error| {
-                        io::Error::new(error.kind(), format!("{}: {error}", path.display()))
-                    })?;
-                verify_peer(&stream)?;
-                let (reader, writer) = stream.into_split();
-                (Box::new(reader), Box::new(writer), None, None)
-            }
-            Target::Ssh(host) => {
-                let connect_secs = io_timeout.as_secs().max(1);
-                let connect_timeout = format!("ConnectTimeout={connect_secs}");
-                let mut child = Command::new("ssh")
-                    .args([
-                        "-T",
-                        "-o",
-                        "BatchMode=yes",
-                        "-o",
-                        &connect_timeout,
-                        "--",
-                        host,
-                        "teatime",
-                        "proxy",
-                    ])
-                    .stdin(Stdio::piped())
-                    .stdout(Stdio::piped())
-                    .stderr(Stdio::piped())
-                    .kill_on_drop(true)
-                    .spawn()?;
-                let reader = child
-                    .stdout
-                    .take()
-                    .ok_or_else(|| io::Error::other("SSH stdout unavailable"))?;
-                let writer = child
-                    .stdin
-                    .take()
-                    .ok_or_else(|| io::Error::other("SSH stdin unavailable"))?;
-                let stderr = child.stderr.take().map(spawn_bounded_stderr);
-                (Box::new(reader), Box::new(writer), Some(child), stderr)
             }
         };
         let mut client = Self {
@@ -188,7 +183,7 @@ impl Client {
             writer,
             timeout: io_timeout,
             negotiated: 0,
-            _proxy: proxy,
+            _proxy: child,
             stderr,
         };
         let handshake = async {
@@ -265,6 +260,37 @@ impl Client {
         }
     }
 
+    pub async fn attach(&mut self, target: &AttachTarget, requested: Size) -> io::Result<Snapshot> {
+        let request = match target {
+            AttachTarget::Session(name) => Message::Attach {
+                name: name.clone(),
+                size: requested,
+            },
+            AttachTarget::Pane(pane_id) => Message::AttachPane {
+                pane_id: *pane_id,
+                size: requested,
+            },
+        };
+        self.send(request).await?;
+        match self.receive().await? {
+            Message::Snapshot { seq: 0, size, ansi }
+                if size == requested
+                    || (self.supports(MULTI_ATTACH)
+                        && size.rows() <= requested.rows()
+                        && size.cols() <= requested.cols()) =>
+            {
+                Ok(Snapshot {
+                    requested,
+                    size,
+                    ansi,
+                })
+            }
+            _ => Err(invalid(
+                "expected initial terminal snapshot at the requested size",
+            )),
+        }
+    }
+
     pub fn timeout(&self) -> Duration {
         self.timeout
     }
@@ -300,42 +326,158 @@ impl Client {
     }
 
     async fn enrich_error(&mut self, error: io::Error) -> io::Error {
-        let Some(handle) = self.stderr.take() else {
+        if error
+            .get_ref()
+            .is_some_and(|inner| inner.is::<DaemonError>())
+        {
+            return error;
+        }
+        let Some(mut handle) = self.stderr.take() else {
             return error;
         };
-        // Drop write side / proxy only when needed so SSH can flush any final diagnostic.
-        if let Ok(Ok(detail)) = timeout(STDERR_GRACE, handle).await {
+        if let Ok(Ok(detail)) = timeout(STDERR_GRACE, &mut handle).await {
             let trimmed = detail.trim();
             if !trimmed.is_empty() {
-                return io::Error::new(error.kind(), format!("{error} (ssh: {trimmed})"));
+                let kind = if [
+                    "Permission denied",
+                    "Host key verification failed",
+                    "REMOTE HOST IDENTIFICATION HAS CHANGED",
+                ]
+                .iter()
+                .any(|message| trimmed.contains(message))
+                {
+                    io::ErrorKind::PermissionDenied
+                } else {
+                    error.kind()
+                };
+                return io::Error::new(kind, format!("{error} (ssh: {trimmed})"));
             }
         }
+        handle.abort();
         error
     }
 }
 
-fn spawn_bounded_stderr(mut stderr: tokio::process::ChildStderr) -> JoinHandle<String> {
-    tokio::spawn(async move {
-        let mut kept = Vec::new();
-        let mut scratch = [0u8; 512];
-        loop {
-            match stderr.read(&mut scratch).await {
-                Ok(0) | Err(_) => break,
-                Ok(n) => {
-                    let remaining = MAX_SSH_STDERR.saturating_sub(kept.len());
-                    if remaining > 0 {
-                        kept.extend_from_slice(&scratch[..n.min(remaining)]);
-                    }
+impl Drop for Client {
+    fn drop(&mut self) {
+        if let Some(stderr) = self.stderr.take() {
+            stderr.abort();
+        }
+    }
+}
+
+#[derive(Debug)]
+struct DaemonError {
+    code: ErrorCode,
+    detail: String,
+}
+
+impl fmt::Display for DaemonError {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        out.write_str(&self.detail)
+    }
+}
+
+impl std::error::Error for DaemonError {}
+
+#[derive(Clone)]
+pub enum AttachTarget {
+    Session(Name),
+    Pane(u32),
+}
+
+pub struct Snapshot {
+    pub requested: Size,
+    pub size: Size,
+    pub ansi: String,
+}
+
+pub struct Reconnect {
+    deadline: Instant,
+    delay: Duration,
+    jitter: RandomState,
+    attempt: u32,
+}
+
+impl Reconnect {
+    pub fn new() -> Self {
+        Self {
+            deadline: Instant::now() + Duration::from_secs(60),
+            delay: Duration::from_millis(250),
+            jitter: RandomState::new(),
+            attempt: 0,
+        }
+    }
+
+    // Only transport loss and an attachment that is still being released are retryable.
+    // Malformed data and protocol/authorization refusals remain terminal errors.
+    pub fn transport_lost(error: &io::Error) -> bool {
+        matches!(
+            error.kind(),
+            io::ErrorKind::UnexpectedEof
+                | io::ErrorKind::BrokenPipe
+                | io::ErrorKind::ConnectionReset
+                | io::ErrorKind::ConnectionAborted
+                | io::ErrorKind::ConnectionRefused
+                | io::ErrorKind::NotConnected
+                | io::ErrorKind::TimedOut
+                | io::ErrorKind::NetworkUnreachable
+                | io::ErrorKind::HostUnreachable
+        )
+    }
+
+    pub async fn attach(
+        &mut self,
+        target: &Target,
+        attachment: &AttachTarget,
+        size: impl Fn() -> io::Result<Size>,
+        required: u32,
+        optional: u32,
+        io_timeout: Duration,
+    ) -> io::Result<(Client, Snapshot)> {
+        let attempts = async {
+            loop {
+                self.attempt += 1;
+                let jitter = self.jitter.hash_one(self.attempt) % 125;
+                sleep(self.delay + Duration::from_millis(jitter)).await;
+                self.delay = (self.delay * 2).min(Duration::from_secs(3));
+                let attempt = async {
+                    let mut client =
+                        Client::connect_negotiated(target, required, optional, io_timeout).await?;
+                    let snapshot = client.attach(attachment, size()?).await?;
+                    Ok((client, snapshot))
+                }
+                .await;
+                match attempt {
+                    Err(ref error)
+                        if Self::transport_lost(error)
+                            || error
+                                .get_ref()
+                                .and_then(|error| error.downcast_ref::<DaemonError>())
+                                .is_some_and(|error| {
+                                    matches!(error.code, ErrorCode::Attached | ErrorCode::Capacity)
+                                }) => {}
+                    result => return result,
                 }
             }
-        }
-        String::from_utf8_lossy(&kept).into_owned()
-    })
+        };
+        tokio::time::timeout_at(self.deadline, attempts)
+            .await
+            .map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "remote session reconnect timed out",
+                )
+            })?
+    }
 }
 
 pub fn require_response(message: Option<Message>) -> io::Result<Message> {
     match message {
-        Some(Message::Error { detail, .. }) => Err(io::Error::other(detail)),
+        Some(Message::Error { code, detail }) => Err(io::Error::other(DaemonError {
+            code,
+            detail: safe_diagnostic(&detail),
+        })),
         Some(message) => Ok(message),
         None => Err(io::Error::new(
             io::ErrorKind::UnexpectedEof,
@@ -408,7 +550,7 @@ pub async fn request_shutdown(target: &Target, io_timeout: Duration) -> io::Resu
                 sleep(Duration::from_millis(25)).await;
             }
         }
-        Target::Ssh(_) => {
+        Target::Ssh(_) | Target::Tailscale(_) => {
             // Wait for the remote proxy stream to close once the remote daemon stops.
             let _ = timeout(io_timeout, client.reader.read()).await;
         }

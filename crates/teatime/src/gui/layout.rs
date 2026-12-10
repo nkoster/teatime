@@ -339,7 +339,7 @@ impl Pane {
                 if session
                     .host
                     .as_deref()
-                    .is_some_and(|host| !crate::config::valid_host(host))
+                    .is_some_and(|host| !crate::config::valid_remote_endpoint(host))
                     || !seen.insert(session.clone())
                     || seen.len() > MAX_SESSIONS
                 {
