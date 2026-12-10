@@ -1,13 +1,15 @@
 use std::{env, io, os::fd::AsFd, path::PathBuf, process::ExitCode};
 
+use teatime_protocol::{DEFAULT_SCROLLBACK_LINES, MAX_SCROLLBACK_LINES};
 use teatime_unix::{default_socket, is_terminal};
 
 const USAGE: &str =
-    "Usage: teatimed [--foreground] [--socket PATH] [--color auto|always|never] [-v|--verbose]
+    "Usage: teatimed [--foreground] [--socket PATH] [--scrollback LINES] [--color auto|always|never] [-v|--verbose]
 
 Options:
   --foreground              Run the daemon in the foreground (default)
   --socket PATH             Unix socket path
+  --scrollback LINES        Retained scrollback lines per pane (0–50000, default: 10000)
   --color WHEN              Colorize logs: auto, always, never (default: auto)
   -v, --verbose             Increase diagnostic verbosity (repeatable)
   -h, --help                Show this help";
@@ -43,6 +45,7 @@ impl Color {
 
 struct Options {
     socket: PathBuf,
+    scrollback_lines: u32,
     color: Color,
     verbose: u8,
 }
@@ -68,7 +71,14 @@ async fn main() -> ExitCode {
         .with_ansi(false)
         .with_max_level(level)
         .init();
-    match teatimed::serve(&options.socket).await {
+    match teatimed::serve_with_config(
+        &options.socket,
+        teatimed::ServerConfig {
+            scrollback_lines: options.scrollback_lines,
+        },
+    )
+    .await
+    {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             tracing::error!(socket = %options.socket.display(), %error, "daemon failed");
@@ -80,14 +90,49 @@ async fn main() -> ExitCode {
     }
 }
 
+fn parse_scrollback(value: &str) -> io::Result<u32> {
+    let lines = value.parse::<u32>().map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("--scrollback expects an integer between 0 and {MAX_SCROLLBACK_LINES}"),
+        )
+    })?;
+    if lines > MAX_SCROLLBACK_LINES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("--scrollback must be at most {MAX_SCROLLBACK_LINES}"),
+        ));
+    }
+    Ok(lines)
+}
+
 fn arguments() -> io::Result<Option<Options>> {
     let mut args = env::args_os().skip(1);
     let mut socket = default_socket();
+    let mut scrollback_lines = match env::var("TEATIME_SCROLLBACK") {
+        Ok(raw) if !raw.is_empty() => parse_scrollback(&raw)?,
+        _ => DEFAULT_SCROLLBACK_LINES,
+    };
     let mut color = Color::Auto;
     let mut verbose = 0u8;
     while let Some(arg) = args.next() {
         match arg.to_str() {
             Some("--foreground") => {}
+            Some("--scrollback") => {
+                let value = args
+                    .next()
+                    .and_then(|v| v.into_string().ok())
+                    .ok_or_else(|| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            "--scrollback requires a line count",
+                        )
+                    })?;
+                scrollback_lines = parse_scrollback(&value)?;
+            }
+            Some(flag) if flag.starts_with("--scrollback=") => {
+                scrollback_lines = parse_scrollback(&flag["--scrollback=".len()..])?;
+            }
             Some("--socket") => {
                 socket = args.next().map(PathBuf::from).ok_or_else(|| {
                     io::Error::new(io::ErrorKind::InvalidInput, "--socket requires a path")
@@ -136,6 +181,7 @@ fn arguments() -> io::Result<Option<Options>> {
     }
     Ok(Some(Options {
         socket,
+        scrollback_lines,
         color,
         verbose,
     }))
