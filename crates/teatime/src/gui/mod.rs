@@ -8,7 +8,10 @@ use std::{
     io::{self, Read},
     os::unix::fs::{MetadataExt as _, OpenOptionsExt as _},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, MutexGuard, PoisonError},
+    sync::{
+        Arc, Mutex, MutexGuard, PoisonError,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -16,13 +19,14 @@ use eframe::egui::{
     self, Align, Align2, Color32, Event, Frame, Key, Layout, Margin, Rect, RichText, Sense, Stroke,
     Ui, ViewportBuilder, ViewportCommand, ViewportId, pos2,
 };
-use teatime_protocol::{MAX_SESSIONS, Message, SessionInfo};
+use teatime_protocol::{MAX_SESSIONS, Message, Name, SessionInfo};
 use tokio::{runtime::Runtime, sync::mpsc};
 
 use crate::{
     action::{Action, SplitDirection},
     client::{Client, Target},
     config::{Config, Interface, Toolbar},
+    control::{ClientMeta, ControlCommand, ControlServer, clients_dir},
     keybind::{
         DispatchResult, KeyCode, KeyDispatcher, KeyStroke, KeybindingsConfig, ModMask,
         encode_key_spec,
@@ -97,7 +101,11 @@ impl Chrome {
     }
 }
 
-pub fn run(socket: Option<PathBuf>, settings_only: bool) -> io::Result<()> {
+pub fn run(
+    socket: Option<PathBuf>,
+    settings_only: bool,
+    client_label: Option<String>,
+) -> io::Result<()> {
     let paths = Paths::discover()?;
     let preferences_modified = config_stamp(&paths.config_file());
     let (config, config_error) = match Config::load(&paths) {
@@ -150,9 +158,19 @@ pub fn run(socket: Option<PathBuf>, settings_only: bool) -> io::Result<()> {
         .enable_all()
         .build()?;
     let (events, inbox) = mpsc::channel(8);
+    let (control_tx, control_rx) = mpsc::channel(16);
     let settings = Settings::new(&config);
     let dispatcher = build_dispatcher(&config, &paths);
     let keybindings_loaded = config.keybindings.clone();
+    let label = client_label.or_else(|| std::env::var("TEATIME_CLIENT_LABEL").ok());
+    let client_id: Name = format!("gui-{}", std::process::id()).parse()?;
+    let control_socket = clients_dir().join(format!("{client_id}.sock"));
+    let control_meta = Arc::new(ClientMeta {
+        id: client_id.to_string(),
+        label: label.clone(),
+        windows: AtomicUsize::new(desktop.windows.len()),
+        socket: control_socket,
+    });
     let mut app = App {
         socket,
         paths,
@@ -194,6 +212,9 @@ pub fn run(socket: Option<PathBuf>, settings_only: bool) -> io::Result<()> {
         keybindings_loaded,
         pane_overlay: None,
         find: None,
+        control_rx,
+        control_meta: control_meta.clone(),
+        control_server: None,
     };
     eframe::run_native(
         title,
@@ -201,6 +222,21 @@ pub fn run(socket: Option<PathBuf>, settings_only: bool) -> io::Result<()> {
         Box::new(move |creation| {
             creation.egui_ctx.set_embed_viewports(false);
             app.apply_style(&creation.egui_ctx);
+            if !settings_only {
+                let wake_ctx = creation.egui_ctx.clone();
+                let wake = Arc::new(move || wake_ctx.request_repaint_of(ViewportId::ROOT));
+                match ControlServer::start(
+                    app.runtime.handle(),
+                    &client_id,
+                    label,
+                    control_meta,
+                    control_tx,
+                    wake,
+                ) {
+                    Ok(server) => app.control_server = Some(server),
+                    Err(error) => eprintln!("teatime: client control IPC unavailable: {error}"),
+                }
+            }
             Ok(Box::new(DesktopApp(Arc::new(Mutex::new(app)))))
         }),
     )
@@ -387,6 +423,9 @@ struct App {
     keybindings_loaded: KeybindingsConfig,
     pane_overlay: Option<u64>,
     find: Option<FindState>,
+    control_rx: mpsc::Receiver<ControlCommand>,
+    control_meta: Arc<ClientMeta>,
+    control_server: Option<ControlServer>,
 }
 
 struct DesktopApp(Arc<Mutex<App>>);
@@ -487,6 +526,10 @@ impl App {
             }
         }
         self.poll_results();
+        self.poll_control_commands(&ctx, ui);
+        self.control_meta
+            .windows
+            .store(self.desktop.windows.len(), Ordering::Relaxed);
         let action = self.show_window(ui, 0);
         if let Some(action) = action {
             self.dispatch(&ctx, ui, 0, action);
@@ -499,6 +542,13 @@ impl App {
         if self.config.keybindings != self.keybindings_loaded {
             self.dispatcher = build_dispatcher(&self.config, &self.paths);
             self.keybindings_loaded = self.config.keybindings.clone();
+        }
+    }
+
+    fn poll_control_commands(&mut self, ctx: &egui::Context, ui: &Ui) {
+        while let Ok(cmd) = self.control_rx.try_recv() {
+            self.dispatch(ctx, ui, 0, cmd.action);
+            let _ = cmd.reply.send(Ok(()));
         }
     }
 
@@ -620,6 +670,7 @@ impl App {
         {
             eprintln!("teatime: could not save desktop state: {error}");
         }
+        self.control_server = None;
         self.terminals.clear();
     }
 }
