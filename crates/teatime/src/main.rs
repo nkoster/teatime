@@ -1,13 +1,10 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 
-mod action;
 mod cli;
 mod client;
-mod config;
 mod control;
 #[cfg(feature = "gui")]
 mod gui;
-mod keybind;
 mod service;
 mod storage;
 mod tty;
@@ -29,6 +26,14 @@ use teatime_unix::default_socket;
 use tokio::{
     signal::unix::{Signal, SignalKind, signal},
     time::{Instant, timeout, timeout_at},
+};
+
+#[cfg(feature = "gui")]
+use teatime_config::keybind;
+use teatime_config::{
+    action, config,
+    lua::Layer,
+    migration::{Migration, Source},
 };
 
 use action::Action;
@@ -142,6 +147,12 @@ fn load_paths_and_config(
     command: &Command,
 ) -> io::Result<(Option<Paths>, Config)> {
     let needs_config = match (&options.server, command) {
+        (
+            Some(ServerSpec::Socket(_)),
+            Command::Server(ServerCommand::Run {
+                scrollback: Some(_),
+            }),
+        ) => false,
         (Some(ServerSpec::Socket(_)), Command::Proxy | Command::Server(_)) => true,
         (Some(ServerSpec::Socket(_)), _) => false,
         _ => true,
@@ -980,6 +991,7 @@ fn configure(args: &[String], json: bool) -> io::Result<()> {
                 "{}",
                 serde_json::to_string_pretty(&serde_json::json!({
                     "config": paths.config_file(),
+                    "lua": paths.lua_file(),
                     "state": paths.state,
                     "cache": paths.cache,
                     "runtime": socket,
@@ -987,8 +999,9 @@ fn configure(args: &[String], json: bool) -> io::Result<()> {
             );
         } else {
             println!(
-                "config\t{}\nstate\t{}\ncache\t{}\nruntime\t{}",
+                "config\t{}\nlua\t{}\nstate\t{}\ncache\t{}\nruntime\t{}",
                 paths.config_file().display(),
+                paths.lua_file().display(),
                 paths.state.display(),
                 paths.cache.display(),
                 socket.display()
@@ -996,11 +1009,18 @@ fn configure(args: &[String], json: bool) -> io::Result<()> {
         }
         return Ok(());
     }
-    let existing = Config::load(&paths)?;
+    if let ["migrate", format, options @ ..] = args.as_slice() {
+        return migrate_config(&paths, format.parse()?, options, json);
+    }
+    let existing = Config::load_json(&paths)?;
+    let layer = Layer::load(&paths)?;
     match args.as_slice() {
-        ["show"] => println!("{}", serde_json::to_string_pretty(&existing)?),
-        ["bindings"] => {
-            let bindings = existing.active_bindings(Some(&paths))?;
+        ["show"] => println!(
+            "{}",
+            serde_json::to_string_pretty(&layer.apply(&existing)?)?
+        ),
+        ["bindings" | "list-bindings"] => {
+            let bindings = layer.apply(&existing)?.active_bindings(Some(&paths))?;
             if json {
                 let rows: Vec<_> = bindings
                     .iter()
@@ -1031,12 +1051,14 @@ fn configure(args: &[String], json: bool) -> io::Result<()> {
             }
         }
         ["validate"] => {
+            layer.apply(&existing)?;
             if json {
                 println!(
                     "{}",
                     serde_json::to_string_pretty(&serde_json::json!({
                         "valid": true,
                         "path": paths.config_file(),
+                        "lua": paths.lua_file(),
                     }))?
                 );
             } else {
@@ -1050,16 +1072,20 @@ fn configure(args: &[String], json: bool) -> io::Result<()> {
                 .pointer_mut(&pointer)
                 .ok_or_else(|| invalid("unknown setting"))?;
             *property = serde_json::from_str(value_json)?;
-            serde_json::from_value::<Config>(value)?.save(&paths, &existing)?;
+            let config: Config = serde_json::from_value(value)?;
+            layer.apply(&config)?;
+            config.save(&paths, &existing)?;
         }
         ["import-theme", path] => {
             let mut config = existing.clone();
             config
                 .custom_themes
                 .push(Theme::import(std::path::Path::new(path))?);
+            layer.apply(&config)?;
             config.save(&paths, &existing)?;
         }
-        ["export-theme", name, path] => existing
+        ["export-theme", name, path] => layer
+            .apply(&existing)?
             .theme(name)
             .ok_or_else(|| invalid("unknown theme"))?
             .export(std::path::Path::new(path))?,
@@ -1067,6 +1093,76 @@ fn configure(args: &[String], json: bool) -> io::Result<()> {
             return Err(invalid(
                 "unknown configuration command; see teatime config --help",
             ));
+        }
+    }
+    Ok(())
+}
+
+fn migrate_config(paths: &Paths, source: Source, options: &[&str], json: bool) -> io::Result<()> {
+    let mut dry_run = false;
+    let mut file = None;
+    let mut options = options.iter().copied();
+    while let Some(option) = options.next() {
+        match option {
+            "--dry-run" if !dry_run => dry_run = true,
+            "--file" if file.is_none() => {
+                let path = options
+                    .next()
+                    .filter(|path| !path.starts_with("--"))
+                    .ok_or_else(|| invalid("--file requires a path"))?;
+                file = Some(PathBuf::from(path));
+            }
+            _ => return Err(invalid("expected --dry-run or --file PATH")),
+        }
+    }
+    let file = file.or_else(|| source.discover()).ok_or_else(|| {
+        invalid(format!(
+            "no {source} configuration found; specify --file PATH"
+        ))
+    })?;
+    let base = Config::load_json(paths)?;
+    let migration = Migration::read(source, &file, &base)?;
+    let effective = Layer::load(paths)?.apply(&migration.config)?;
+    if !dry_run && migration.config != base {
+        migration.config.save(paths, &base)?;
+    }
+    if json {
+        #[derive(serde::Serialize)]
+        struct MigrationOutput<'a> {
+            dry_run: bool,
+            migration: &'a Migration,
+            effective_config: &'a Config,
+        }
+        let output = MigrationOutput {
+            dry_run,
+            migration: &migration,
+            effective_config: &effective,
+        };
+        println!("{}", serde_json::to_string_pretty(&output)?);
+    } else {
+        for entry in &migration.entries {
+            let status = entry.reason.as_deref().unwrap_or(if dry_run {
+                "would migrate"
+            } else {
+                "migrated"
+            });
+            println!(
+                "{}:{}\t{}\t{}",
+                file.display(),
+                entry.line,
+                entry.directive.escape_debug(),
+                status.escape_debug()
+            );
+        }
+        let count = migration
+            .entries
+            .iter()
+            .filter(|entry| entry.reason.is_none())
+            .count();
+        let skipped = migration.entries.len() - count;
+        println!("{count} compatible, {skipped} skipped");
+        if effective != migration.config {
+            println!("init.lua overrides some values from config.json.");
         }
     }
     Ok(())
