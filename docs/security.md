@@ -32,3 +32,8 @@ escape requests are discarded. Graphical clipboard access is driven by user
 interaction. Further terminal escape and parser auditing, fuzzing and operation
 under hostile terminal output are required before offering a network listener
 outside SSH.
+
+Local `init.lua` runs in a fresh bounded Lua VM. It receives a read-only
+declarative API and no standard-library access. The daemon does not execute Lua.
+External imports read their input as configuration data and only apply compatible
+values and actions. See [ADR 0010](adr/0010-layered-configuration-and-lua.md).
