@@ -37,7 +37,8 @@ use crate::{
 use layout::{Axis, Desktop, Geometry, Pane, Session, Window, new_session};
 use settings::{Settings, dark, mark, selected_theme};
 use terminal::{
-    Connection, Presentation, SearchMatch, Status, Terminal, egui_key_stroke, with_opacity,
+    Connection, Presentation, SearchMatch, ServerSearchResults, Status, Terminal, egui_key_stroke,
+    with_opacity,
 };
 
 const APP_ID: &str = "io.teatime.Terminal";
@@ -367,13 +368,21 @@ enum Popup {
 struct FindState {
     window_id: u64,
     query: String,
+    case_sensitive: bool,
+    regex: bool,
     current: usize,
     focus: bool,
+    last_dispatched: Option<(Session, String, bool, bool)>,
+    job: u64,
+    results: Option<ServerSearchResults>,
+    error: Option<String>,
+    pending_scroll: bool,
 }
 
 enum ResultEvent {
     Sessions(u64, io::Result<Vec<SessionInfo>>),
     History(u64, io::Result<String>),
+    Search(u64, io::Result<ServerSearchResults>),
     End(u64, io::Result<()>),
 }
 
@@ -884,6 +893,7 @@ impl App {
             target,
             local_state: self.paths.state.clone(),
             auto_start: self.config.server.auto_start,
+            scrollback_lines: self.config.terminal.scrollback_lines,
         }
     }
 
@@ -1090,6 +1100,7 @@ impl App {
             ui,
             window,
             &self.config,
+            &self.terminals,
             self.chrome,
             opacity,
             active.as_ref(),
@@ -1123,25 +1134,98 @@ impl App {
         let overlay_active = self.pane_overlay == Some(window_id);
         let mut close_find = false;
 
-        // Compute live viewport search matches for the active pane when the find bar is open.
-        let search_matches: Vec<SearchMatch> = self
-            .find
-            .as_ref()
-            .filter(|f| f.window_id == window_id && !f.query.is_empty())
-            .and_then(|f| {
-                active
+        // Dispatch asynchronous server-side scrollback + live-screen search when query/flags change.
+        let mut launch_search = None;
+        if let Some(find) = &mut self.find
+            && find.window_id == window_id
+        {
+            if find.query.is_empty() {
+                find.results = None;
+                find.error = None;
+                find.last_dispatched = None;
+            } else if let Some(session) = active.as_ref() {
+                let key = (
+                    session.clone(),
+                    find.query.clone(),
+                    find.case_sensitive,
+                    find.regex,
+                );
+                if find.last_dispatched.as_ref() != Some(&key) {
+                    find.last_dispatched = Some(key);
+                    find.error = None;
+                    find.current = 0;
+                    find.pending_scroll = true;
+                    launch_search = Some((
+                        session.clone(),
+                        find.query.clone(),
+                        find.case_sensitive,
+                        find.regex,
+                    ));
+                }
+            }
+        }
+        if let Some((session, query, case_sensitive, regex)) = launch_search {
+            let job = self.next_job();
+            if let Some(find) = &mut self.find {
+                find.job = job;
+            }
+            let connection = self.connection(session.host.as_deref());
+            self.spawn(&ctx, async move {
+                let result = async {
+                    connection
+                        .search(session.name.parse()?, query, case_sensitive, regex, 1000)
+                        .await
+                }
+                .await;
+                ResultEvent::Search(job, result)
+            });
+        }
+
+        // Resolve search matches from server results (scrollback + live) or fallback to local live screen.
+        let (search_matches, search_total_scrollback, search_truncated): (
+            Vec<SearchMatch>,
+            Option<u32>,
+            bool,
+        ) = if let Some(find) = &self.find
+            && find.window_id == window_id
+            && !find.query.is_empty()
+        {
+            if let Some(results) = &find.results {
+                let matches = results
+                    .hits
+                    .iter()
+                    .map(|h| SearchMatch {
+                        line: h.line,
+                        col: h.col,
+                        len: h.len,
+                    })
+                    .collect();
+                (matches, Some(results.total_scrollback), results.truncated)
+            } else if find.error.is_none() && !find.regex && !find.case_sensitive {
+                let local = active
                     .as_ref()
                     .and_then(|s| self.terminals.get(s))
-                    .map(|t| t.search_matches(&f.query))
-            })
-            .unwrap_or_default();
+                    .map(|t| t.search_matches(&find.query))
+                    .unwrap_or_default();
+                (local, None, false)
+            } else {
+                (Vec::new(), None, false)
+            }
+        } else {
+            (Vec::new(), None, false)
+        };
+        let mut jump_to_match = false;
         if let Some(find) = &mut self.find
             && find.window_id == window_id
             && !search_matches.is_empty()
         {
             find.current %= search_matches.len();
+            if find.pending_scroll {
+                find.pending_scroll = false;
+                jump_to_match = true;
+            }
         }
-        let active_search_idx = self
+        let mut active_search_idx = self
             .find
             .as_ref()
             .filter(|f| f.window_id == window_id)
@@ -1167,24 +1251,45 @@ impl App {
                                 ui.label(RichText::new("Find:").strong());
                                 let edit = ui.add(
                                     egui::TextEdit::singleline(&mut find.query)
-                                        .hint_text("Search visible screen…")
+                                        .hint_text("Search scrollback & screen…")
                                         .desired_width(240.),
                                 );
                                 if find.focus {
                                     edit.request_focus();
                                     find.focus = false;
                                 }
+                                if ui
+                                    .add(egui::Button::selectable(find.case_sensitive, "Aa"))
+                                    .on_hover_text("Case sensitive")
+                                    .clicked()
+                                {
+                                    find.case_sensitive = !find.case_sensitive;
+                                }
+                                if ui
+                                    .add(egui::Button::selectable(find.regex, ".*"))
+                                    .on_hover_text("Regular expression")
+                                    .clicked()
+                                {
+                                    find.regex = !find.regex;
+                                }
                                 let count = search_matches.len();
-                                if count > 0 {
-                                    ui.monospace(format!("{}/{count}", find.current + 1));
+                                if let Some(err) = &find.error {
+                                    ui.colored_label(ui.visuals().error_fg_color, err);
+                                } else if count > 0 {
+                                    let suffix = if search_truncated { "+" } else { "" };
+                                    ui.monospace(format!("{}/{count}{suffix}", find.current + 1));
                                 } else if !find.query.is_empty() {
                                     ui.label("0 matches");
                                 }
                                 if ui.small_button("Prev").clicked() && count > 0 {
                                     find.current = (find.current + count - 1) % count;
+                                    active_search_idx = find.current;
+                                    jump_to_match = true;
                                 }
                                 if ui.small_button("Next").clicked() && count > 0 {
                                     find.current = (find.current + 1) % count;
+                                    active_search_idx = find.current;
+                                    jump_to_match = true;
                                 }
                                 if edit.lost_focus()
                                     && ui.input(|i| i.key_pressed(Key::Enter))
@@ -1195,6 +1300,8 @@ impl App {
                                     } else {
                                         find.current = (find.current + 1) % count;
                                     }
+                                    active_search_idx = find.current;
+                                    jump_to_match = true;
                                     edit.request_focus();
                                 }
                                 if ui.small_button("Close").clicked()
@@ -1205,6 +1312,15 @@ impl App {
                             });
                         });
                     ui.add_space(6.);
+                }
+
+                if jump_to_match
+                    && let Some(total_sb) = search_total_scrollback
+                    && let Some(hit) = search_matches.get(active_search_idx)
+                    && let Some(session) = active.as_ref()
+                    && let Some(terminal) = self.terminals.get_mut(session)
+                {
+                    terminal.scroll_to_line(hit.line, total_sb);
                 }
 
                 let window = &mut self.desktop.windows[index];
@@ -1236,6 +1352,7 @@ impl App {
                         pane_numbers: &pane_numbers,
                         search: (!search_matches.is_empty())
                             .then_some((search_matches.as_slice(), active_search_idx)),
+                        search_total_scrollback,
                         zoomed: zoomed.is_some(),
                     };
                     if let Some(zoomed_session) = zoomed {
@@ -1553,16 +1670,19 @@ impl App {
                 }
             }
             Action::FindOpen => {
+                let prev = self.find.as_ref().filter(|f| f.window_id == window_id);
                 self.find = Some(FindState {
                     window_id,
-                    query: self
-                        .find
-                        .as_ref()
-                        .filter(|f| f.window_id == window_id)
-                        .map(|f| f.query.clone())
-                        .unwrap_or_default(),
+                    query: prev.map(|f| f.query.clone()).unwrap_or_default(),
+                    case_sensitive: prev.is_some_and(|f| f.case_sensitive),
+                    regex: prev.is_some_and(|f| f.regex),
                     current: 0,
                     focus: true,
+                    last_dispatched: None,
+                    job: 0,
+                    results: None,
+                    error: None,
+                    pending_scroll: false,
                 });
             }
             Action::ConfigReload => self.reload_config_now(ctx),
@@ -1648,6 +1768,24 @@ impl App {
                             Ok(history) => history,
                             Err(error) => error.to_string(),
                         });
+                    }
+                }
+                ResultEvent::Search(job, result) => {
+                    if let Some(find) = &mut self.find
+                        && find.job == job
+                    {
+                        match result {
+                            Ok(res) => {
+                                find.results = Some(res);
+                                find.error = None;
+                                find.current = 0;
+                                find.pending_scroll = true;
+                            }
+                            Err(error) => {
+                                find.results = None;
+                                find.error = Some(error.to_string());
+                            }
+                        }
                     }
                 }
                 ResultEvent::End(job, Err(error)) if self.job == job => {
@@ -1836,6 +1974,7 @@ fn toolbar(
     ui: &mut Ui,
     window: &Window,
     config: &Config,
+    terminals: &BTreeMap<Session, Terminal>,
     chrome: Chrome,
     opacity: f32,
     active: Option<&Session>,
@@ -1976,7 +2115,18 @@ fn toolbar(
             }
             let tabs = |ui: &mut Ui, action: &mut Option<Action>| {
                 for (index, tab) in window.tabs.iter().enumerate() {
-                    let title = tab.display_title(index);
+                    let dynamic_title = if tab.title.is_none() {
+                        terminals
+                            .get(tab.root.first())
+                            .and_then(Terminal::title)
+                            .map(|osc| {
+                                let prefix = if tab.zoomed.is_some() { "[Z] " } else { "" };
+                                format!("{prefix}{osc}")
+                            })
+                    } else {
+                        None
+                    };
+                    let title = dynamic_title.unwrap_or_else(|| tab.display_title(index));
                     let response = ui
                         .add(egui::Button::selectable(index == window.active, title))
                         .on_hover_text(&tab.root.first().name);
@@ -2236,6 +2386,7 @@ struct PaneView<'a> {
     accept_input: bool,
     pane_numbers: &'a BTreeMap<Session, usize>,
     search: Option<(&'a [SearchMatch], usize)>,
+    search_total_scrollback: Option<u32>,
     zoomed: bool,
 }
 
@@ -2253,6 +2404,11 @@ impl PaneView<'_> {
                         accept_input: self.accept_input,
                         pane_number: self.pane_numbers.get(session).copied(),
                         search: if is_active { self.search } else { None },
+                        search_total_scrollback: if is_active {
+                            self.search_total_scrollback
+                        } else {
+                            None
+                        },
                     };
                     let mut child = ui.new_child(
                         egui::UiBuilder::new()
