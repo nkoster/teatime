@@ -12,14 +12,15 @@ The workspace has five crates. The dependency direction is:
 - `teatime-protocol` defines bounded messages and framing over an asynchronous
   byte stream. It has no Unix or terminal dependency.
 - `teatime-unix` depends on the protocol's validated size type and contains
-  shared local transport identity and descriptor helpers.
+  runtime path discovery, peer identity checks and descriptor helpers.
 - `teatimed` uses both libraries and owns the Unix listener, session registry,
   PTY and terminal state. The PTY module is the Unix process boundary.
 - `teatime-config` handles user preferences, XDG storage, bounded Lua evaluation,
   keybindings and config migration for the CLI and GUI.
 - `teatime` owns the native GUI, local TTY and shared session client. The
   optional `gui` feature enables graphics. Both `teatime server` and the
-  independent `teatimed` binary use the same headless daemon library.
+  independent `teatimed` binary use the same headless daemon library. The
+  client's adapter registry installs user-level skills and hooks.
 
 A single asynchronous task owns each PTY, child handle, terminal parser and
 attachment. PTY allocation and shell spawn run on a blocking worker under
@@ -48,6 +49,11 @@ owner independently of attach. The OpenSSH adapter relays the existing protocol
 through a remote Unix socket. See [ADR 0005](adr/0005-native-desktop.md),
 [ADR 0008](adr/0008-server-multiplexing-and-client-ipc.md), and
 [ADR 0009](adr/0009-deep-scrollback-search-and-terminal-fidelity.md).
+
+The negotiated `AGENT_IO` requests use the same pane actor. Capture reads
+plain terminal rows within a response budget, and one-shot input uses the
+bounded queue and current terminal modes. See
+[ADR 0012](adr/0012-agent-skill-and-hook-registry.md).
 
 ## Operational limits
 

@@ -10,7 +10,7 @@ use std::{
     time::Duration,
 };
 
-use teatime_protocol::{ErrorCode, HyperlinkSpan, Message, Size};
+use teatime_protocol::{ErrorCode, HyperlinkSpan, Message, PaneInput, Size, pane_key_bytes};
 use tokio::{
     sync::{mpsc, oneshot, watch},
     time::{Instant, sleep_until},
@@ -27,6 +27,11 @@ const MAX_ATTACHMENTS: usize = 8;
 const PTY_CHUNK: usize = 8192;
 const PTY_CLOSE_GRACE: Duration = Duration::from_millis(250);
 
+pub enum RowSource {
+    Scrollback,
+    Capture { history: bool },
+}
+
 pub enum Command {
     Attach {
         id: u64,
@@ -42,10 +47,15 @@ pub enum Command {
     Detach(u64, oneshot::Sender<()>),
     Disconnected(u64),
     History(u16, oneshot::Sender<String>),
-    Scrollback {
+    ReadRows {
+        source: RowSource,
         offset: u32,
         limit: u16,
         reply: oneshot::Sender<(u32, u32, Vec<String>)>,
+    },
+    SendPaneInput {
+        input: PaneInput,
+        reply: oneshot::Sender<Result<(), Fault>>,
     },
     Search {
         query: String,
@@ -109,6 +119,34 @@ impl Session {
 
     fn owns(&self, id: u64) -> bool {
         self.attachments.iter().any(|client| client.id == id)
+    }
+
+    fn send_pane_input(&mut self, input: PaneInput) -> Result<(), Fault> {
+        self.prune_closed();
+        if self.attachments.iter().any(|client| !client.shared) {
+            return Err(Fault::new(
+                ErrorCode::Attached,
+                "pane has an exclusive attachment",
+            ));
+        }
+        let (prefix, bytes, suffix): (&[u8], &[u8], &[u8]) = match &input {
+            PaneInput::Key(key) => (
+                b"",
+                pane_key_bytes(key, self.terminal.application_cursor())
+                    .ok_or_else(|| Fault::new(ErrorCode::Invalid, "unknown pane key"))?,
+                b"",
+            ),
+            PaneInput::Text(text) if self.terminal.bracketed_paste() => {
+                (b"\x1b[200~", text.as_bytes(), b"\x1b[201~")
+            }
+            PaneInput::Text(text) => (b"", text.as_bytes(), b""),
+        };
+        if self.input.len() + prefix.len() + bytes.len() + suffix.len() > MAX_PENDING_INPUT {
+            return Err(Fault::new(ErrorCode::Capacity, "PTY input queue is full"));
+        }
+        self.input
+            .extend(prefix.iter().chain(bytes).chain(suffix).copied());
+        Ok(())
     }
 
     fn attach(&mut self, size: Size, client: Attachment, pty: &Pty) -> Result<(), Fault> {
@@ -429,9 +467,23 @@ pub async fn run(
                         let _ = reply.send(session.terminal.history(lines));
                     }
                 }
-                Some(Command::Scrollback { offset, limit, reply }) => {
+                Some(Command::ReadRows { source, offset, limit, reply }) => {
                     if !reply.is_closed() {
-                        let _ = reply.send(session.terminal.scrollback_slice(offset, limit));
+                        let rows = match source {
+                            RowSource::Scrollback => session.terminal.scrollback_slice(offset, limit),
+                            RowSource::Capture { history } => session.terminal.capture(offset, limit, history),
+                        };
+                        let _ = reply.send(rows);
+                    }
+                }
+                Some(Command::SendPaneInput { input, reply }) => {
+                    if !reply.is_closed() {
+                        let result = if closing.is_some() {
+                            Err(Fault::new(ErrorCode::System, "PTY is closing"))
+                        } else {
+                            session.send_pane_input(input)
+                        };
+                        let _ = reply.send(result);
                     }
                 }
                 Some(Command::Search {

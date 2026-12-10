@@ -2,7 +2,7 @@ use std::{env, ffi::OsString, io, os::fd::AsFd, path::PathBuf, time::Duration};
 
 use teatime_protocol::{
     MAX_SCROLLBACK_LINES, MAX_SCROLLBACK_SLICE, MAX_SEARCH_MATCHES, MAX_SEARCH_QUERY, Name,
-    PaneTarget, SplitAxis, invalid,
+    PaneInput, PaneTarget, SplitAxis, invalid,
 };
 use teatime_unix::is_terminal;
 
@@ -24,6 +24,7 @@ Commands:
   connect HOST [SESSION]    Connect to a remote host and attach or create a shell
   kill TARGET               End and reap a session (NAME or HOST/NAME)
   history NAME [OPTIONS]    Read retained scrollback lines from a session or pane
+  capture TARGET [OPTIONS] Capture plain live screen rows and optional scrollback
   search NAME QUERY [OPTS]  Search retained scrollback and live screen on the server
   session layout NAME       Inspect server-owned windows and pane tree for a session
   window [SUBCOMMAND]       Create or rename server-owned windows in a session
@@ -32,6 +33,7 @@ Commands:
   action NAME [ARGS_JSON]   Dispatch a typed action to a running client (-C/--client)
   remote [SUBCOMMAND]       Manage SSH and Tailscale hosts
   config [SUBCOMMAND]       Open settings or manage versioned configuration
+  skill setup [OPTIONS]     Install or check Teatime skills for an agent
   proxy                     Relay wire frames over stdio to the local daemon
 
 Global options:
@@ -126,7 +128,7 @@ const GUI_USAGE: &str = "Usage: teatime gui [--socket PATH]
 Open the native graphical Teatime desktop application.";
 
 const NEW_USAGE: &str =
-    "Usage: teatime new NAME [-S TARGET] [--autostart | --no-autostart] [--timeout DURATION]
+    "Usage: teatime new NAME [-S TARGET] [--autostart | --no-autostart] [--timeout DURATION] [--json]
 
 Create a new persistent named shell session on the targeted server.";
 
@@ -146,7 +148,8 @@ Connect to a remote OpenSSH host (or configured remote label) and attach to SESS
 If SESSION is omitted: attaches to the sole session, creates `main` when none exist,
 or reports existing session names when multiple sessions are running.";
 
-const KILL_USAGE: &str = "Usage: teatime kill <NAME | HOST/NAME> [-S TARGET] [--timeout DURATION]
+const KILL_USAGE: &str =
+    "Usage: teatime kill <NAME | HOST/NAME> [-S TARGET] [--timeout DURATION] [--json]
 
 Terminate and reap a session and release its name.";
 
@@ -158,6 +161,14 @@ Read retained scrollback rows above the live terminal viewport.
   -n, --lines N             Number of rows to retrieve (1–512, default: 100)
   --offset N                Lines above the live screen to skip (default: 0)
   --ansi                    Preserve SGR ANSI styling sequences in output";
+
+const CAPTURE_USAGE: &str =
+    "Usage: teatime capture <SESSION | --pane ID> [OPTIONS] [-S TARGET] [--json]
+
+Capture plain terminal rows without attaching or resizing.
+  --history                 Include retained scrollback before the live screen
+  -n, --lines N             Maximum rows to retrieve (1–512, default: 100)
+  --offset N                Skip this many rows from the bottom (default: 0)";
 
 const SEARCH_USAGE: &str =
     "Usage: teatime search <SESSION | --pane ID> <QUERY> [OPTIONS] [-S TARGET] [--json]
@@ -204,14 +215,21 @@ Subcommands:
   close SESSION PANE              Terminate and reap a specific pane
   select SESSION WIN PANE         Select the active window and pane in SESSION
   resize SESSION PANE PERMILLE    Resize split proportion (150..=850 permille)
-  attach PANE                     Attach the current terminal directly to PANE";
+  attach PANE                     Attach the current terminal directly to PANE
+  send-key PANE KEY               Queue one named key for PANE (e.g. Enter or Ctrl-C)
+  send-text PANE -- TEXT           Queue one literal UTF-8 line without Enter";
+
+const SKILL_USAGE: &str = "Usage: teatime skill setup [--agent NAME] [--check] [--json]
+
+  --agent NAME              Agent adapter: codex (default), opencode
+  --check                   Report installation status without writing (exit 3 if needed)";
 
 const CLIENTS_USAGE: &str = "Usage: teatime clients [--json] [--timeout DURATION]
 
 List running graphical Teatime clients exposing UID-verified control IPC.";
 
 const ACTION_USAGE: &str =
-    "Usage: teatime action <ACTION_NAME> [ARGS_JSON] [-C ID|LABEL] [--timeout DURATION]
+    "Usage: teatime action <ACTION_NAME> [ARGS_JSON] [-C ID|LABEL] [--timeout DURATION] [--json]
 
 Dispatch a typed action (e.g. `client.sidebar.toggle` or `pane.split '{\"direction\":\"right\"}'`)
 to a running graphical Teatime client.";
@@ -328,6 +346,10 @@ pub enum PaneCommand {
     Attach {
         pane_id: u32,
     },
+    Send {
+        pane_id: u32,
+        input: PaneInput,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -379,6 +401,10 @@ pub enum Command {
     Gui,
     Server(ServerCommand),
     Config(Vec<String>),
+    SkillSetup {
+        agent: String,
+        check: bool,
+    },
     Remote(RemoteCommand),
     New(Name),
     List,
@@ -393,6 +419,12 @@ pub enum Command {
         offset: u32,
         lines: u16,
         ansi: bool,
+    },
+    Capture {
+        target: PaneTarget,
+        offset: u32,
+        lines: u16,
+        history: bool,
     },
     Search {
         target: PaneTarget,
@@ -576,6 +608,9 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> io::Result<ParseOutcom
 
     let Some(cmd) = first else {
         if positionals.is_empty() {
+            if options.json {
+                return Err(invalid("--json requires a non-interactive command"));
+            }
             return Ok(ParseOutcome::Run(options, Command::Gui));
         }
         return Err(invalid("expected a command"));
@@ -589,6 +624,7 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> io::Result<ParseOutcom
         }
         "server" => Command::Server(parse_server(rest)?),
         "remote" => Command::Remote(parse_remote(rest)?),
+        "skill" => parse_skill_setup(rest)?,
         "--version" => {
             expect_empty(rest)?;
             Command::Version
@@ -643,7 +679,7 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> io::Result<ParseOutcom
             let arg = take_one_str(rest, "expected a session name")?;
             Command::Kill(parse_session_target(arg)?)
         }
-        "history" => parse_history_cmd(rest)?,
+        "history" | "capture" => parse_rows_cmd(cmd, rest)?,
         "search" => parse_search_cmd(rest)?,
         "session" => Command::Session(parse_session_cmd(rest)?),
         "window" => Command::Window(parse_window_cmd(rest)?),
@@ -694,6 +730,17 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> io::Result<ParseOutcom
         _ => return Err(invalid("expected a command")),
     };
 
+    if options.json
+        && (matches!(
+            command,
+            Command::Gui
+                | Command::Attach(_)
+                | Command::Connect { .. }
+                | Command::Pane(PaneCommand::Attach { .. })
+        ) || matches!(&command, Command::Config(args) if args.is_empty()))
+    {
+        return Err(invalid("--json requires a non-interactive command"));
+    }
     Ok(ParseOutcome::Run(options, command))
 }
 
@@ -707,6 +754,7 @@ fn help_for(positionals: &[OsString]) -> &'static str {
         Some("connect") => CONNECT_USAGE,
         Some("kill") => KILL_USAGE,
         Some("history") => HISTORY_USAGE,
+        Some("capture") => CAPTURE_USAGE,
         Some("search") => SEARCH_USAGE,
         Some("session") => SESSION_USAGE,
         Some("window") => WINDOW_USAGE,
@@ -716,6 +764,7 @@ fn help_for(positionals: &[OsString]) -> &'static str {
         Some("proxy") => PROXY_USAGE,
         Some("config") => CONFIG_USAGE,
         Some("remote") => REMOTE_USAGE,
+        Some("skill") => SKILL_USAGE,
         Some("server") => match positionals.get(1).and_then(|s| s.to_str()) {
             None => SERVER_USAGE,
             Some("run") => SERVER_RUN_USAGE,
@@ -732,17 +781,19 @@ fn help_for(positionals: &[OsString]) -> &'static str {
     }
 }
 
-fn parse_history_cmd(args: &[OsString]) -> io::Result<Command> {
+fn parse_rows_cmd(command: &str, args: &[OsString]) -> io::Result<Command> {
     let mut pane_id: Option<u32> = None;
     let mut session: Option<Name> = None;
     let mut lines: u16 = 100;
     let mut offset: u32 = 0;
     let mut ansi = false;
+    let mut history = false;
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
         let text = as_str(arg)?;
         match text {
-            "--ansi" => ansi = true,
+            "--ansi" if command == "history" => ansi = true,
+            "--history" if command == "capture" => history = true,
             "--pane" => {
                 let value = iter
                     .next()
@@ -778,11 +829,11 @@ fn parse_history_cmd(args: &[OsString]) -> io::Result<Command> {
                     .map_err(|_| invalid("--offset expects a non-negative integer"))?;
             }
             flag if flag.starts_with('-') => {
-                return Err(invalid("unknown option for `history`"));
+                return Err(invalid(format!("unknown option for `{command}`")));
             }
             name => {
                 if session.is_some() {
-                    return Err(invalid("unexpected arguments for `history`"));
+                    return Err(invalid(format!("unexpected arguments for `{command}`")));
                 }
                 session = Some(name.parse()?);
             }
@@ -796,13 +847,26 @@ fn parse_history_cmd(args: &[OsString]) -> io::Result<Command> {
                 "specify either a session name or --pane ID, not both",
             ));
         }
-        (None, None) => return Err(invalid("history requires a session name or --pane ID")),
+        (None, None) => {
+            return Err(invalid(format!(
+                "{command} requires a session name or --pane ID"
+            )));
+        }
     };
-    Ok(Command::History {
-        target,
-        offset,
-        lines,
-        ansi,
+    Ok(if command == "history" {
+        Command::History {
+            target,
+            offset,
+            lines,
+            ansi,
+        }
+    } else {
+        Command::Capture {
+            target,
+            offset,
+            lines,
+            history,
+        }
     })
 }
 
@@ -968,9 +1032,10 @@ fn parse_window_cmd(args: &[OsString]) -> io::Result<WindowCommand> {
 }
 
 fn parse_pane_cmd(args: &[OsString]) -> io::Result<PaneCommand> {
-    let sub = args.first().and_then(|s| s.to_str()).ok_or_else(|| {
-        invalid("expected a pane subcommand (split, close, select, resize, attach)")
-    })?;
+    let sub = args
+        .first()
+        .and_then(|s| s.to_str())
+        .ok_or_else(|| invalid("expected a pane subcommand; see `teatime pane --help`"))?;
     match (sub, &args[1..]) {
         ("split", [session, pane_id, dir]) => {
             let axis = match as_str(dir)? {
@@ -1009,8 +1074,53 @@ fn parse_pane_cmd(args: &[OsString]) -> io::Result<PaneCommand> {
         ("attach", [pane_id]) => Ok(PaneCommand::Attach {
             pane_id: parse_u32_id(as_str(pane_id)?, "pane ID")?,
         }),
+        ("send-key" | "send-text", [pane_id, value]) => {
+            let input = if sub == "send-key" {
+                PaneInput::Key(as_str(value)?.to_ascii_lowercase())
+            } else {
+                PaneInput::Text(as_str(value)?.to_owned())
+            };
+            input.validate()?;
+            Ok(PaneCommand::Send {
+                pane_id: parse_u32_id(as_str(pane_id)?, "pane ID")?,
+                input,
+            })
+        }
         _ => Err(invalid("invalid pane command; see `teatime pane --help`")),
     }
+}
+
+fn parse_skill_setup(args: &[OsString]) -> io::Result<Command> {
+    let Some((sub, args)) = args.split_first() else {
+        return Err(invalid("expected `skill setup`"));
+    };
+    if sub != "setup" {
+        return Err(invalid("expected `skill setup`"));
+    }
+    let mut iter = args.iter();
+    let mut agent = None;
+    let mut check = false;
+    while let Some(arg) = iter.next() {
+        let value = match as_str(arg)? {
+            "--check" => {
+                check = true;
+                continue;
+            }
+            "--agent" => as_str(
+                iter.next()
+                    .ok_or_else(|| invalid("--agent requires a name"))?,
+            )?,
+            flag if flag.starts_with("--agent=") => &flag["--agent=".len()..],
+            _ => return Err(invalid("unexpected argument for `skill setup`")),
+        };
+        if value.is_empty() || agent.replace(value).is_some() {
+            return Err(invalid("specify one agent name"));
+        }
+    }
+    Ok(Command::SkillSetup {
+        agent: agent.unwrap_or("codex").to_owned(),
+        check,
+    })
 }
 
 fn as_str(arg: &OsString) -> io::Result<&str> {

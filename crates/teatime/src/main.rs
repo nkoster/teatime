@@ -7,6 +7,7 @@ mod control;
 mod gui;
 mod remote;
 mod service;
+mod skill;
 mod storage;
 mod transport;
 mod tty;
@@ -19,10 +20,11 @@ use std::{
     time::Duration,
 };
 
+use serde_json::json;
 use teatime_protocol::{
-    ANSI_DISPLAY, ErrorCode, HISTORY, LayoutNode, MAX_HISTORY, MAX_INPUT, MULTI_ATTACH, MULTIPLEX,
-    Message, Name, PaneTarget, SCROLLBACK, SEARCH_CASE_SENSITIVE, SEARCH_REGEX, SessionLayout,
-    SplitAxis, VERSION, invalid,
+    AGENT_IO, ANSI_DISPLAY, ErrorCode, HISTORY, LayoutNode, MAX_HISTORY, MAX_INPUT, MULTI_ATTACH,
+    MULTIPLEX, Message, Name, PaneTarget, SCROLLBACK, SEARCH_CASE_SENSITIVE, SEARCH_REGEX,
+    SessionLayout, SplitAxis, VERSION, invalid,
 };
 use teatime_unix::default_socket;
 use tokio::{
@@ -75,6 +77,7 @@ fn main() -> ExitCode {
             init_tracing(options.verbose, false);
             configure(&args, options.json).map(|()| 0)
         }
+        Command::SkillSetup { agent, check } => skill::setup(&agent, check, options.json),
         command => dispatch_cli(options, command),
     };
     match result {
@@ -217,6 +220,19 @@ fn require_local_target<'a>(target: &'a Target, subcommand: &str) -> io::Result<
             "`{subcommand}` only operates on a local server socket"
         ))
     })
+}
+
+fn write_json(payload: &impl serde::Serialize) -> io::Result<()> {
+    let mut out = io::stdout().lock();
+    serde_json::to_writer_pretty(&mut out, payload)?;
+    writeln!(out)
+}
+
+fn acknowledge(json: bool, payload: serde_json::Value) -> io::Result<u8> {
+    if json {
+        write_json(&payload)?;
+    }
+    Ok(0)
 }
 
 async fn run_server_command(
@@ -430,9 +446,12 @@ async fn run_session_command(
                 auto_start,
             )
             .await?;
-            client.send(Message::New(name)).await?;
+            client.send(Message::New(name.clone())).await?;
             match client.receive().await? {
-                Message::Ok => Ok(0),
+                Message::Ok => acknowledge(
+                    options.json,
+                    json!({"ok": true, "session": name.to_string()}),
+                ),
                 _ => Err(invalid("unexpected daemon response")),
             }
         }
@@ -470,12 +489,79 @@ async fn run_session_command(
                 SessionTarget::Scoped { server, name } => (Some(server), name),
             };
             let target = resolve_scoped_target(options, config, scoped.as_deref())?;
-            match Client::request_with_timeout(&target, Message::Kill(name), options.timeout)
-                .await?
+            match Client::request_with_timeout(
+                &target,
+                Message::Kill(name.clone()),
+                options.timeout,
+            )
+            .await?
             {
-                Message::Ok => Ok(0),
+                Message::Ok => acknowledge(
+                    options.json,
+                    json!({"ok": true, "session": name.to_string()}),
+                ),
                 _ => Err(invalid("unexpected daemon response")),
             }
+        }
+        Command::Capture {
+            target: pane,
+            offset,
+            lines,
+            history,
+        } => {
+            let target = Target::resolve(options.server.as_ref(), config)?;
+            let mut client = Client::connect_auto(
+                &target,
+                ANSI_DISPLAY | AGENT_IO,
+                options.timeout,
+                state_dir,
+                auto_start,
+            )
+            .await?;
+            client
+                .send(Message::Capture {
+                    target: pane,
+                    offset,
+                    limit: lines,
+                    history,
+                })
+                .await?;
+            let Message::ScrollbackSlice {
+                total_lines,
+                offset: actual_offset,
+                rows,
+            } = client.receive().await?
+            else {
+                return Err(invalid("unexpected capture response"));
+            };
+            let expected = total_lines
+                .saturating_sub(actual_offset)
+                .min(u32::from(lines)) as usize;
+            if actual_offset != offset.min(total_lines)
+                || rows.len() > expected
+                || rows.iter().any(|row| row.chars().any(char::is_control))
+            {
+                return Err(invalid("invalid capture response"));
+            }
+            if options.json {
+                write_json(&json!({
+                    "total_lines": total_lines,
+                    "offset": actual_offset,
+                    "truncated": rows.len() < expected,
+                    "rows": rows,
+                }))?;
+            } else {
+                let mut out = io::stdout().lock();
+                for row in &rows {
+                    writeln!(out, "{row}")?;
+                }
+                if rows.len() < expected {
+                    eprintln!(
+                        "teatime: capture reached its byte limit; use --offset to read earlier rows"
+                    );
+                }
+            }
+            Ok(0)
         }
         Command::History {
             target: pane_target,
@@ -821,7 +907,9 @@ async fn run_session_command(
                         })
                         .await?;
                     match client.receive().await? {
-                        Message::Ok => Ok(0),
+                        Message::Ok => {
+                            acknowledge(options.json, json!({"ok": true, "window_id": window_id}))
+                        }
                         _ => Err(invalid("unexpected rename-window response")),
                     }
                 }
@@ -881,7 +969,9 @@ async fn run_session_command(
                     .await?;
                     client.send(Message::ClosePane { session, pane_id }).await?;
                     match client.receive().await? {
-                        Message::Ok => Ok(0),
+                        Message::Ok => {
+                            acknowledge(options.json, json!({"ok": true, "pane_id": pane_id}))
+                        }
                         _ => Err(invalid("unexpected close-pane response")),
                     }
                 }
@@ -904,7 +994,10 @@ async fn run_session_command(
                         })
                         .await?;
                     match client.receive().await? {
-                        Message::Ok => Ok(0),
+                        Message::Ok => acknowledge(
+                            options.json,
+                            json!({"ok": true, "window_id": window_id, "pane_id": pane_id}),
+                        ),
                         _ => Err(invalid("unexpected select-pane response")),
                     }
                 }
@@ -927,7 +1020,10 @@ async fn run_session_command(
                         })
                         .await?;
                     match client.receive().await? {
-                        Message::Ok => Ok(0),
+                        Message::Ok => acknowledge(
+                            options.json,
+                            json!({"ok": true, "pane_id": pane_id, "share_milli": share_milli}),
+                        ),
                         _ => Err(invalid("unexpected resize-split response")),
                     }
                 }
@@ -950,6 +1046,23 @@ async fn run_session_command(
                         optional,
                     )
                     .await
+                }
+                PaneCommand::Send { pane_id, input } => {
+                    let mut client = Client::connect_with_timeout(
+                        &target,
+                        ANSI_DISPLAY | AGENT_IO,
+                        options.timeout,
+                    )
+                    .await?;
+                    client
+                        .send(Message::SendPaneInput { pane_id, input })
+                        .await?;
+                    match client.receive().await? {
+                        Message::Ok => {
+                            acknowledge(options.json, json!({"ok": true, "pane_id": pane_id}))
+                        }
+                        _ => Err(invalid("unexpected pane input response")),
+                    }
                 }
             }
         }
@@ -1114,20 +1227,31 @@ fn configure(args: &[String], json: bool) -> io::Result<()> {
             let config: Config = serde_json::from_value(value)?;
             layer.apply(&config)?;
             config.save(&paths, &existing)?;
+            if json {
+                write_json(&json!({"ok": true, "key": key}))?;
+            }
         }
         ["import-theme", path] => {
             let mut config = existing.clone();
-            config
-                .custom_themes
-                .push(Theme::import(std::path::Path::new(path))?);
+            let theme = Theme::import(Path::new(path))?;
+            let name = theme.name.clone();
+            config.custom_themes.push(theme);
             layer.apply(&config)?;
             config.save(&paths, &existing)?;
+            if json {
+                write_json(&json!({"ok": true, "theme": name}))?;
+            }
         }
-        ["export-theme", name, path] => layer
-            .apply(&existing)?
-            .theme(name)
-            .ok_or_else(|| invalid("unknown theme"))?
-            .export(std::path::Path::new(path))?,
+        ["export-theme", name, path] => {
+            layer
+                .apply(&existing)?
+                .theme(name)
+                .ok_or_else(|| invalid("unknown theme"))?
+                .export(Path::new(path))?;
+            if json {
+                write_json(&json!({"ok": true, "theme": name, "path": path}))?;
+            }
+        }
         _ => {
             return Err(invalid(
                 "unknown configuration command; see teatime config --help",

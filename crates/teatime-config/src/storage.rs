@@ -100,9 +100,13 @@ pub(crate) fn read_bytes(path: &Path) -> io::Result<Option<Vec<u8>>> {
 }
 
 pub fn write(path: &Path, value: &impl Serialize) -> io::Result<()> {
-    let parent = parent(path)?;
     let mut bytes = serde_json::to_vec_pretty(value)?;
     bytes.push(b'\n');
+    write_bytes(path, &bytes)
+}
+
+pub fn write_bytes(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let parent = parent(path)?;
     if bytes.len() as u64 > DOCUMENT_LIMIT {
         return Err(teatime_protocol::invalid(
             "configuration document exceeds 512 KiB",
@@ -124,7 +128,7 @@ pub fn write(path: &Path, value: &impl Serialize) -> io::Result<()> {
         }
     };
     let result = (|| {
-        file.write_all(&bytes)?;
+        file.write_all(bytes)?;
         file.sync_all()?;
         drop(file);
         fs::rename(&temporary, path)?;

@@ -22,7 +22,7 @@ impl Fixture {
     fn new() -> Self {
         loop {
             let path = std::env::temp_dir().join(format!(
-                "teatime-commands-{}-{}",
+                "tt-cmd-{}-{}",
                 std::process::id(),
                 SERIAL.fetch_add(1, Ordering::Relaxed)
             ));
@@ -52,6 +52,12 @@ impl Fixture {
 
     fn call(&self, args: &[&str]) -> Output {
         self.command(args).output().unwrap()
+    }
+
+    fn json(&self, args: &[&str]) -> serde_json::Value {
+        let output = self.command(&["--json"]).args(args).output().unwrap();
+        assert!(output.status.success(), "{args:?}: {output:?}");
+        serde_json::from_slice(&output.stdout).unwrap()
     }
 }
 
@@ -93,11 +99,9 @@ impl Drop for Server {
 fn cli_edits_and_validates_the_same_versioned_configuration() {
     let fixture = Fixture::new();
     assert!(fixture.call(&["--help"]).status.success());
-    assert!(
-        fixture
-            .call(&["config", "set", "appearance.toolbar", "\"right\""])
-            .status
-            .success()
+    assert_eq!(
+        fixture.json(&["config", "set", "appearance.toolbar", "\"right\""])["key"],
+        "appearance.toolbar"
     );
     assert!(
         !fixture
@@ -111,13 +115,19 @@ fn cli_edits_and_validates_the_same_versioned_configuration() {
     assert_eq!(json["version"], 3);
     assert_eq!(json["appearance"]["toolbar"], "right");
     let file = fixture.0.join("juniper.json");
-    assert!(
-        fixture
-            .call(&["config", "export-theme", "Juniper", file.to_str().unwrap()])
-            .status
-            .success()
+    assert_eq!(
+        fixture.json(&["config", "export-theme", "Juniper", file.to_str().unwrap()])["theme"],
+        "Juniper"
     );
     assert!(file.is_file());
+    let imported = file.with_file_name("import.json");
+    let mut theme: serde_json::Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    theme["theme"]["name"] = "Imported".into();
+    fs::write(&imported, serde_json::to_vec(&theme).unwrap()).unwrap();
+    assert_eq!(
+        fixture.json(&["config", "import-theme", imported.to_str().unwrap()])["theme"],
+        "Imported"
+    );
 
     // `config bindings --json` lists built-in multiplexer actions and user overrides with line numbers.
     let bindings_out = fixture.call(&["config", "bindings", "--json"]);
@@ -201,7 +211,7 @@ async fn headless_entry_point_and_proxy_share_the_session_protocol() {
     let sessions = fixture.call(&["list"]);
     assert!(sessions.status.success());
     assert!(sessions.stdout.starts_with(b"bridge\t"));
-    assert!(fixture.call(&["kill", "bridge"]).status.success());
+    assert_eq!(fixture.json(&["kill", "bridge"])["session"], "bridge");
     server.signal_term();
     let status = timeout(WAIT, async {
         loop {
@@ -322,21 +332,28 @@ fn server_lifecycle_autostart_logs_json_and_service_install() {
     assert!(fixture.call(&["server", "stop"]).status.success());
 
     // User service install/uninstall works cleanly inside isolated XDG_CONFIG_HOME.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
-        let install = fixture.call(&["server", "install", "--no-enable", "--json"]);
+        let service = |sub, flag| {
+            fixture
+                .command(&["server", sub, flag, "--json"])
+                .env("HOME", &fixture.0)
+                .output()
+                .unwrap()
+        };
+        let install = service("install", "--no-enable");
         assert!(install.status.success(), "{install:?}");
         let install_json: serde_json::Value = serde_json::from_slice(&install.stdout).unwrap();
         assert_eq!(install_json["state"], "installed");
         let unit_path = PathBuf::from(install_json["path"].as_str().unwrap());
         assert!(unit_path.is_file());
 
-        let reinstall = fixture.call(&["server", "install", "--no-enable", "--json"]);
+        let reinstall = service("install", "--no-enable");
         assert!(reinstall.status.success());
         let reinstall_json: serde_json::Value = serde_json::from_slice(&reinstall.stdout).unwrap();
         assert_eq!(reinstall_json["state"], "already_installed");
 
-        let uninstall = fixture.call(&["server", "uninstall", "--no-disable", "--json"]);
+        let uninstall = service("uninstall", "--no-disable");
         assert!(uninstall.status.success());
         let uninstall_json: serde_json::Value = serde_json::from_slice(&uninstall.stdout).unwrap();
         assert_eq!(uninstall_json["state"], "removed");
@@ -417,6 +434,11 @@ fn cli_remote_ssh_transport_relays_commands_and_surfaces_stderr() {
     let rows: serde_json::Value = serde_json::from_slice(&list.stdout).unwrap();
     assert_eq!(rows[0]["name"], "remote-one");
 
+    let captured = call_with_ssh(&["-S", "lab", "capture", "remote-one", "-n", "4", "--json"]);
+    assert!(captured.status.success(), "{captured:?}");
+    let rows: serde_json::Value = serde_json::from_slice(&captured.stdout).unwrap();
+    assert_eq!(rows["rows"].as_array().unwrap().len(), 4);
+
     let status = call_with_ssh(&["-S", "lab", "server", "status", "--json"]);
     assert!(status.status.success(), "{status:?}");
     let status_json: serde_json::Value = serde_json::from_slice(&status.stdout).unwrap();
@@ -448,7 +470,7 @@ async fn cli_server_multiplexing_and_client_control_ipc() {
     let fixture = Fixture::new();
     let _guard = StopOnDrop(&fixture);
     assert!(fixture.call(&["server", "start"]).status.success());
-    assert!(fixture.call(&["new", "dev"]).status.success());
+    assert_eq!(fixture.json(&["new", "dev"])["session"], "dev");
 
     // Inspect initial server layout via CLI.
     let layout_out = fixture.call(&["session", "layout", "dev", "--json"]);
@@ -475,35 +497,27 @@ async fn cli_server_multiplexing_and_client_control_ipc() {
     let new_win: serde_json::Value = serde_json::from_slice(&win_out.stdout).unwrap();
     assert!(new_win["window_id"].as_u64().unwrap() > win1);
 
-    assert!(
-        fixture
-            .call(&["window", "rename", "dev", &win1.to_string(), "main"])
-            .status
-            .success()
+    assert_eq!(
+        fixture.json(&["window", "rename", "dev", &win1.to_string(), "main"])["window_id"],
+        win1
     );
-    assert!(
-        fixture
-            .call(&["pane", "resize", "dev", &pane2.to_string(), "600"])
-            .status
-            .success()
+    assert_eq!(
+        fixture.json(&["pane", "resize", "dev", &pane2.to_string(), "600"])["share_milli"],
+        600
     );
-    assert!(
-        fixture
-            .call(&[
-                "pane",
-                "select",
-                "dev",
-                &win1.to_string(),
-                &pane1.to_string()
-            ])
-            .status
-            .success()
+    assert_eq!(
+        fixture.json(&[
+            "pane",
+            "select",
+            "dev",
+            &win1.to_string(),
+            &pane1.to_string()
+        ])["pane_id"],
+        pane1
     );
-    assert!(
-        fixture
-            .call(&["pane", "close", "dev", &pane2.to_string()])
-            .status
-            .success()
+    assert_eq!(
+        fixture.json(&["pane", "close", "dev", &pane2.to_string()])["pane_id"],
+        pane2
     );
 
     // Verify client-control IPC discovery (`teatime clients`) and `-C` action dispatch.
@@ -565,8 +579,8 @@ async fn cli_server_multiplexing_and_client_control_ipc() {
             "-C",
             "desk",
             "action",
-            "pane.split",
-            "{\"direction\":\"right\"}",
+            "client.tab.rename",
+            "{\"title\":\"working\"}",
             "--json",
         ]);
         move || cmd.output().unwrap()
@@ -574,10 +588,13 @@ async fn cli_server_multiplexing_and_client_control_ipc() {
     .await
     .unwrap();
     assert!(action_out.status.success(), "{action_out:?}");
+    let result: serde_json::Value = serde_json::from_slice(&action_out.stdout).unwrap();
+    assert_eq!(result["action"], "client.tab.rename");
+    assert_eq!(result["client"], "gui-test");
     let actions = timeout(WAIT, mock_client).await.unwrap().unwrap();
     assert_eq!(actions.len(), 1);
-    assert_eq!(actions[0]["action"], "pane.split");
-    assert_eq!(actions[0]["args"]["direction"], "right");
+    assert_eq!(actions[0]["action"], "client.tab.rename");
+    assert_eq!(actions[0]["args"]["title"], "working");
 
     assert!(fixture.call(&["server", "stop"]).status.success());
 }
@@ -670,6 +687,289 @@ async fn cli_history_and_search_query_deep_scrollback_and_json() {
     assert!(!bad_regex.status.success());
 
     assert!(fixture.call(&["server", "stop"]).status.success());
+}
+
+#[tokio::test]
+async fn agent_capture_and_input_keep_the_pane_running_without_an_attachment() {
+    let fixture = Fixture::new();
+    let _server = Server(
+        fixture
+            .command(&["server", "run", "--scrollback", "256"])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let socket = fixture.0.join("teatime/control.sock");
+    timeout(WAIT, async {
+        while !socket.exists() {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    fixture.json(&["new", "agent"]);
+    let layout = fixture.json(&["session", "layout", "agent"]);
+    let pane = layout["windows"][0]["active_pane"].to_string();
+
+    let (read, mut write) = UnixStream::connect(&socket).await.unwrap().into_split();
+    let mut reader = FrameReader::new(read, Incoming::Responses);
+    write_frame(&mut write, &Message::hello()).await.unwrap();
+    assert!(matches!(
+        reader.read().await.unwrap(),
+        Some(Message::Welcome { .. })
+    ));
+    let size = Size::new(8, 72).unwrap();
+    write_frame(
+        &mut write,
+        &Message::Attach {
+            name: "agent".parse().unwrap(),
+            size,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(
+        matches!(reader.read().await.unwrap(), Some(Message::Snapshot { size: actual, .. }) if size == actual)
+    );
+    let live = fixture.json(&["capture", "--pane", &pane]);
+    assert_eq!(live["total_lines"], 8);
+    let exclusive = fixture.call(&["pane", "send-key", &pane, "Enter", "--json"]);
+    assert!(!exclusive.status.success());
+    assert!(String::from_utf8_lossy(&exclusive.stderr).contains("exclusive"));
+    // Disconnect without detaching. The next request waits for the daemon to release it.
+    drop((reader, write));
+
+    for rejected in ["echo bad\n", "\x1b[201~", "", "\u{0085}"] {
+        let output = fixture.call(&["--json", "pane", "send-text", &pane, "--", rejected]);
+        assert_eq!(output.status.code(), Some(2), "{output:?}");
+    }
+
+    let source = fixture.0.join("generate.sh");
+    fs::write(
+        &source,
+        r#"
+i=0
+while [ "$i" -lt 40 ]; do
+    printf '\033[32mold-%02d\033[0m\n' "$i"
+    i=$((i + 1))
+done
+printf 'capture-ready-%s\n' "$(stty size)"
+"#,
+    )
+    .unwrap();
+    let script = "sh ./generate.sh";
+    let sent = timeout(WAIT, async {
+        loop {
+            let result = fixture.call(&["--json", "pane", "send-text", &pane, "--", script]);
+            if result.status.success() {
+                break serde_json::from_slice::<serde_json::Value>(&result.stdout).unwrap();
+            }
+            assert!(
+                String::from_utf8_lossy(&result.stderr).contains("exclusive"),
+                "{result:?}"
+            );
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(sent["ok"], true);
+    let read = || fixture.json(&["capture", "agent", "--history", "-n", "80"]);
+    assert!(
+        !read()["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row.as_str().unwrap().contains("capture-ready"))
+    );
+    assert_eq!(
+        fixture.json(&["pane", "send-key", &pane, "Enter"])["pane_id"].to_string(),
+        pane
+    );
+    let capture = timeout(WAIT, async {
+        loop {
+            let captured = read();
+            if captured["rows"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|row| row == "capture-ready-8 72")
+            {
+                break captured;
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(
+        capture["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row == "old-00")
+    );
+    assert_eq!(capture["truncated"], false);
+    let page = fixture.json(&[
+        "capture",
+        "--pane",
+        &pane,
+        "--history",
+        "--offset",
+        "8",
+        "-n",
+        "4",
+    ]);
+    assert_eq!(page["offset"], 8);
+    assert_eq!(page["rows"].as_array().unwrap().len(), 4);
+    let clamped = fixture.json(&["capture", "agent", "--offset", "1000"]);
+    assert_eq!(clamped["offset"], 8);
+    assert!(clamped["rows"].as_array().unwrap().is_empty());
+
+    fs::write(
+        &source,
+        r#"
+stty -icanon -echo min 1 time 0
+printf '\033[?2004h\033[?1h\r\nraw-input-%s\r\n' ready
+dd bs=1 count=16 2>/dev/null | od -A n -t x1
+stty sane
+printf '\033[?2004l\033[?1l\n'
+"#,
+    )
+    .unwrap();
+    fixture.json(&["pane", "send-text", &pane, "--", script]);
+    fixture.json(&["pane", "send-key", &pane, "Enter"]);
+    timeout(WAIT, async {
+        while !read()["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row == "raw-input-ready")
+        {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    fixture.json(&["pane", "send-text", &pane, "--", "x"]);
+    fixture.json(&["pane", "send-key", &pane, "Up"]);
+    timeout(WAIT, async {
+        while !read()["rows"].as_array().unwrap().iter().any(|row| {
+            row.as_str().unwrap().trim() == "1b 5b 32 30 30 7e 78 1b 5b 32 30 31 7e 1b 4f 41"
+        }) {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    fixture.json(&["kill", "agent"]);
+    assert!(
+        !fixture
+            .call(&["pane", "send-key", &pane, "Enter"])
+            .status
+            .success()
+    );
+    assert_eq!(fixture.json(&["server", "stop"])["status"], "stopped");
+}
+
+#[test]
+fn skill_setup_checks_installs_and_merges_provider_files() {
+    use serde_json::{Value, json};
+
+    let fixture = Fixture::new();
+    let codex = fixture.0.join("codex-custom");
+    let call = |args: &[&str], code| {
+        let output = fixture
+            .command(&["--json", "skill", "setup"])
+            .args(args)
+            .env("HOME", &fixture.0)
+            .env("CODEX_HOME", &codex)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(code), "{output:?}");
+        serde_json::from_slice::<Value>(&output.stdout).unwrap()
+    };
+    let skill = fixture.0.join(".agents/skills/teatime/SKILL.md");
+    assert_eq!(call(&["--check"], 3)["status"], "missing");
+    assert!(!fixture.0.join(".agents").exists());
+    assert!(!codex.exists());
+    let path = codex.join("hooks.json");
+    fs::create_dir(&codex).unwrap();
+    let unrelated =
+        json!({"matcher":"startup", "hooks":[{"type":"command","command":"echo custom"}]});
+    fs::write(
+        &path,
+        serde_json::to_vec(&json!({
+            "description":"user hooks", "hooks":{"SessionStart":[unrelated], "Stop":[]}
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let installed = call(&[], 0);
+    assert_eq!(installed["status"], "installed");
+    assert_eq!(installed["skills"][0]["path"], skill.to_str().unwrap());
+    assert!(
+        fixture
+            .0
+            .join(".agents/skills/teatime-migrate/SKILL.md")
+            .is_file()
+    );
+    assert!(
+        fixture
+            .0
+            .join(".agents/skills/teatime-remote/SKILL.md")
+            .is_file()
+    );
+    let bytes = fs::read(&path).unwrap();
+    let hooks: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(hooks["description"], "user hooks");
+    assert_eq!(hooks["hooks"]["SessionStart"][0], unrelated);
+    assert_eq!(hooks["hooks"]["SessionStart"].as_array().unwrap().len(), 2);
+    assert_eq!(hooks["hooks"]["Stop"], json!([]));
+    let command = hooks["hooks"]["SessionStart"][1]["hooks"][0]["command"]
+        .as_str()
+        .unwrap();
+    let cli = fixture.0.join("teatime");
+    // The availability hook inspects PATH and emits context without executing the CLI.
+    std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_teatime"), cli).unwrap();
+    let ran = Command::new("/bin/sh")
+        .args(["-c", command])
+        .env("PATH", &fixture.0)
+        .current_dir(&fixture.0)
+        .output()
+        .unwrap();
+    assert!(ran.status.success(), "{ran:?}");
+    assert!(String::from_utf8_lossy(&ran.stdout).starts_with("Teatime CLI is available."));
+    let before = fs::metadata(&path).unwrap().modified().unwrap();
+    let rerun = call(&["--agent", "codex"], 0);
+    assert_eq!(rerun["status"], "unchanged");
+    assert_eq!(rerun["hooks"]["sha256"], installed["hooks"]["sha256"]);
+    assert_eq!(fs::read(&path).unwrap(), bytes);
+    assert_eq!(fs::metadata(&path).unwrap().modified().unwrap(), before);
+    assert_eq!(call(&["--check"], 0)["status"], "unchanged");
+    fs::write(&skill, "old skill").unwrap();
+    assert_eq!(call(&["--check"], 3)["status"], "outdated");
+    assert_eq!(fs::read_to_string(&skill).unwrap(), "old skill");
+    assert_eq!(call(&[], 0)["status"], "updated");
+    assert_eq!(call(&["--check"], 0)["status"], "unchanged");
+
+    let opencode = call(&["--agent=opencode"], 0);
+    assert_eq!(opencode["hooks"]["status"], "skipped");
+    assert!(opencode["hooks"]["path"].is_null());
+    assert!(
+        fixture
+            .0
+            .join("config/opencode/skills/teatime/SKILL.md")
+            .is_file()
+    );
+    assert!(!fixture.0.join("config/opencode/hooks.json").exists());
+    assert_eq!(fs::read(&path).unwrap(), bytes);
+    assert_eq!(
+        call(&["--agent=opencode", "--check"], 0)["status"],
+        "unchanged"
+    );
 }
 
 #[test]

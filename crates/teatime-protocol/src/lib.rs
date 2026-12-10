@@ -15,6 +15,7 @@ pub const MULTI_ATTACH: u32 = 8;
 pub const MULTIPLEX: u32 = 16;
 pub const SCROLLBACK: u32 = 32;
 pub const TERMINAL_META: u32 = 64;
+pub const AGENT_IO: u32 = 128;
 pub const MAX_ROWS: u16 = 500;
 pub const MAX_COLS: u16 = 1000;
 pub const MAX_HISTORY: u16 = 128;
@@ -29,6 +30,8 @@ pub const SEARCH_REGEX: u8 = 2;
 pub const MAX_HYPERLINKS: usize = 64;
 pub const MAX_HYPERLINK_URI: usize = 512;
 pub const MAX_INPUT: usize = 4096;
+pub const MAX_PANE_TEXT: usize = MAX_INPUT - 12; // Space for bracketed paste markers.
+pub const MAX_CAPTURE_BYTES: usize = 1024 * 1024;
 pub const MAX_REQUEST: usize = MAX_INPUT + 1;
 pub const MAX_RESPONSE: usize = 4 * 1024 * 1024;
 pub const MAX_SESSIONS: usize = 16;
@@ -460,6 +463,64 @@ impl PaneTarget {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+pub enum PaneInput {
+    Key(String),
+    Text(String),
+}
+
+impl PaneInput {
+    pub fn validate(&self) -> io::Result<()> {
+        match self {
+            Self::Key(key) if pane_key_bytes(key, false).is_some() => Ok(()),
+            Self::Key(_) => Err(invalid("unknown pane key")),
+            Self::Text(text)
+                if (1..=MAX_PANE_TEXT).contains(&text.len())
+                    && !text
+                        .chars()
+                        .any(|ch| ch.is_control() || matches!(ch, '\u{2028}' | '\u{2029}')) =>
+            {
+                Ok(())
+            }
+            Self::Text(_) => Err(invalid(
+                "pane text must be 1–4084 UTF-8 bytes on one line without control characters",
+            )),
+        }
+    }
+}
+
+pub fn pane_key_bytes(key: &str, application_cursor: bool) -> Option<&'static [u8]> {
+    Some(match key {
+        "enter" => b"\r",
+        "tab" => b"\t",
+        "escape" => b"\x1b",
+        "backspace" => b"\x7f",
+        "delete" => b"\x1b[3~",
+        "page-up" => b"\x1b[5~",
+        "page-down" => b"\x1b[6~",
+        "up" if application_cursor => b"\x1bOA",
+        "down" if application_cursor => b"\x1bOB",
+        "right" if application_cursor => b"\x1bOC",
+        "left" if application_cursor => b"\x1bOD",
+        "home" if application_cursor => b"\x1bOH",
+        "end" if application_cursor => b"\x1bOF",
+        "up" => b"\x1b[A",
+        "down" => b"\x1b[B",
+        "right" => b"\x1b[C",
+        "left" => b"\x1b[D",
+        "home" => b"\x1b[H",
+        "end" => b"\x1b[F",
+        _ => {
+            const CTRL: &[u8] = b"\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b\x0c\x0d\x0e\x0f\x10\x11\x12\x13\x14\x15\x16\x17\x18\x19\x1a";
+            let [letter @ b'a'..=b'z'] = key.strip_prefix("ctrl-")?.as_bytes() else {
+                return None;
+            };
+            let index = usize::from(letter - b'a');
+            &CTRL[index..index + 1]
+        }
+    })
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SearchHit {
     pub line: u32,
     pub col: u16,
@@ -604,6 +665,16 @@ pub enum Message {
     TerminalMeta {
         title: String,
         hyperlinks: Vec<HyperlinkSpan>,
+    },
+    Capture {
+        target: PaneTarget,
+        offset: u32,
+        limit: u16,
+        history: bool,
+    },
+    SendPaneInput {
+        pane_id: u32,
+        input: PaneInput,
     },
 }
 
@@ -750,6 +821,24 @@ impl Message {
                     return Err(invalid("pane_id must be non-zero"));
                 }
                 (31, 6 + target.encoded_len())
+            }
+            Self::Capture { target, limit, .. } => {
+                if !(1..=MAX_SCROLLBACK_SLICE).contains(limit)
+                    || matches!(target, PaneTarget::Pane(0))
+                {
+                    return Err(invalid("invalid capture target or row limit"));
+                }
+                (36, 7 + target.encoded_len())
+            }
+            Self::SendPaneInput { pane_id, input } => {
+                if *pane_id == 0 {
+                    return Err(invalid("pane_id must be non-zero"));
+                }
+                input.validate()?;
+                let len = match input {
+                    PaneInput::Key(value) | PaneInput::Text(value) => value.len(),
+                };
+                (37, 5 + len)
             }
             Self::ScrollbackSlice {
                 total_lines,
@@ -993,6 +1082,26 @@ impl Message {
                 out.extend(offset.to_be_bytes());
                 out.extend(limit.to_be_bytes());
                 target.encode(&mut out)?;
+            }
+            Self::Capture {
+                target,
+                offset,
+                limit,
+                history,
+            } => {
+                out.push(u8::from(*history));
+                out.extend(offset.to_be_bytes());
+                out.extend(limit.to_be_bytes());
+                target.encode(&mut out)?;
+            }
+            Self::SendPaneInput { pane_id, input } => {
+                out.extend(pane_id.to_be_bytes());
+                let (kind, value) = match input {
+                    PaneInput::Key(value) => (0, value),
+                    PaneInput::Text(value) => (1, value),
+                };
+                out.push(kind);
+                out.extend(value.as_bytes());
             }
             Self::SearchQuery {
                 target,
@@ -1359,6 +1468,40 @@ impl Message {
                 }
                 Self::TerminalMeta { title, hyperlinks }
             }
+            36 => {
+                let history = match take::<1>(&mut fields)?[0] {
+                    0 => false,
+                    1 => true,
+                    _ => return Err(invalid("invalid capture history flag")),
+                };
+                let offset = u32::from_be_bytes(take(&mut fields)?);
+                let limit = u16::from_be_bytes(take(&mut fields)?);
+                if !(1..=MAX_SCROLLBACK_SLICE).contains(&limit) {
+                    return Err(invalid("invalid capture row limit"));
+                }
+                let target = PaneTarget::decode(&mut fields)?;
+                Self::Capture {
+                    target,
+                    offset,
+                    limit,
+                    history,
+                }
+            }
+            37 => {
+                let pane_id = u32::from_be_bytes(take(&mut fields)?);
+                if pane_id == 0 {
+                    return Err(invalid("pane_id must be non-zero"));
+                }
+                let kind = take::<1>(&mut fields)?[0];
+                let value = text(std::mem::take(&mut fields))?;
+                let input = match kind {
+                    0 => PaneInput::Key(value.to_owned()),
+                    1 => PaneInput::Text(value.to_owned()),
+                    _ => return Err(invalid("invalid pane input kind")),
+                };
+                input.validate()?;
+                Self::SendPaneInput { pane_id, input }
+            }
             _ => return Err(invalid("unknown message tag or invalid payload")),
         };
         if !fields.is_empty() {
@@ -1455,6 +1598,8 @@ impl Incoming {
             (Self::Requests, 33) => 10..=8 + MAX_NAME + MAX_SEARCH_QUERY,
             (Self::Responses, 34) => 10..=MAX_RESPONSE,
             (Self::Responses, 35) => 3..=MAX_RESPONSE,
+            (Self::Requests, 36) => 11..=10 + MAX_NAME,
+            (Self::Requests, 37) => 7..=6 + MAX_PANE_TEXT,
             _ => return false,
         };
         sizes.contains(&size)
@@ -1624,6 +1769,26 @@ mod tests {
                 flags: SEARCH_CASE_SENSITIVE | SEARCH_REGEX,
                 max_matches: 200,
             },
+            Message::Capture {
+                target: PaneTarget::Session(name.clone()),
+                offset: 40,
+                limit: 10,
+                history: true,
+            },
+            Message::Capture {
+                target: PaneTarget::Pane(3),
+                offset: 0,
+                limit: MAX_SCROLLBACK_SLICE,
+                history: false,
+            },
+            Message::SendPaneInput {
+                pane_id: 3,
+                input: PaneInput::Key("ctrl-c".into()),
+            },
+            Message::SendPaneInput {
+                pane_id: 3,
+                input: PaneInput::Text("é".repeat(MAX_PANE_TEXT / 2)),
+            },
         ];
         let responses = [
             Message::Welcome {
@@ -1634,7 +1799,8 @@ mod tests {
                     | MULTI_ATTACH
                     | MULTIPLEX
                     | SCROLLBACK
-                    | TERMINAL_META,
+                    | TERMINAL_META
+                    | AGENT_IO,
             },
             Message::Ok,
             Message::Error {
@@ -1738,6 +1904,36 @@ mod tests {
         let limit = Message::Input(vec![0; MAX_INPUT]).encode().unwrap();
         assert_eq!(limit.len(), MAX_REQUEST + 4);
         assert!(Message::Input(vec![0; MAX_INPUT + 1]).encode().is_err());
+    }
+
+    #[test]
+    fn pane_input_and_capture_reject_invalid_wire_fields() {
+        for body in [
+            &[36, 2, 0, 0, 0, 0, 0, 1, 0, 1, b'a'][..],
+            &[36, 0, 0, 0, 0, 0, 0, 0, 0, 1, b'a'],
+            &[36, 0, 0, 0, 0, 0, 0, 1, 0, 1, b'a', 0],
+            &[37, 0, 0, 0, 0, 1, b'a'],
+            &[37, 0, 0, 0, 1, 2, b'a'],
+            &[37, 0, 0, 0, 1, 0, b'a'],
+            &[37, 0, 0, 0, 1, 1, b'\n'],
+            &[37, 0, 0, 0, 1, 1, 0xff],
+        ] {
+            assert!(
+                Message::decode(body, Incoming::Requests).is_err(),
+                "{body:?}"
+            );
+        }
+        assert!(
+            Message::SendPaneInput {
+                pane_id: 1,
+                input: PaneInput::Text("a".repeat(MAX_PANE_TEXT + 1)),
+            }
+            .encode()
+            .is_err()
+        );
+        assert_eq!(pane_key_bytes("up", true), Some(&b"\x1bOA"[..]));
+        assert_eq!(pane_key_bytes("up", false), Some(&b"\x1b[A"[..]));
+        assert_eq!(pane_key_bytes("ctrl-z", false), Some(&b"\x1a"[..]));
     }
 
     #[tokio::test]

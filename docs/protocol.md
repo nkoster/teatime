@@ -45,6 +45,8 @@ values, rows then columns, with limits of 500 rows and 1000 columns.
 | 33 | C → S | SearchQuery: flags u8 (bit 0 case-sensitive, bit 1 regex), max_matches u16 (1–1000), PaneTarget, query_len u16 (1–256), UTF-8 query |
 | 34 | S → C | SearchResults: total_scrollback u32, screen_rows u16, truncated u8 (0 or 1), hit_count u16 (0–1000), then hits (global line u32, col u16, len u16 >= 1, preview_len u8 <= 160, sanitized UTF-8 preview) |
 | 35 | S → C | TerminalMeta: title_len u8 (0–64), sanitized UTF-8 OSC 2 title, link_count u8 (0–64), then OSC 8 hyperlinks (row u16, start_col u16, end_col u16, uri_len u16 <= 512, validated URI) |
+| 36 | C → S | Capture: history u8 (0 viewport only, 1 history then viewport), offset u32 from the bottom, limit u16 (1–512), PaneTarget |
+| 37 | C → S | SendPaneInput: nonzero pane_id u32, kind u8 (0 named key, 1 literal text), then the UTF-8 key name or text |
 
 Hello and Welcome are required on every connection. The client must advertise
 bit 0, the ANSI display format. A client can additionally advertise:
@@ -53,7 +55,8 @@ bit 0, the ANSI display format. A client can additionally advertise:
 - bit 3 (`MULTI_ATTACH`) for concurrent shared attachments to the same pane,
 - bit 4 (`MULTIPLEX`) for server-owned window and pane management (tags 21–30),
 - bit 5 (`SCROLLBACK`) for deep paginated styled scrollback and server-side search (tags 31–34),
-- bit 6 (`TERMINAL_META`) for out-of-band sanitized OSC 2 titles and OSC 8 hyperlinks (tag 35).
+- bit 6 (`TERMINAL_META`) for out-of-band sanitized OSC 2 titles and OSC 8 hyperlinks (tag 35),
+- bit 7 (`AGENT_IO`) for attached or detached pane capture and one-shot input (tags 36–37).
 
 Welcome advertises supported requested bits. Unknown bits are
 ignored. Error codes are 1 invalid request, 2 incompatible version or
@@ -118,6 +121,27 @@ whenever the pane's OSC 2 title or active OSC 8 hyperlink spans change.
 (including OSC 2, OSC 8, and OSC 52) are never injected into `Snapshot` or
 `Update` display streams, and OSC 8 URIs are restricted to `https://`,
 `http://`, `mailto:`, and `file://` without control characters.
+
+Capture and SendPaneInput require `AGENT_IO` and use single-request connections.
+Capture returns `ScrollbackSlice` with plain rows from the active viewport,
+optionally preceded by retained scrollback. `total_lines` includes the live
+viewport height and counts blank rows. Offset is clamped to that total. The
+body is capped at 1 MiB including the tag and row lengths. When the selected
+rows exceed that budget, the response keeps the newest complete rows within
+the requested range. Receiving fewer than `min(limit, total_lines - offset)`
+rows signals truncation. Capture is read-only and uses the existing PTY
+geometry.
+
+SendPaneInput returns `Ok` when the pane actor accepts the whole event into
+its bounded input queue. A full queue returns `Capacity` and an exclusive
+attachment returns `Attached`. A successful acknowledgment confirms queueing.
+Clients must account for ambiguous delivery if the acknowledgment is lost.
+The key names are lowercase ASCII `enter`, `tab`, `escape`, `backspace`,
+`delete`, `page-up`, `page-down`, `up`, `down`, `left`, `right`,
+`home`, `end`, and `ctrl-a` through `ctrl-z`. The pane's current cursor
+mode determines cursor-key encoding. A text event contains 1–4084 UTF-8
+bytes and excludes control characters and Unicode line and paragraph
+separators. The actor adds bracketed paste markers when that mode is active.
 
 Requests are capped at 4097 bytes and responses at 4 MiB including the tag.
 The receiver checks the length and tag before allocating the body. The daemon

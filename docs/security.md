@@ -39,6 +39,14 @@ plain history, search previews and tool diagnostics reject or remove terminal
 controls. The layout parser verifies active IDs and rejects duplicates and
 oversized trees.
 
+Capture and one-shot pane input use the existing UID and SSH trust boundary.
+Capture returns plain terminal rows. Treat the captured text as content
+from the application running in the pane. One-shot text input rejects
+control characters, and the pane actor honors exclusive attachments and the
+same bounded input queue as attached clients. A named key can send an
+explicit Enter or control key. An input acknowledgment confirms queueing and
+may be lost during disconnect.
+
 A lost transport triggers a bounded reattachment window. Pending input is
 discarded, and IDs and sequence numbers are checked for each new projection.
 SSH diagnostics and management tool output are bounded. Remote deployment
@@ -54,3 +62,8 @@ Local `init.lua` runs in a fresh bounded Lua VM. It receives a read-only
 declarative API and no standard-library access. The daemon does not execute Lua.
 External imports read their input as configuration data and only apply compatible
 values and actions. See [ADR 0010](adr/0010-layered-configuration-and-lua.md).
+
+Agent setup embeds its skills and optional Codex hook in the local client.
+Installation uses the invoking user's provider directories. The Codex hook
+checks CLI availability and emits fixed text. Codex requires its own hook
+trust review. See [ADR 0012](adr/0012-agent-skill-and-hook-registry.md).

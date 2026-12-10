@@ -2,9 +2,9 @@ use std::{collections::VecDeque, fmt::Write as _};
 
 use regex::RegexBuilder;
 use teatime_protocol::{
-    DEFAULT_SCROLLBACK_LINES, HyperlinkSpan, MAX_HYPERLINKS, MAX_RESPONSE, MAX_SCROLLBACK_LINES,
-    MAX_SEARCH_PREVIEW, MAX_TITLE, RESET_ANSI_MODES, SEARCH_CASE_SENSITIVE, SEARCH_REGEX,
-    SearchHit, Size, validate_hyperlink_uri,
+    DEFAULT_SCROLLBACK_LINES, HyperlinkSpan, MAX_CAPTURE_BYTES, MAX_HYPERLINKS, MAX_RESPONSE,
+    MAX_SCROLLBACK_LINES, MAX_SEARCH_PREVIEW, MAX_TITLE, RESET_ANSI_MODES, SEARCH_CASE_SENSITIVE,
+    SEARCH_REGEX, SearchHit, Size, validate_hyperlink_uri,
 };
 use unicode_width::UnicodeWidthChar as _;
 use vt100::{MouseProtocolEncoding, MouseProtocolMode, capture};
@@ -166,6 +166,47 @@ impl Terminal {
 
     pub fn scrollback_slice(&self, offset: u32, limit: u16) -> (u32, u32, Vec<String>) {
         self.0.callbacks().scrollback.slice(offset, limit)
+    }
+
+    pub fn capture(&self, offset: u32, limit: u16, history: bool) -> (u32, u32, Vec<String>) {
+        let screen = self.0.screen();
+        let (height, width) = screen.size();
+        let scrollback = &self.0.callbacks().scrollback.rows;
+        let history_rows = if history { scrollback.len() } else { 0 };
+        let total = history_rows + usize::from(height.get());
+        let offset = (offset as usize).min(total);
+        let end = total - offset;
+        let start = end.saturating_sub(usize::from(limit));
+        let mut rows = VecDeque::<String>::with_capacity(end - start);
+        let mut bytes = 11; // Response tag and fixed fields.
+        let mut add = |mut row: String| {
+            row.retain(|ch| !ch.is_control());
+            let row_bytes = 2 + row.len();
+            while bytes + row_bytes > MAX_CAPTURE_BYTES
+                && let Some(old) = rows.pop_front()
+            {
+                bytes -= 2 + old.len();
+            }
+            bytes += row_bytes;
+            rows.push_back(row);
+        };
+        for row in scrollback.range(start.min(history_rows)..end.min(history_rows)) {
+            add(capture::basic_formatted_to_plain(row).collect());
+        }
+        let first = start.saturating_sub(history_rows);
+        let last = end.saturating_sub(history_rows);
+        for row in screen.rows(0, width.get()).skip(first).take(last - first) {
+            add(row);
+        }
+        (total as u32, offset as u32, rows.into())
+    }
+
+    pub fn application_cursor(&self) -> bool {
+        self.0.screen().application_cursor()
+    }
+
+    pub fn bracketed_paste(&self) -> bool {
+        self.0.screen().bracketed_paste()
     }
 
     pub fn search(
@@ -875,6 +916,26 @@ mod tests {
         }
         assert!(capped.scrollback_bytes() <= 1024);
         assert!(capped.scrollback_len() > 0);
+    }
+
+    #[test]
+    fn capture_keeps_the_newest_complete_rows_within_the_byte_budget() {
+        let mut terminal = Terminal::new(Size::new(500, 1000).unwrap());
+        let content = "𝕋".repeat(900);
+        for index in 0..500 {
+            let row = format!("{index:03} {content}");
+            terminal.advance(row.as_bytes(), false);
+            if index < 499 {
+                terminal.advance(b"\r\n", false);
+            }
+        }
+        let (total, offset, rows) = terminal.capture(2, 500, false);
+        assert_eq!((total, offset), (500, 2));
+        assert!(rows.len() < 498);
+        assert!(rows.last().unwrap().starts_with("497 "));
+        let encoded_bytes = 11 + rows.iter().map(|row| 2 + row.len()).sum::<usize>();
+        assert!(encoded_bytes <= MAX_CAPTURE_BYTES);
+        assert!(encoded_bytes + 2 + rows[0].len() > MAX_CAPTURE_BYTES);
     }
 
     #[test]

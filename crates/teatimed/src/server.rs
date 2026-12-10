@@ -13,10 +13,10 @@ use std::{
 };
 
 use teatime_protocol::{
-    ANSI_DISPLAY, DEFAULT_SCROLLBACK_LINES, ErrorCode, FrameReader, HISTORY, Incoming, MAX_PANES,
-    MAX_SCROLLBACK_LINES, MAX_SESSIONS, MULTI_ATTACH, MULTIPLEX, Message, Name, PaneTarget,
-    SCROLLBACK, SERVER_CONTROL, ServerStatus, SessionInfo, SessionLayout, Size, SplitAxis,
-    TERMINAL_META, VERSION, invalid, write_frame,
+    AGENT_IO, ANSI_DISPLAY, DEFAULT_SCROLLBACK_LINES, ErrorCode, FrameReader, HISTORY, Incoming,
+    MAX_PANES, MAX_SCROLLBACK_LINES, MAX_SESSIONS, MULTI_ATTACH, MULTIPLEX, Message, Name,
+    PaneInput, PaneTarget, SCROLLBACK, SERVER_CONTROL, ServerStatus, SessionInfo, SessionLayout,
+    Size, SplitAxis, TERMINAL_META, VERSION, invalid, write_frame,
 };
 use teatime_unix::verify_peer;
 use tokio::{
@@ -32,7 +32,7 @@ use crate::{
     Fault,
     layout::ServerSession,
     pty::Pty,
-    session::{self, Command},
+    session::{self, Command, RowSource},
     socket::Socket,
     terminal::SearchOutcome,
 };
@@ -631,7 +631,8 @@ async fn connection(
         | MULTI_ATTACH
         | MULTIPLEX
         | SCROLLBACK
-        | TERMINAL_META;
+        | TERMINAL_META
+        | AGENT_IO;
     let capabilities = match hello {
         Message::Hello {
             min,
@@ -706,14 +707,25 @@ async fn connection(
         } if scrollback_cap => tokio::select! {
             biased;
             _ = shutdown.changed() => return Ok(()),
-            result = scrollback_slice(&registry, &target, offset, limit) => {
-                result.map(|(total_lines, offset, rows)| Message::ScrollbackSlice {
-                    total_lines,
-                    offset,
-                    rows,
-                })
-            }
+            result = read_rows(&registry, &target, RowSource::Scrollback, offset, limit) => result,
         },
+        Message::Capture {
+            target,
+            offset,
+            limit,
+            history,
+        } if capabilities & AGENT_IO != 0 => tokio::select! {
+            biased;
+            _ = shutdown.changed() => return Ok(()),
+            result = read_rows(&registry, &target, RowSource::Capture { history }, offset, limit) => result,
+        },
+        Message::SendPaneInput { pane_id, input } if capabilities & AGENT_IO != 0 => {
+            tokio::select! {
+                biased;
+                _ = shutdown.changed() => return Ok(()),
+                result = send_pane_input(&registry, pane_id, input) => result.map(|()| Message::Ok),
+            }
+        }
         Message::SearchQuery {
             target,
             query,
@@ -855,27 +867,44 @@ async fn history(registry: &Registry, name: &Name, lines: u16) -> Result<String,
         .map_err(|_| Fault::gone())
 }
 
-async fn scrollback_slice(
+async fn read_rows(
     registry: &Registry,
     target: &PaneTarget,
+    source: RowSource,
     offset: u32,
     limit: u16,
-) -> Result<(u32, u32, Vec<String>), Fault> {
+) -> Result<Message, Fault> {
     let entry = lookup_target(registry, target)?;
     let (reply, rx) = oneshot::channel();
     send_command(
         &entry,
-        Command::Scrollback {
+        Command::ReadRows {
+            source,
             offset,
             limit,
             reply,
         },
     )
     .await?;
-    timeout(IO_TIMEOUT, rx)
+    let (total_lines, offset, rows) = timeout(IO_TIMEOUT, rx)
         .await
         .map_err(|_| Fault::new(ErrorCode::Capacity, "scrollback request timed out"))?
-        .map_err(|_| Fault::gone())
+        .map_err(|_| Fault::gone())?;
+    Ok(Message::ScrollbackSlice {
+        total_lines,
+        offset,
+        rows,
+    })
+}
+
+async fn send_pane_input(registry: &Registry, pane_id: u32, input: PaneInput) -> Result<(), Fault> {
+    let entry = lookup_pane(registry, pane_id)?;
+    let (reply, rx) = oneshot::channel();
+    send_command(&entry, Command::SendPaneInput { input, reply }).await?;
+    timeout(IO_TIMEOUT, rx)
+        .await
+        .map_err(|_| Fault::new(ErrorCode::Capacity, "pane input request timed out"))?
+        .map_err(|_| Fault::gone())?
 }
 
 async fn search_pane(
