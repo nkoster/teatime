@@ -98,7 +98,7 @@ pub struct Terminal {
     pub confirm_multiline_paste: bool,
     pub copy_on_select: bool,
     pub notify_on_exit: bool,
-    pub scrollback_lines: u16,
+    pub scrollback_lines: u32,
 }
 
 impl Default for Terminal {
@@ -112,7 +112,7 @@ impl Default for Terminal {
             confirm_multiline_paste: true,
             copy_on_select: false,
             notify_on_exit: true,
-            scrollback_lines: 128,
+            scrollback_lines: teatime_protocol::DEFAULT_SCROLLBACK_LINES,
         }
     }
 }
@@ -247,7 +247,7 @@ impl Config {
         if !(0.55..=1.0).contains(&self.appearance.opacity)
             || !(8.0..=36.0).contains(&self.terminal.font_size)
             || !(1.0..=1.8).contains(&self.terminal.line_height)
-            || self.terminal.scrollback_lines > teatime_protocol::MAX_HISTORY
+            || self.terminal.scrollback_lines > teatime_protocol::MAX_SCROLLBACK_LINES
         {
             return Err(invalid(
                 "opacity, typography, or scrollback is out of range",
