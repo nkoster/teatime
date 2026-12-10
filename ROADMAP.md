@@ -4,7 +4,7 @@ This document provides a comprehensive, evidence-based feature gap analysis of t
 
 > **Relationship to existing roadmap:** This document expands and operationalizes the high-level phases in [docs/roadmap.md](docs/roadmap.md) with concrete feature mappings, architectural prerequisites, protocol/crate impacts, and acceptance criteria.
 >
-> **Implementation progress:** **P0** ([ADR 0006](docs/adr/0006-server-lifecycle-and-cli.md)), **P1** ([ADR 0007](docs/adr/0007-action-dispatcher-and-keybindings.md)), **P2** ([ADR 0008](docs/adr/0008-server-multiplexing-and-client-ipc.md)), **P3** ([ADR 0009](docs/adr/0009-deep-scrollback-search-and-terminal-fidelity.md)), **P4** ([ADR 0010](docs/adr/0010-layered-configuration-and-lua.md)), and **P6 (Desktop UI/UX Redesign & Maximum Terminal Space)** are implemented and verified. **P5** ([ADR 0011](docs/adr/0011-remote-transport-and-tailscale.md)) is implemented, with live tailnet verification pending. **P7** ([ADR 0012](docs/adr/0012-agent-skill-and-hook-registry.md)) is implemented and tested locally on Linux x86_64. Native CI results for the other targets are pending.
+> **Implementation progress:** **P0** ([ADR 0006](docs/adr/0006-server-lifecycle-and-cli.md)), **P1** ([ADR 0007](docs/adr/0007-action-dispatcher-and-keybindings.md)), **P2** ([ADR 0008](docs/adr/0008-server-multiplexing-and-client-ipc.md)), **P3** ([ADR 0009](docs/adr/0009-deep-scrollback-search-and-terminal-fidelity.md)), **P4** ([ADR 0010](docs/adr/0010-layered-configuration-and-lua.md)), **P6 (Desktop UI/UX Redesign & Maximum Terminal Space)**, and **P8** ([ADR 0013](docs/adr/0013-terminator-default-keybindings.md)) are implemented and verified. **P5** ([ADR 0011](docs/adr/0011-remote-transport-and-tailscale.md)) is implemented, with live tailnet verification pending. **P7** ([ADR 0012](docs/adr/0012-agent-skill-and-hook-registry.md)) is implemented and tested locally on Linux x86_64 (native CI results for the other targets are pending).
 
 ---
 
@@ -405,6 +405,37 @@ and links to the platform matrix.
 **Acceptance Criteria:**
 - Integration tests run `teatime skill setup` in isolated temporary `$HOME` fixtures verifying fresh install, idempotent `unchanged` detection, agent-specific paths, and skipped hooks for hookless agents.
 - CI matrix validates formatting, Clippy, headless + GUI builds, unit/integration tests, and release builds across target OS/architectures.
+
+---
+
+### Priority 8 (P8) — Terminator-Compatible Default Keybindings & Split-Pane Ergonomics *(Completed — ADR 0013)*
+
+**Why highest priority now:** Teatime previously exposed split-screen, pane navigation, zooming, and tab navigation almost exclusively through two-chord tmux-style `Prefix` (`Ctrl+B …`) sequences, with no keyboard pane resizing or direct single-chord split shortcuts. Adopting GNOME Terminator's well-known direct keybindings as built-in defaults makes split-pane workflows immediate and ergonomic out of the box while keeping `Prefix` sequences intact for tmux-style users.
+
+**Scope & Deliverables:**
+- **Terminator-Compatible Built-In Default Keybindings (`crates/teatime-config/src/keybind.rs`):**
+  - **Splits:** `Ctrl+Shift+O` (`pane.split` `down` / Terminator `split_horiz`), `Ctrl+Shift+E` (`pane.split` `right` / Terminator `split_vert`), `Ctrl+Shift+A` (`pane.split` `auto` along the longer side / Terminator `split_auto`).
+  - **Pane navigation:** `Alt+Up` / `Alt+Down` / `Alt+Left` / `Alt+Right` (`pane.focus`), `Ctrl+Tab` and `Ctrl+Shift+N` (`pane.focus_next`), `Ctrl+Shift+Tab` and `Ctrl+Shift+P` (`pane.focus_previous`).
+  - **Pane resize & zoom:** `Ctrl+Shift+Up` / `Ctrl+Shift+Down` / `Ctrl+Shift+Left` / `Ctrl+Shift+Right` (`pane.resize`), `Ctrl+Shift+X` (`pane.zoom`).
+  - **Pane & window lifecycle:** `Ctrl+Shift+W` (`pane.close`, replacing prior `client.window.close` default), `Ctrl+Shift+Q` (`client.window.close`), `Ctrl+Shift+I` (`client.window.new`, freeing `Ctrl+Shift+N` for `pane.focus_next`).
+  - **Tabs:** `Ctrl+Shift+T` (`client.tab.new`), `Ctrl+PageDown` (`client.tab.next`), `Ctrl+PageUp` (`client.tab.previous`), `Ctrl+Shift+PageDown` / `Ctrl+Shift+PageUp` (`client.tab.move` right/left), `Ctrl+Alt+A` (`client.tab.rename`).
+  - **Preserved standard & Teatime defaults:** `Ctrl+Shift+C` (`clipboard.copy`), `Ctrl+Shift+V` (`clipboard.paste`), `Ctrl+Shift+F` (`client.find.open`), `F11` (`client.window.fullscreen`), `Ctrl+,` (`client.settings.open`), `Ctrl+Shift+B` (`client.sidebar.toggle`), `Ctrl+Shift+R` (`client.config.reload`), and all existing two-chord `Prefix` (`Ctrl+B …`) bindings. Font/UI scaling continues to use `egui`'s built-in `Ctrl++`/`Ctrl+-`/`Ctrl+0` keyboard zoom alongside `terminal.font_size`.
+- **Missing Multiplexer Actions & Layout Operations (`crates/teatime-config/src/action.rs`, `crates/teatime/src/gui/layout.rs`, `crates/teatime/src/gui/mod.rs`):**
+  - Add `pane.resize { direction }` to adjust the nearest enclosing split divider in `Pane::Split` (respecting existing `0.15..=0.85` bounds) from keyboard and CLI/IPC.
+  - Add `pane.focus_previous` for reverse cyclic pane focus (`Ctrl+Shift+Tab` / `Ctrl+Shift+P`).
+  - Extend `SplitDirection` with `auto` (splitting right when pane width ≥ height, down otherwise) for `Ctrl+Shift+A`.
+  - Add `client.tab.move { direction }` to reorder tabs left/right (`Ctrl+Shift+PageUp` / `Ctrl+Shift+PageDown`).
+- **GUI Input Handling, Hints & Config Compatibility:**
+  - Verify `crates/teatime/src/gui/mod.rs` intercepts `Ctrl+Tab`, `Ctrl+Shift+Tab`, `Alt+Arrow`, `Ctrl+Shift+Arrow`, `Ctrl+PageUp/PageDown`, `Ctrl+Shift+PageUp/PageDown`, and `Ctrl+Alt+A` before `egui` focus traversal or PTY forwarding when bound.
+  - Prefer direct single-chord shortcuts over `Prefix` chords when displaying shortcut hints in menus and context menus, and ensure `teatime config bindings` and Settings → Keyboard shortcuts display the updated defaults clearly.
+  - Preserve user overrides in `config.json` and `init.lua`, and keep `v1 → v2` migration and external importers (`tmux`/`ghostty`/`herd`) consistent.
+
+**Protocol / Doc Impact:** Client/config-only change; `teatimed` and `teatime-protocol` remain unchanged and presentation-free. Documented in [ADR 0013](docs/adr/0013-terminator-default-keybindings.md) and [configuration guide](docs/configuration.md).
+
+**Acceptance Criteria:**
+- Unit tests cover all new actions (`pane.resize`, `pane.focus_previous`, `pane.split` `auto`, `client.tab.move`), Terminator built-in binding resolution, no duplicate/conflicting built-in sequences, and preservation of user overrides and `Prefix` sequences.
+- GUI tests verify keyboard dispatch for split, focus, resize, zoom, close pane/window, and tab navigation without leaking bound strokes to the PTY.
+- All workspace checks (`cargo fmt`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, headless `--no-default-features`, and release build) pass cleanly.
 
 ---
 

@@ -50,11 +50,38 @@ teatime.remote { label = "Dev", host = "niels@dev.example.com" }
 
 Only the Teatime API is available globally. Use local variables and functions
 for reuse. The file watcher checks both files, including replacement and
-removal. `client.config.reload` (Ctrl+Shift+R by default) reloads immediately.
+removal. `client.config.reload` (`Ctrl+Shift+R` by default) reloads immediately.
 If a reload fails, the GUI reports the source location and continues using its
 last accepted preferences and live terminal attachments. Server scrollback
 limits are applied when the daemon starts. Open attachments keep their
 existing connection when the configured socket changes.
+
+## Default keybindings
+
+Teatime ships with GNOME Terminator-compatible single-chord defaults for
+split-screen, pane, tab, and window management alongside two-chord `Prefix`
+(`Ctrl+B` by default) bindings. Run `teatime config bindings` to inspect every
+active binding and its source.
+
+| Shortcut | Action | Behavior |
+| --- | --- | --- |
+| `Ctrl+Shift+O` | `pane.split` (`down`) | Split horizontally (top/bottom) |
+| `Ctrl+Shift+E` | `pane.split` (`right`) | Split vertically (left/right) |
+| `Ctrl+Shift+A` | `pane.split` (`auto`) | Split along the longer pane side |
+| `Alt+Left/Right/Up/Down` | `pane.focus` | Move focus to adjacent pane |
+| `Ctrl+Tab` / `Ctrl+Shift+N` | `pane.focus_next` | Focus next pane |
+| `Ctrl+Shift+Tab` / `Ctrl+Shift+P` | `pane.focus_previous` | Focus previous pane |
+| `Ctrl+Shift+Left/Right/Up/Down` | `pane.resize` | Move enclosing split divider |
+| `Ctrl+Shift+X` | `pane.zoom` | Toggle pane zoom/maximize |
+| `Ctrl+Shift+W` | `pane.close` | Detach active pane |
+| `Ctrl+Shift+T` | `client.tab.new` | Open new tab |
+| `Ctrl+PageDown` / `Ctrl+PageUp` | `client.tab.next` / `previous` | Switch tabs |
+| `Ctrl+Shift+PageDown` / `PageUp` | `client.tab.move` | Reorder active tab |
+| `Ctrl+Alt+A` | `client.tab.rename` | Rename active tab |
+| `Ctrl+Shift+I` / `Ctrl+Shift+Q` | `client.window.new` / `close` | Open or close window |
+| `Ctrl+Shift+C` / `Ctrl+Shift+V` | `clipboard.copy` / `paste` | Copy or paste |
+| `Ctrl+Shift+F` | `client.find.open` | Open search overlay |
+| `Ctrl+Shift+B` / `Ctrl+,` / `F11` | Sidebar / Settings / Fullscreen | Desktop controls |
 
 ## Import settings
 
