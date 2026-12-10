@@ -125,11 +125,6 @@ impl Client {
         Self::connect_with_timeout(target, ANSI_DISPLAY, IO_TIMEOUT).await
     }
 
-    #[cfg_attr(not(feature = "gui"), allow(dead_code))]
-    pub async fn connect_with(target: &Target, capabilities: u32) -> io::Result<Self> {
-        Self::connect_with_timeout(target, capabilities, IO_TIMEOUT).await
-    }
-
     pub async fn connect_with_timeout(
         target: &Target,
         capabilities: u32,
@@ -421,18 +416,21 @@ pub async fn request_shutdown(target: &Target, io_timeout: Duration) -> io::Resu
     Ok(())
 }
 
-#[cfg_attr(not(feature = "gui"), allow(dead_code))]
-pub async fn start_local(path: &Path, state: &Path, auto_start: bool) -> io::Result<()> {
-    start_local_with_timeout(path, state, auto_start, IO_TIMEOUT)
-        .await
-        .map(|_| ())
-}
-
 pub async fn start_local_with_timeout(
     path: &Path,
     state: &Path,
     auto_start: bool,
     io_timeout: Duration,
+) -> io::Result<StartOutcome> {
+    start_local_configured(path, state, auto_start, io_timeout, None).await
+}
+
+pub async fn start_local_configured(
+    path: &Path,
+    state: &Path,
+    auto_start: bool,
+    io_timeout: Duration,
+    scrollback: Option<u32>,
 ) -> io::Result<StartOutcome> {
     if available(path).await? {
         return Ok(StartOutcome::AlreadyRunning);
@@ -464,7 +462,11 @@ pub async fn start_local_with_timeout(
         .arg("server")
         .arg("run")
         .arg("--color")
-        .arg("never")
+        .arg("never");
+    if let Some(lines) = scrollback {
+        command.arg("--scrollback").arg(lines.to_string());
+    }
+    command
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(log);
