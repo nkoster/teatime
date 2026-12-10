@@ -1,11 +1,14 @@
-use std::{io, path::PathBuf, sync::Arc, time::Duration};
+use std::{io, path::PathBuf, process::Stdio, sync::Arc, time::Duration};
 
 use eframe::egui::{
     self, Color32, Event, FontId, Key, Modifiers, PointerButton, Pos2, Rect, Response, Sense,
-    Stroke, Ui, Vec2, pos2, vec2,
+    Stroke, Ui, Vec2, pos2, text::LayoutJob, vec2,
 };
 use teatime_protocol::{
-    ANSI_DISPLAY, ErrorCode, HISTORY, MAX_INPUT, MULTI_ATTACH, Message, Name, Size, invalid,
+    ANSI_DISPLAY, ErrorCode, HISTORY, HyperlinkSpan, MAX_COLS, MAX_HISTORY, MAX_INPUT, MAX_ROWS,
+    MAX_SCROLLBACK_SLICE, MULTI_ATTACH, Message, Name, PaneTarget, SCROLLBACK,
+    SEARCH_CASE_SENSITIVE, SEARCH_REGEX, SearchHit, Size, TERMINAL_META, invalid,
+    validate_hyperlink_uri,
 };
 use tokio::{
     runtime::Handle,
@@ -24,12 +27,23 @@ use crate::{
 
 const INPUT_QUEUE: usize = 32;
 const MAX_PASTE: usize = 64 * 1024;
+const SCROLL_WHEEL_LINES: u32 = 3;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SearchMatch {
-    pub row: u16,
+    /// Global line index: `0..total_scrollback` are scrollback rows,
+    /// `total_scrollback..` are live screen rows.
+    pub line: u32,
     pub col: u16,
     pub len: u16,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ServerSearchResults {
+    pub total_scrollback: u32,
+    pub screen_rows: u16,
+    pub truncated: bool,
+    pub hits: Vec<SearchHit>,
 }
 
 #[derive(Clone, Debug)]
@@ -44,6 +58,8 @@ pub enum Status {
 struct Display {
     status: Status,
     screen: Option<Arc<Screen>>,
+    title: String,
+    hyperlinks: Vec<HyperlinkSpan>,
 }
 
 #[derive(Clone)]
@@ -51,25 +67,235 @@ pub struct Connection {
     pub target: Target,
     pub local_state: PathBuf,
     pub auto_start: bool,
+    pub scrollback_lines: u32,
 }
 
 impl Connection {
     pub async fn prepare(&self) -> io::Result<()> {
         if let Target::Local(path) = &self.target {
-            client::start_local(path, &self.local_state, self.auto_start).await?;
+            client::start_local_configured(
+                path,
+                &self.local_state,
+                self.auto_start,
+                IO_TIMEOUT,
+                Some(self.scrollback_lines),
+            )
+            .await?;
         }
         Ok(())
     }
 
-    pub async fn history(&self, name: Name, lines: u16) -> io::Result<String> {
+    pub async fn history(&self, name: Name, lines: u32) -> io::Result<String> {
         self.prepare().await?;
-        let mut client = Client::connect_with(&self.target, ANSI_DISPLAY | HISTORY).await?;
-        client.send(Message::History { name, lines }).await?;
-        match client.receive().await? {
-            Message::HistoryText(text) => Ok(text),
-            _ => Err(invalid("unexpected scrollback response")),
+        let mut client = Client::connect_negotiated(
+            &self.target,
+            ANSI_DISPLAY,
+            SCROLLBACK | HISTORY,
+            IO_TIMEOUT,
+        )
+        .await?;
+        if client.supports(SCROLLBACK) {
+            let limit = u16::try_from(lines.min(u32::from(MAX_SCROLLBACK_SLICE))).unwrap_or(1);
+            client
+                .send(Message::ScrollbackQuery {
+                    target: PaneTarget::Session(name),
+                    offset: 0,
+                    limit: limit.max(1),
+                })
+                .await?;
+            match client.receive().await? {
+                Message::ScrollbackSlice { rows, .. } => {
+                    let mut out = String::new();
+                    for row in rows {
+                        out.push_str(&crate::strip_sgr(&row));
+                        out.push('\n');
+                    }
+                    Ok(out)
+                }
+                _ => Err(invalid("unexpected scrollback response")),
+            }
+        } else if client.supports(HISTORY) {
+            let limit = u16::try_from(lines.min(u32::from(MAX_HISTORY)))
+                .unwrap_or(MAX_HISTORY)
+                .max(1);
+            client.send(Message::History { name, lines: limit }).await?;
+            match client.receive().await? {
+                Message::HistoryText(text) => Ok(text),
+                _ => Err(invalid("unexpected scrollback response")),
+            }
+        } else {
+            Err(invalid("daemon does not support scrollback retrieval"))
         }
     }
+
+    pub async fn scrollback_slice(
+        &self,
+        name: Name,
+        offset: u32,
+        limit: u16,
+    ) -> io::Result<(u32, u32, Vec<String>)> {
+        self.prepare().await?;
+        let mut client =
+            Client::connect_with_timeout(&self.target, ANSI_DISPLAY | SCROLLBACK, IO_TIMEOUT)
+                .await?;
+        client
+            .send(Message::ScrollbackQuery {
+                target: PaneTarget::Session(name),
+                offset,
+                limit: limit.clamp(1, MAX_SCROLLBACK_SLICE),
+            })
+            .await?;
+        match client.receive().await? {
+            Message::ScrollbackSlice {
+                total_lines,
+                offset,
+                rows,
+            } => Ok((total_lines, offset, rows)),
+            _ => Err(invalid("unexpected scrollback slice response")),
+        }
+    }
+
+    pub async fn search(
+        &self,
+        name: Name,
+        query: String,
+        case_sensitive: bool,
+        regex: bool,
+        max_matches: u16,
+    ) -> io::Result<ServerSearchResults> {
+        self.prepare().await?;
+        let mut client =
+            Client::connect_with_timeout(&self.target, ANSI_DISPLAY | SCROLLBACK, IO_TIMEOUT)
+                .await?;
+        let mut flags = 0u8;
+        if case_sensitive {
+            flags |= SEARCH_CASE_SENSITIVE;
+        }
+        if regex {
+            flags |= SEARCH_REGEX;
+        }
+        client
+            .send(Message::SearchQuery {
+                target: PaneTarget::Session(name),
+                query,
+                flags,
+                max_matches,
+            })
+            .await?;
+        match client.receive().await? {
+            Message::SearchResults {
+                total_scrollback,
+                screen_rows,
+                truncated,
+                hits,
+            } => Ok(ServerSearchResults {
+                total_scrollback,
+                screen_rows,
+                truncated,
+                hits,
+            }),
+            _ => Err(invalid("unexpected search results response")),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct StyledCell {
+    contents: String,
+    fg: Color,
+    bg: Color,
+    bold: bool,
+    dim: bool,
+    italic: bool,
+    underline: bool,
+    inverse: bool,
+    wide: bool,
+    wide_continuation: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+struct RenderedRow {
+    cells: Vec<StyledCell>,
+}
+
+impl RenderedRow {
+    fn from_basic_ansi(ansi: &str, cols: u16, parser: &mut vt100::Parser) -> Self {
+        let cols_nz = std::num::NonZeroU16::new(cols.max(1)).unwrap_or(Size::DEFAULT.cols());
+        if parser.screen().size().1 != cols_nz {
+            *parser = vt100::Parser::new(std::num::NonZeroU16::new(1).unwrap(), cols_nz, 0);
+        }
+        parser.process(b"\x1b[0m\x1b[2J\x1b[H");
+        parser.process(ansi.as_bytes());
+        let screen = parser.screen();
+        let mut cells = Vec::with_capacity(usize::from(cols));
+        for col in 0..cols {
+            if let Some(cell) = screen.cell(0, col) {
+                cells.push(StyledCell {
+                    contents: cell.contents().to_owned(),
+                    fg: cell.fgcolor(),
+                    bg: cell.bgcolor(),
+                    bold: cell.bold(),
+                    dim: cell.dim(),
+                    italic: cell.italic(),
+                    underline: cell.underline(),
+                    inverse: cell.inverse(),
+                    wide: cell.is_wide(),
+                    wide_continuation: cell.is_wide_continuation(),
+                });
+            }
+        }
+        Self { cells }
+    }
+
+    fn plain_text_range(&self, start_col: u16, end_col_excl: u16) -> String {
+        let mut out = String::new();
+        let end = usize::from(end_col_excl).min(self.cells.len());
+        let start = usize::from(start_col).min(end);
+        for cell in &self.cells[start..end] {
+            if cell.wide_continuation {
+                continue;
+            }
+            if cell.contents.is_empty() {
+                out.push(' ');
+            } else {
+                out.push_str(&cell.contents);
+            }
+        }
+        out.trim_end().to_owned()
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+struct ScrollbackCache {
+    total_lines: u32,
+    /// Global line index of `rows[0]`.
+    start_line: u32,
+    rows: Vec<Arc<RenderedRow>>,
+    cols: u16,
+    supported: bool,
+}
+
+impl ScrollbackCache {
+    fn get_global(&self, global_line: u32) -> Option<&RenderedRow> {
+        let idx = global_line.checked_sub(self.start_line)? as usize;
+        self.rows.get(idx).map(Arc::as_ref)
+    }
+
+    fn covers(&self, start_line: u32, end_line: u32, cols: u16) -> bool {
+        if self.cols != cols {
+            return false;
+        }
+        let cached_end = self.start_line.saturating_add(self.rows.len() as u32);
+        start_line >= self.start_line && end_line <= cached_end
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ScrollRequest {
+    offset: u32,
+    limit: u16,
+    cols: u16,
+    serial: u64,
 }
 
 pub struct Terminal {
@@ -77,6 +303,11 @@ pub struct Terminal {
     size: watch::Sender<Size>,
     input: mpsc::Sender<Vec<u8>>,
     worker: JoinHandle<()>,
+    scroll_worker: JoinHandle<()>,
+    scroll_req: watch::Sender<Option<ScrollRequest>>,
+    scroll_cache: watch::Receiver<Arc<ScrollbackCache>>,
+    scroll_offset: u32,
+    scroll_serial: u64,
     focus_pending: bool,
     selection: Option<((u16, u16), (u16, u16))>,
     paste: Option<Paste>,
@@ -143,31 +374,60 @@ impl Terminal {
         let (display_tx, display) = watch::channel(Display {
             status: Status::Connecting,
             screen: None,
+            title: String::new(),
+            hyperlinks: Vec::new(),
         });
         let (size, sizes) = watch::channel(Size::DEFAULT);
         let (input, inbox) = mpsc::channel(INPUT_QUEUE);
-        let session = session.clone();
-        let ctx = ctx.clone();
+        let (scroll_req, scroll_rx) = watch::channel(None);
+        let (scroll_tx, scroll_cache) = watch::channel(Arc::new(ScrollbackCache {
+            supported: true,
+            ..ScrollbackCache::default()
+        }));
+
+        let session_attach = session.clone();
+        let conn_attach = connection.clone();
+        let ctx_attach = ctx.clone();
         let worker = runtime.spawn(async move {
             let updates = Updates {
                 display: &display_tx,
-                ctx: &ctx,
+                ctx: &ctx_attach,
                 viewport,
             };
-            let result = drive(connection, &session, create, sizes, inbox, &updates).await;
+            let result = drive(conn_attach, &session_attach, create, sizes, inbox, &updates).await;
             display_tx.send_modify(|display| {
                 display.status = match result {
                     Ok(status) => Status::Exited(status),
                     Err(error) => Status::Failed(error.to_string()),
                 };
             });
-            ctx.request_repaint_of(viewport);
+            ctx_attach.request_repaint_of(viewport);
         });
+
+        let session_scroll = session.clone();
+        let ctx_scroll = ctx.clone();
+        let scroll_worker = runtime.spawn(async move {
+            drive_scrollback(
+                connection,
+                session_scroll,
+                scroll_rx,
+                scroll_tx,
+                ctx_scroll,
+                viewport,
+            )
+            .await;
+        });
+
         Self {
             display,
             size,
             input,
             worker,
+            scroll_worker,
+            scroll_req,
+            scroll_cache,
+            scroll_offset: 0,
+            scroll_serial: 0,
             focus_pending: true,
             selection: None,
             paste: None,
@@ -181,13 +441,20 @@ impl Terminal {
         self.display.borrow().status.clone()
     }
 
+    pub fn title(&self) -> Option<String> {
+        let title = &self.display.borrow().title;
+        (!title.is_empty()).then(|| title.clone())
+    }
+
     pub fn send_raw(&mut self, bytes: Vec<u8>) {
+        self.scroll_offset = 0;
         self.send(bytes);
     }
 
     pub fn trigger_copy(&self, ui: &Ui) {
         if let Some(screen) = &self.display.borrow().screen {
-            self.copy(ui, screen);
+            let cache = self.scroll_cache.borrow().clone();
+            self.copy(ui, screen, &cache);
         }
     }
 
@@ -202,6 +469,27 @@ impl Terminal {
         }
     }
 
+    pub fn scroll_to_line(&mut self, global_line: u32, total_scrollback: u32) {
+        let guard = self.display.borrow();
+        let rows = guard
+            .screen
+            .as_ref()
+            .map_or(24u32, |s| u32::from(s.size().0.get()));
+        let cols = guard.screen.as_ref().map_or(80u16, |s| s.size().1.get());
+        drop(guard);
+
+        if global_line >= total_scrollback {
+            self.scroll_offset = 0;
+            return;
+        }
+        let dist_above_live = total_scrollback.saturating_sub(global_line);
+        let desired = dist_above_live
+            .saturating_add(rows / 2)
+            .min(total_scrollback);
+        self.scroll_offset = desired;
+        self.request_scrollback_window(desired, rows as u16, cols);
+    }
+
     pub fn search_matches(&self, query: &str) -> Vec<SearchMatch> {
         if query.is_empty() {
             return Vec::new();
@@ -210,6 +498,7 @@ impl Terminal {
         let Some(screen) = &guard.screen else {
             return Vec::new();
         };
+        let total_scrollback = self.scroll_cache.borrow().total_lines;
         let (rows, cols) = screen.size();
         let needle: Vec<char> = query.to_lowercase().chars().collect();
         if needle.is_empty() {
@@ -242,7 +531,7 @@ impl Terminal {
                     let start_col = row_chars[idx].0;
                     let end_col = row_chars[idx + needle.len() - 1].0;
                     matches.push(SearchMatch {
-                        row,
+                        line: total_scrollback.saturating_add(u32::from(row)),
                         col: start_col,
                         len: end_col.saturating_sub(start_col) + 1,
                     });
@@ -264,6 +553,42 @@ impl Terminal {
             .screen
             .as_ref()
             .is_some_and(|s| s.mouse_protocol_mode() != MouseProtocolMode::None)
+    }
+
+    fn request_scrollback_window(&mut self, offset: u32, rows: u16, cols: u16) {
+        let rows_u32 = u32::from(rows).max(1);
+        let limit = (rows.saturating_mul(4)).clamp(128, MAX_SCROLLBACK_SLICE);
+        let query_offset = offset.saturating_sub(rows_u32.saturating_mul(2));
+        self.scroll_serial = self.scroll_serial.wrapping_add(1);
+        let _ = self.scroll_req.send(Some(ScrollRequest {
+            offset: query_offset,
+            limit,
+            cols,
+            serial: self.scroll_serial,
+        }));
+    }
+
+    fn ensure_scrollback_cached(&mut self, rows: u16, cols: u16, cache: &ScrollbackCache) {
+        if self.scroll_offset == 0 || !cache.supported {
+            return;
+        }
+        if cache.total_lines > 0 && self.scroll_offset > cache.total_lines {
+            self.scroll_offset = cache.total_lines;
+        }
+        let visible_sb = self.scroll_offset.min(u32::from(rows));
+        let start_line = cache.total_lines.saturating_sub(self.scroll_offset);
+        let end_line = start_line.saturating_add(visible_sb);
+        if cache.total_lines == 0 || !cache.covers(start_line, end_line, cols) {
+            let pending = *self.scroll_req.borrow();
+            let already_requested = pending.is_some_and(|req| {
+                req.cols == cols
+                    && req.offset <= self.scroll_offset
+                    && self.scroll_offset <= req.offset.saturating_add(u32::from(req.limit))
+            });
+            if !already_requested {
+                self.request_scrollback_window(self.scroll_offset, rows, cols);
+            }
+        }
     }
 
     pub fn show(&mut self, ui: &mut Ui, region: Rect, style: &Presentation<'_>) -> Response {
@@ -302,8 +627,12 @@ impl Terminal {
         let cell = vec2(width, height);
         let grid = region.shrink(12.0);
         let desired = Size::new(
-            (grid.height() / height).floor().clamp(1.0, 120.0) as u16,
-            (grid.width() / width).floor().clamp(1.0, 300.0) as u16,
+            (grid.height() / height)
+                .floor()
+                .clamp(1.0, f32::from(MAX_ROWS)) as u16,
+            (grid.width() / width)
+                .floor()
+                .clamp(1.0, f32::from(MAX_COLS)) as u16,
         )
         .unwrap_or(Size::DEFAULT);
         self.size.send_if_modified(|previous| {
@@ -315,6 +644,13 @@ impl Terminal {
             }
         });
         let (rows, cols) = screen.size();
+        let cache = self.scroll_cache.borrow().clone();
+
+        if screen.alternate_screen() {
+            self.scroll_offset = 0;
+        } else if self.scroll_offset > 0 && cache.total_lines > 0 {
+            self.scroll_offset = self.scroll_offset.min(cache.total_lines);
+        }
 
         if response.clicked()
             || response.drag_started()
@@ -324,127 +660,194 @@ impl Terminal {
             response.request_focus();
             self.focus_pending = false;
         }
+
+        let hover_link = if self.scroll_offset == 0 && response.hovered() {
+            ui.input(|i| i.pointer.hover_pos()).and_then(|pos| {
+                if !grid.contains(pos) {
+                    return None;
+                }
+                let r = ((pos.y - grid.top()) / cell.y)
+                    .floor()
+                    .clamp(0.0, f32::from(rows.get() - 1)) as u16;
+                let c = ((pos.x - grid.left()) / cell.x)
+                    .floor()
+                    .clamp(0.0, f32::from(cols.get() - 1)) as u16;
+                display
+                    .hyperlinks
+                    .iter()
+                    .find(|link| link.row == r && c >= link.start_col && c < link.end_col)
+                    .cloned()
+            })
+        } else {
+            None
+        };
+
         if response.hovered() {
-            ui.ctx().set_cursor_icon(egui::CursorIcon::Text);
+            let ctrl = ui.input(|i| i.modifiers.ctrl || i.modifiers.mac_cmd);
+            if hover_link.is_some() && ctrl {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            } else {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::Text);
+            }
         }
+
+        if let Some(link) = &hover_link {
+            let ctrl_click =
+                response.clicked() && ui.input(|i| i.modifiers.ctrl || i.modifiers.mac_cmd);
+            if ctrl_click {
+                open_hyperlink(&link.uri);
+            }
+            egui::Tooltip::always_open(
+                ui.ctx().clone(),
+                ui.layer_id(),
+                response.id.with("osc8-link"),
+                egui::PopupAnchor::Pointer,
+            )
+            .show(|ui| {
+                ui.label(format!("Ctrl+Click to open: {}", link.uri));
+            });
+        }
+
         if matches!(display.status, Status::Attached) {
-            self.interact(ui, &response, screen, grid, cell, style);
+            self.interact(ui, &response, screen, &cache, grid, cell, style);
         }
-        for row in 0..rows.get() {
-            for col in 0..cols.get() {
-                let Some(content) = screen.cell(row, col) else {
-                    continue;
-                };
-                if content.is_wide_continuation() {
-                    continue;
-                }
-                let rect = cell_rect(grid.min, cell, row, col, content.is_wide());
-                if !rect.intersects(region) {
-                    continue;
-                }
-                let selected = self
-                    .range()
-                    .is_some_and(|(first, last)| (first..=last).contains(&(row, col)));
-                let search_hit = style.search.and_then(|(matches, active_idx)| {
-                    matches.iter().enumerate().find_map(|(i, hit)| {
-                        (hit.row == row && col >= hit.col && col < hit.col.saturating_add(hit.len))
-                            .then_some(i == active_idx)
-                    })
-                });
-                let mut fg = terminal_color(content.fgcolor(), theme.foreground, theme);
-                let mut bg = terminal_color(content.bgcolor(), theme.background, theme);
-                if content.inverse() {
-                    std::mem::swap(&mut fg, &mut bg);
-                }
-                if let Some(is_current) = search_hit {
-                    bg = if is_current {
-                        rgb(theme.palette[3])
-                    } else {
-                        rgb(theme.palette[3]).gamma_multiply(0.45)
-                    };
-                    if is_current {
-                        fg = rgb(theme.background);
-                    }
-                }
-                if selected {
-                    bg = rgb(theme.selection);
-                }
-                if selected
-                    || search_hit.is_some()
-                    || content.inverse()
-                    || content.bgcolor() != Color::Default
-                {
-                    painter.rect_filled(rect, 0, bg);
-                }
-                if content.dim() {
-                    fg = fg.gamma_multiply(0.65);
-                }
-                if content.has_contents() {
-                    let text = painter.layout_no_wrap(content.contents().into(), font.clone(), fg);
-                    let top = rect.top() + ((height - text.size().y) / 2.0).max(0.0);
-                    painter.galley(pos2(rect.left(), top), text.clone(), fg);
-                    if content.bold() {
-                        painter.galley(pos2(rect.left() + 0.45, top), text, fg);
-                    }
-                    if content.underline() {
-                        painter.hline(
-                            rect.x_range(),
-                            rect.bottom() - 2.0,
-                            Stroke::new(1.0_f32, fg),
-                        );
-                    }
-                }
+        self.ensure_scrollback_cached(rows.get(), cols.get(), &cache);
+
+        let total_sb = style.search_total_scrollback.unwrap_or(cache.total_lines);
+        let selection = self.range();
+        let scroll_offset = self.scroll_offset;
+
+        for vrow in 0..rows.get() {
+            let row_rect = Rect::from_min_size(
+                grid.min + vec2(0.0, f32::from(vrow) * cell.y),
+                vec2(f32::from(cols.get()) * cell.x, cell.y),
+            );
+            if !row_rect.intersects(region) {
+                continue;
             }
+            let global_line = total_sb
+                .saturating_sub(scroll_offset)
+                .saturating_add(u32::from(vrow));
+            let row_source = if u32::from(vrow) < scroll_offset {
+                let sb_line = cache
+                    .total_lines
+                    .saturating_sub(scroll_offset)
+                    .saturating_add(u32::from(vrow));
+                RowSource::Scrollback(cache.get_global(sb_line))
+            } else {
+                let live_row = (u32::from(vrow) - scroll_offset) as u16;
+                RowSource::Live(screen, live_row)
+            };
+
+            let row_links: &[HyperlinkSpan] = if scroll_offset == 0 {
+                &display.hyperlinks
+            } else {
+                &[]
+            };
+            let row_ctx = RowRenderContext {
+                vrow,
+                global_line,
+                theme,
+                selection,
+                search: style.search,
+                row_links,
+                hover_link: hover_link.as_ref(),
+            };
+            render_row_batched(
+                &painter,
+                grid.min,
+                cell,
+                cols.get(),
+                &row_source,
+                &row_ctx,
+                &font,
+                height,
+            );
         }
+
         if matches!(display.status, Status::Attached) && !screen.hide_cursor() {
-            let focused = response.has_focus() && ui.input(|input| input.focused);
-            let visible = !focused
-                || !style.config.terminal.cursor_blink
-                || ui.input(|input| ((input.time * 2.0) as u64).is_multiple_of(2));
-            if focused && style.config.terminal.cursor_blink {
-                ui.ctx().request_repaint_after(Duration::from_millis(240));
-            }
-            if visible {
-                let (row, col) = screen.cursor_position();
-                let rect = cell_rect(grid.min, cell, row, col, false);
-                let color = rgb(theme.cursor);
-                match (style.config.terminal.cursor, focused) {
-                    (_, false) => {
-                        painter.rect_stroke(
-                            rect,
-                            0,
-                            Stroke::new(1.0_f32, color),
-                            egui::StrokeKind::Inside,
-                        );
-                    }
-                    (config::Cursor::Beam, true) => {
-                        painter.vline(rect.left(), rect.y_range(), Stroke::new(2.0_f32, color));
-                    }
-                    (config::Cursor::Underline, true) => {
-                        painter.hline(
-                            rect.x_range(),
-                            rect.bottom() - 1.0,
-                            Stroke::new(2.0_f32, color),
-                        );
-                    }
-                    (config::Cursor::Block, true) => {
-                        painter.rect_filled(rect, 0, color);
-                        if let Some(content) = screen
-                            .cell(row, col)
-                            .filter(|content| content.has_contents())
-                        {
-                            painter.text(
-                                rect.left_center(),
-                                egui::Align2::LEFT_CENTER,
-                                content.contents(),
-                                font,
-                                rgb(theme.background),
+            let (cur_row, cur_col) = screen.cursor_position();
+            let shifted_row = u32::from(cur_row).saturating_add(scroll_offset);
+            if shifted_row < u32::from(rows.get()) {
+                let draw_row = shifted_row as u16;
+                let focused = response.has_focus() && ui.input(|input| input.focused);
+                let visible = !focused
+                    || !style.config.terminal.cursor_blink
+                    || ui.input(|input| ((input.time * 2.0) as u64).is_multiple_of(2));
+                if focused && style.config.terminal.cursor_blink {
+                    ui.ctx().request_repaint_after(Duration::from_millis(240));
+                }
+                if visible {
+                    let rect = cell_rect(grid.min, cell, draw_row, cur_col, false);
+                    let color = rgb(theme.cursor);
+                    match (style.config.terminal.cursor, focused) {
+                        (_, false) => {
+                            painter.rect_stroke(
+                                rect,
+                                0,
+                                Stroke::new(1.0_f32, color),
+                                egui::StrokeKind::Inside,
                             );
+                        }
+                        (config::Cursor::Beam, true) => {
+                            painter.vline(rect.left(), rect.y_range(), Stroke::new(2.0_f32, color));
+                        }
+                        (config::Cursor::Underline, true) => {
+                            painter.hline(
+                                rect.x_range(),
+                                rect.bottom() - 1.0,
+                                Stroke::new(2.0_f32, color),
+                            );
+                        }
+                        (config::Cursor::Block, true) => {
+                            painter.rect_filled(rect, 0, color);
+                            if let Some(content) = screen
+                                .cell(cur_row, cur_col)
+                                .filter(|content| content.has_contents())
+                            {
+                                painter.text(
+                                    rect.left_center(),
+                                    egui::Align2::LEFT_CENTER,
+                                    content.contents(),
+                                    font,
+                                    rgb(theme.background),
+                                );
+                            }
                         }
                     }
                 }
             }
         }
+
+        if scroll_offset > 0 {
+            let pill_text = if cache.total_lines > 0 {
+                format!("↑ {scroll_offset}/{} · Live", cache.total_lines)
+            } else {
+                format!("↑ {scroll_offset} · Live")
+            };
+            let pill_pos = region.right_top() + vec2(-10.0, 10.0);
+            let galley = painter.layout_no_wrap(
+                pill_text,
+                FontId::proportional(11.5),
+                rgb(theme.background),
+            );
+            let pill_size = galley.size() + vec2(14.0, 6.0);
+            let pill_rect =
+                Rect::from_min_size(pos2(pill_pos.x - pill_size.x, pill_pos.y), pill_size);
+            painter.rect_filled(pill_rect, 6, rgb(theme.cursor));
+            painter.galley(
+                pill_rect.min + vec2(7.0, 3.0),
+                galley,
+                rgb(theme.background),
+            );
+            if ui
+                .interact(pill_rect, response.id.with("jump-live"), Sense::click())
+                .clicked()
+            {
+                self.scroll_offset = 0;
+            }
+        }
+
         if let Some(number) = style.pane_number {
             let badge = Rect::from_center_size(region.center(), vec2(52., 52.));
             painter.rect_filled(badge, 10, rgb(theme.cursor));
@@ -489,18 +892,20 @@ impl Terminal {
         response
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn interact(
         &mut self,
         ui: &mut Ui,
         response: &Response,
         screen: &Screen,
+        cache: &ScrollbackCache,
         grid: Rect,
         cell: Vec2,
         style: &Presentation<'_>,
     ) {
         let config = style.config;
+        let (rows, cols) = screen.size();
         let position = |pointer: Pos2| {
-            let (rows, cols) = screen.size();
             (
                 ((pointer.y - grid.top()) / cell.y)
                     .floor()
@@ -529,10 +934,16 @@ impl Terminal {
             }
         }
         if response.drag_stopped() && config.terminal.copy_on_select && (!tracking || shift) {
-            self.copy(ui, screen);
+            self.copy(ui, screen, cache);
         }
         let focused = response.has_focus() && self.paste.is_none() && style.accept_input;
         let mut alt_text = false;
+        let max_scroll = if cache.total_lines > 0 {
+            cache.total_lines
+        } else {
+            config.terminal.scrollback_lines
+        };
+
         for event in events {
             match event {
                 Event::PointerButton {
@@ -540,7 +951,11 @@ impl Terminal {
                     button,
                     pressed,
                     modifiers,
-                } if tracking && !modifiers.shift && grid.contains(pos) => {
+                } if tracking
+                    && !modifiers.shift
+                    && self.scroll_offset == 0
+                    && grid.contains(pos) =>
+                {
                     let code = match button {
                         PointerButton::Primary => 0,
                         PointerButton::Middle => 1,
@@ -551,7 +966,9 @@ impl Terminal {
                         self.send(mouse_bytes(screen, code, position(pos), pressed, modifiers));
                     }
                 }
-                Event::PointerMoved(pos) if tracking && !shift && grid.contains(pos) => {
+                Event::PointerMoved(pos)
+                    if tracking && !shift && self.scroll_offset == 0 && grid.contains(pos) =>
+                {
                     let (held, modifiers) =
                         ui.input(|input| (input.pointer.any_down(), input.modifiers));
                     let mode = screen.mouse_protocol_mode();
@@ -572,25 +989,42 @@ impl Terminal {
                 }
                 Event::MouseWheel {
                     delta, modifiers, ..
-                } if tracking && !modifiers.shift && response.hovered() && delta.y != 0.0 => {
-                    if let Some(pos) = ui.input(|input| input.pointer.hover_pos()) {
-                        self.send(mouse_bytes(
-                            screen,
-                            if delta.y > 0.0 { 64 } else { 65 },
-                            position(pos),
-                            true,
-                            modifiers,
-                        ));
+                } if response.hovered() && delta.y != 0.0 => {
+                    if tracking && !modifiers.shift && self.scroll_offset == 0 {
+                        if let Some(pos) = ui.input(|input| input.pointer.hover_pos()) {
+                            self.send(mouse_bytes(
+                                screen,
+                                if delta.y > 0.0 { 64 } else { 65 },
+                                position(pos),
+                                true,
+                                modifiers,
+                            ));
+                        }
+                    } else if !screen.alternate_screen() && cache.supported {
+                        let lines = ((delta.y.abs() / 24.0).ceil() as u32)
+                            .saturating_mul(SCROLL_WHEEL_LINES)
+                            .max(1);
+                        if delta.y > 0.0 {
+                            self.scroll_offset =
+                                self.scroll_offset.saturating_add(lines).min(max_scroll);
+                        } else {
+                            self.scroll_offset = self.scroll_offset.saturating_sub(lines);
+                        }
                     }
                 }
                 Event::Text(text) if focused => {
+                    self.scroll_offset = 0;
                     let mut bytes = if alt_text { vec![0x1b] } else { Vec::new() };
                     bytes.extend(text.into_bytes());
                     self.send(bytes);
                     alt_text = false;
                 }
-                Event::Ime(egui::ImeEvent::Commit(text)) if focused => self.send(text.into_bytes()),
+                Event::Ime(egui::ImeEvent::Commit(text)) if focused => {
+                    self.scroll_offset = 0;
+                    self.send(text.into_bytes());
+                }
                 Event::Paste(text) if focused => {
+                    self.scroll_offset = 0;
                     let after = self
                         .clipboard
                         .take()
@@ -604,18 +1038,45 @@ impl Terminal {
                         self.finish_paste(screen, Paste { text, after });
                     }
                 }
-                Event::Copy if focused => self.copy(ui, screen),
+                Event::Copy if focused => self.copy(ui, screen, cache),
                 Event::Key {
                     key,
                     pressed: true,
                     modifiers,
                     ..
                 } if focused => {
+                    if modifiers.shift
+                        && !modifiers.ctrl
+                        && !modifiers.alt
+                        && !screen.alternate_screen()
+                        && cache.supported
+                        && matches!(key, Key::PageUp | Key::PageDown | Key::Home | Key::End)
+                    {
+                        let page = u32::from(rows.get().saturating_sub(1)).max(1);
+                        match key {
+                            Key::PageUp => {
+                                self.scroll_offset =
+                                    self.scroll_offset.saturating_add(page).min(max_scroll);
+                            }
+                            Key::PageDown => {
+                                self.scroll_offset = self.scroll_offset.saturating_sub(page);
+                            }
+                            Key::Home => {
+                                self.scroll_offset = max_scroll;
+                            }
+                            Key::End => {
+                                self.scroll_offset = 0;
+                            }
+                            _ => {}
+                        }
+                        continue;
+                    }
                     if key == Key::Copy {
-                        self.copy(ui, screen);
+                        self.copy(ui, screen, cache);
                     } else if key == Key::Paste {
                         self.trigger_paste(ui);
                     } else if let Some(bytes) = key_bytes(screen, key, modifiers) {
+                        self.scroll_offset = 0;
                         self.send(bytes);
                     } else {
                         alt_text = modifiers.alt && !modifiers.ctrl && !modifiers.command;
@@ -663,17 +1124,43 @@ impl Terminal {
             .map(|(anchor, end)| (anchor.min(end), anchor.max(end)))
     }
 
-    fn copy(&self, ui: &Ui, screen: &Screen) {
-        if let Some(((r1, c1), (r2, c2))) = self.range() {
+    fn copy(&self, ui: &Ui, screen: &Screen, cache: &ScrollbackCache) {
+        let Some(((r1, c1), (r2, c2))) = self.range() else {
+            return;
+        };
+        if self.scroll_offset == 0 {
             ui.ctx()
                 .copy_text(screen.contents_between(r1, c1, r2, c2 + 1));
+            return;
         }
+        let cols = screen.size().1.get();
+        let mut lines = Vec::new();
+        for vrow in r1..=r2 {
+            let start_col = if vrow == r1 { c1 } else { 0 };
+            let end_col_excl = if vrow == r2 { c2 + 1 } else { cols };
+            if u32::from(vrow) < self.scroll_offset {
+                let sb_line = cache
+                    .total_lines
+                    .saturating_sub(self.scroll_offset)
+                    .saturating_add(u32::from(vrow));
+                let text = cache
+                    .get_global(sb_line)
+                    .map(|row| row.plain_text_range(start_col, end_col_excl))
+                    .unwrap_or_default();
+                lines.push(text);
+            } else {
+                let live_row = (u32::from(vrow) - self.scroll_offset) as u16;
+                lines.push(screen.contents_between(live_row, start_col, live_row, end_col_excl));
+            }
+        }
+        ui.ctx().copy_text(lines.join("\n"));
     }
 }
 
 impl Drop for Terminal {
     fn drop(&mut self) {
         self.worker.abort();
+        self.scroll_worker.abort();
     }
 }
 
@@ -685,6 +1172,350 @@ pub struct Presentation<'a> {
     pub accept_input: bool,
     pub pane_number: Option<usize>,
     pub search: Option<(&'a [SearchMatch], usize)>,
+    pub search_total_scrollback: Option<u32>,
+}
+
+enum RowSource<'a> {
+    Live(&'a Screen, u16),
+    Scrollback(Option<&'a RenderedRow>),
+}
+
+#[derive(Clone, Copy)]
+struct ResolvedCell<'a> {
+    contents: &'a str,
+    fg: Color32,
+    bg: Option<Color32>,
+    bold: bool,
+    italic: bool,
+    underline: bool,
+    wide: bool,
+    wide_continuation: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct BgRun {
+    start_col: u16,
+    end_col: u16,
+    color: Color32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct TextRun {
+    start_col: u16,
+    text: String,
+    fg: Color32,
+    bold: bool,
+    italic: bool,
+    underline: bool,
+}
+
+struct RowRenderContext<'a> {
+    vrow: u16,
+    global_line: u32,
+    theme: &'a Theme,
+    selection: Option<((u16, u16), (u16, u16))>,
+    search: Option<(&'a [SearchMatch], usize)>,
+    row_links: &'a [HyperlinkSpan],
+    hover_link: Option<&'a HyperlinkSpan>,
+}
+
+fn resolve_cell<'a>(
+    source: &'a RowSource<'a>,
+    col: u16,
+    ctx: &RowRenderContext<'_>,
+) -> Option<ResolvedCell<'a>> {
+    let RowRenderContext {
+        vrow,
+        global_line,
+        theme,
+        selection,
+        search,
+        row_links,
+        hover_link,
+    } = *ctx;
+    let (contents, fg_raw, bg_raw, bold, dim, italic, mut underline, inverse, wide, wide_cont) =
+        match source {
+            RowSource::Live(screen, row) => {
+                let c = screen.cell(*row, col)?;
+                (
+                    c.contents(),
+                    c.fgcolor(),
+                    c.bgcolor(),
+                    c.bold(),
+                    c.dim(),
+                    c.italic(),
+                    c.underline(),
+                    c.inverse(),
+                    c.is_wide(),
+                    c.is_wide_continuation(),
+                )
+            }
+            RowSource::Scrollback(Some(row)) => {
+                let c = row.cells.get(usize::from(col))?;
+                (
+                    c.contents.as_str(),
+                    c.fg,
+                    c.bg,
+                    c.bold,
+                    c.dim,
+                    c.italic,
+                    c.underline,
+                    c.inverse,
+                    c.wide,
+                    c.wide_continuation,
+                )
+            }
+            RowSource::Scrollback(None) => return None,
+        };
+
+    let selected = selection.is_some_and(|(first, last)| (first..=last).contains(&(vrow, col)));
+    let search_hit = search.and_then(|(matches, active_idx)| {
+        matches.iter().enumerate().find_map(|(i, hit)| {
+            (hit.line == global_line && col >= hit.col && col < hit.col.saturating_add(hit.len))
+                .then_some(i == active_idx)
+        })
+    });
+
+    let mut fg = terminal_color(fg_raw, theme.foreground, theme);
+    let mut bg_color = terminal_color(bg_raw, theme.background, theme);
+    if inverse {
+        std::mem::swap(&mut fg, &mut bg_color);
+    }
+    if let Some(is_current) = search_hit {
+        bg_color = if is_current {
+            rgb(theme.palette[3])
+        } else {
+            rgb(theme.palette[3]).gamma_multiply(0.45)
+        };
+        if is_current {
+            fg = rgb(theme.background);
+        }
+    }
+    if selected {
+        bg_color = rgb(theme.selection);
+    }
+    if dim {
+        fg = fg.gamma_multiply(0.65);
+    }
+    if hover_link
+        .is_some_and(|link| link.row == vrow && col >= link.start_col && col < link.end_col)
+        || row_links
+            .iter()
+            .any(|link| link.row == vrow && col >= link.start_col && col < link.end_col)
+    {
+        underline = true;
+    }
+
+    let bg = (selected || search_hit.is_some() || inverse || bg_raw != Color::Default)
+        .then_some(bg_color);
+
+    Some(ResolvedCell {
+        contents,
+        fg,
+        bg,
+        bold,
+        italic,
+        underline,
+        wide,
+        wide_continuation: wide_cont,
+    })
+}
+
+fn build_row_runs<'a>(cells: &[Option<ResolvedCell<'a>>]) -> (Vec<BgRun>, Vec<TextRun>) {
+    let mut bg_runs: Vec<BgRun> = Vec::new();
+    let mut text_runs: Vec<TextRun> = Vec::new();
+
+    for (idx, cell) in cells.iter().enumerate() {
+        let col = idx as u16;
+        let Some(cell) = cell else {
+            continue;
+        };
+        if cell.wide_continuation {
+            continue;
+        }
+        let span_end = col.saturating_add(if cell.wide { 2 } else { 1 });
+        if let Some(bg) = cell.bg {
+            if let Some(last) = bg_runs.last_mut()
+                && last.color == bg
+                && last.end_col == col
+            {
+                last.end_col = span_end;
+            } else {
+                bg_runs.push(BgRun {
+                    start_col: col,
+                    end_col: span_end,
+                    color: bg,
+                });
+            }
+        }
+
+        if cell.contents.is_empty() {
+            continue;
+        }
+
+        let is_simple_ascii = !cell.wide
+            && cell.contents.len() == 1
+            && cell.contents.as_bytes()[0].is_ascii_graphic()
+            || (!cell.wide && cell.contents == " ");
+        if is_simple_ascii {
+            if let Some(last) = text_runs.last_mut()
+                && last.fg == cell.fg
+                && last.bold == cell.bold
+                && last.italic == cell.italic
+                && last.underline == cell.underline
+                && last.text.is_ascii()
+                && last.start_col.saturating_add(last.text.len() as u16) == col
+            {
+                last.text.push_str(cell.contents);
+                continue;
+            }
+            text_runs.push(TextRun {
+                start_col: col,
+                text: cell.contents.to_owned(),
+                fg: cell.fg,
+                bold: cell.bold,
+                italic: cell.italic,
+                underline: cell.underline,
+            });
+        } else {
+            // Position wide / non-ASCII / combining characters individually so
+            // font fallback or grapheme widths never shift subsequent columns.
+            text_runs.push(TextRun {
+                start_col: col,
+                text: cell.contents.to_owned(),
+                fg: cell.fg,
+                bold: cell.bold,
+                italic: cell.italic,
+                underline: cell.underline,
+            });
+        }
+    }
+    (bg_runs, text_runs)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_row_batched(
+    painter: &egui::Painter,
+    origin: Pos2,
+    cell: Vec2,
+    cols: u16,
+    source: &RowSource<'_>,
+    ctx: &RowRenderContext<'_>,
+    font: &FontId,
+    height: f32,
+) {
+    let mut resolved = Vec::with_capacity(usize::from(cols));
+    for col in 0..cols {
+        resolved.push(resolve_cell(source, col, ctx));
+    }
+    let (bg_runs, text_runs) = build_row_runs(&resolved);
+    let y = origin.y + f32::from(ctx.vrow) * cell.y;
+
+    for bg in bg_runs {
+        let rect = Rect::from_min_size(
+            pos2(origin.x + f32::from(bg.start_col) * cell.x, y),
+            vec2(
+                f32::from(bg.end_col.saturating_sub(bg.start_col)) * cell.x,
+                cell.y,
+            ),
+        );
+        painter.rect_filled(rect, 0, bg.color);
+    }
+
+    for run in text_runs {
+        let left = origin.x + f32::from(run.start_col) * cell.x;
+        let galley = if run.italic || run.underline {
+            let format = egui::TextFormat {
+                font_id: font.clone(),
+                color: run.fg,
+                italics: run.italic,
+                underline: if run.underline {
+                    Stroke::new(1.0_f32, run.fg)
+                } else {
+                    Stroke::NONE
+                },
+                ..Default::default()
+            };
+            painter.layout_job(LayoutJob::single_section(run.text, format))
+        } else {
+            painter.layout_no_wrap(run.text, font.clone(), run.fg)
+        };
+        let top = y + ((height - galley.size().y) / 2.0).max(0.0);
+        painter.galley(pos2(left, top), galley.clone(), run.fg);
+        if run.bold {
+            painter.galley(pos2(left + 0.45, top), galley, run.fg);
+        }
+    }
+}
+
+fn open_hyperlink(uri: &str) {
+    if !validate_hyperlink_uri(uri) || !(uri.starts_with("https://") || uri.starts_with("http://"))
+    {
+        return;
+    }
+    #[cfg(target_os = "macos")]
+    let program = "open";
+    #[cfg(not(target_os = "macos"))]
+    let program = "xdg-open";
+    let _ = std::process::Command::new(program)
+        .arg("--")
+        .arg(uri)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn();
+}
+
+async fn drive_scrollback(
+    connection: Connection,
+    session: Session,
+    mut requests: watch::Receiver<Option<ScrollRequest>>,
+    cache_tx: watch::Sender<Arc<ScrollbackCache>>,
+    ctx: egui::Context,
+    viewport: egui::ViewportId,
+) {
+    let Ok(name) = session.name.parse::<Name>() else {
+        return;
+    };
+    let mut parser = vt100::Parser::new(
+        std::num::NonZeroU16::new(1).unwrap(),
+        Size::DEFAULT.cols(),
+        0,
+    );
+    while requests.changed().await.is_ok() {
+        let Some(req) = *requests.borrow_and_update() else {
+            continue;
+        };
+        match connection
+            .scrollback_slice(name.clone(), req.offset, req.limit)
+            .await
+        {
+            Ok((total_lines, actual_offset, raw_rows)) => {
+                let end_line = total_lines.saturating_sub(actual_offset);
+                let start_line = end_line.saturating_sub(raw_rows.len() as u32);
+                let parsed: Vec<Arc<RenderedRow>> = raw_rows
+                    .iter()
+                    .map(|raw| Arc::new(RenderedRow::from_basic_ansi(raw, req.cols, &mut parser)))
+                    .collect();
+                cache_tx.send_replace(Arc::new(ScrollbackCache {
+                    total_lines,
+                    start_line,
+                    rows: parsed,
+                    cols: req.cols,
+                    supported: true,
+                }));
+                ctx.request_repaint_of(viewport);
+            }
+            Err(error) if error.kind() == io::ErrorKind::InvalidData => {
+                cache_tx.send_replace(Arc::new(ScrollbackCache {
+                    supported: false,
+                    ..ScrollbackCache::default()
+                }));
+                ctx.request_repaint_of(viewport);
+            }
+            Err(_) => {}
+        }
+    }
 }
 
 async fn drive(
@@ -714,9 +1545,13 @@ async fn drive(
             }
         }
     }
-    let mut client =
-        Client::connect_negotiated(&connection.target, ANSI_DISPLAY, MULTI_ATTACH, IO_TIMEOUT)
-            .await?;
+    let mut client = Client::connect_negotiated(
+        &connection.target,
+        ANSI_DISPLAY,
+        MULTI_ATTACH | TERMINAL_META,
+        IO_TIMEOUT,
+    )
+    .await?;
     let size = *sizes.borrow_and_update();
     client.send(Message::Attach { name, size }).await?;
     let initial = client.receive().await?;
@@ -765,7 +1600,13 @@ async fn drive(
                 deadline = None;
                 match message? {
                     Message::Exit(status) => return Ok(status),
-                    frame => { projection.apply(frame)?; updates.publish(&projection); }
+                    Message::TerminalMeta { title, hyperlinks } => {
+                        updates.publish_meta(title, hyperlinks);
+                    }
+                    frame => {
+                        projection.apply(frame)?;
+                        updates.publish(&projection);
+                    }
                 }
             }
         }
@@ -780,9 +1621,18 @@ struct Updates<'a> {
 
 impl Updates<'_> {
     fn publish(&self, projection: &Projection) {
-        self.display.send_replace(Display {
-            status: Status::Attached,
-            screen: Some(Arc::new(projection.parser.screen().clone())),
+        let screen = Arc::new(projection.parser.screen().clone());
+        self.display.send_modify(|display| {
+            display.status = Status::Attached;
+            display.screen = Some(screen);
+        });
+        self.ctx.request_repaint_of(self.viewport);
+    }
+
+    fn publish_meta(&self, title: String, hyperlinks: Vec<HyperlinkSpan>) {
+        self.display.send_modify(|display| {
+            display.title = title;
+            display.hyperlinks = hyperlinks;
         });
         self.ctx.request_repaint_of(self.viewport);
     }
@@ -1060,5 +1910,63 @@ mod tests {
             paste_bytes(parser.screen(), "a\x1b\nb"),
             b"\x1b[200~a\nb\x1b[201~"
         );
+    }
+
+    #[test]
+    fn row_batching_merges_ascii_runs_and_isolates_wide_and_styled_cells() {
+        let mut parser = vt100::Parser::new(
+            std::num::NonZeroU16::new(2).unwrap(),
+            std::num::NonZeroU16::new(20).unwrap(),
+            0,
+        );
+        parser.process("\x1b[44mhello\x1b[3;32m界ok\x1b[0m".as_bytes());
+        let theme = crate::config::fallback_theme(true);
+        let source = RowSource::Live(parser.screen(), 0);
+        let ctx = RowRenderContext {
+            vrow: 0,
+            global_line: 0,
+            theme,
+            selection: None,
+            search: None,
+            row_links: &[],
+            hover_link: None,
+        };
+        let resolved: Vec<_> = (0..20)
+            .map(|col| resolve_cell(&source, col, &ctx))
+            .collect();
+        let (bg_runs, text_runs) = build_row_runs(&resolved);
+
+        // Background color 44 spans columns 0..9 continuously (5 + 2 wide + 2).
+        assert_eq!(bg_runs.len(), 1);
+        assert_eq!(bg_runs[0].start_col, 0);
+        assert_eq!(bg_runs[0].end_col, 9);
+
+        // Text runs: "hello" batched, "界" isolated at col 5, "ok" batched italic at col 7.
+        assert_eq!(text_runs.len(), 3);
+        assert_eq!(text_runs[0].start_col, 0);
+        assert_eq!(text_runs[0].text, "hello");
+        assert!(!text_runs[0].italic);
+        assert_eq!(text_runs[1].start_col, 5);
+        assert_eq!(text_runs[1].text, "界");
+        assert!(text_runs[1].italic);
+        assert_eq!(text_runs[2].start_col, 7);
+        assert_eq!(text_runs[2].text, "ok");
+        assert!(text_runs[2].italic);
+    }
+
+    #[test]
+    fn rendered_row_parses_basic_sgr_and_copies_ranges() {
+        let mut parser = vt100::Parser::new(
+            std::num::NonZeroU16::new(1).unwrap(),
+            std::num::NonZeroU16::new(30).unwrap(),
+            0,
+        );
+        let row = RenderedRow::from_basic_ansi("\x1b[1;3;31mhello\x1b[0m world", 30, &mut parser);
+        assert_eq!(row.cells[0].contents, "h");
+        assert!(row.cells[0].bold);
+        assert!(row.cells[0].italic);
+        assert_eq!(row.cells[0].fg, Color::Idx(1));
+        assert_eq!(row.plain_text_range(0, 11), "hello world");
+        assert_eq!(row.plain_text_range(6, 11), "world");
     }
 }
