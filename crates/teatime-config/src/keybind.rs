@@ -1,4 +1,3 @@
-#[cfg(any(feature = "gui", test))]
 use std::time::{Duration, Instant};
 use std::{fmt, io, path::PathBuf};
 
@@ -20,7 +19,6 @@ impl ModMask {
     pub const SHIFT: Self = Self(2);
     pub const ALT: Self = Self(4);
 
-    #[cfg(any(feature = "gui", test))]
     pub const fn from_flags(ctrl: bool, shift: bool, alt: bool) -> Self {
         Self((ctrl as u8) | ((shift as u8) << 1) | ((alt as u8) << 2))
     }
@@ -559,7 +557,6 @@ pub fn locate_json_binding_lines(content: &str, bindings: &[BindingEntry]) -> Ve
     results
 }
 
-#[cfg(any(feature = "gui", test))]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DispatchResult {
     Action(Action),
@@ -570,14 +567,12 @@ pub enum DispatchResult {
 
 /// Stateful keybinding matcher supporting single-chord bindings, two-chord prefix
 /// sequences with timeout, and prefix pass-through via `pane.send_key`.
-#[cfg(any(feature = "gui", test))]
 pub struct KeyDispatcher {
     bindings: Vec<ActiveBinding>,
     prefix_timeout: Duration,
     pending: Option<(KeyStroke, Instant)>,
 }
 
-#[cfg(any(feature = "gui", test))]
 impl KeyDispatcher {
     pub fn new(bindings: Vec<ActiveBinding>, prefix_timeout: Duration) -> Self {
         Self {
