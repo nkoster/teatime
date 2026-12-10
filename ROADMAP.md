@@ -3,6 +3,8 @@
 This document provides a comprehensive, evidence-based feature gap analysis of the Teatime codebase against [FEATURES.md](FEATURES.md), [PROJECT.md](PROJECT.md), and [AGENTS.md](AGENTS.md), followed by a prioritized, dependency-ordered implementation roadmap.
 
 > **Relationship to existing roadmap:** This document expands and operationalizes the high-level phases in [docs/roadmap.md](docs/roadmap.md) with concrete feature mappings, architectural prerequisites, protocol/crate impacts, and acceptance criteria.
+>
+> **Implementation progress:** **P0** ([ADR 0006](docs/adr/0006-server-lifecycle-and-cli.md)), **P1** ([ADR 0007](docs/adr/0007-action-dispatcher-and-keybindings.md)), **P2** ([ADR 0008](docs/adr/0008-server-multiplexing-and-client-ipc.md)), and **P3** ([ADR 0009](docs/adr/0009-deep-scrollback-search-and-terminal-fidelity.md)) are implemented and verified. Remaining roadmap milestones are **P4**, **P5**, and **P6**.
 
 ---
 
@@ -190,7 +192,7 @@ Before implementing major roadmap items, the following structural decisions shou
 
 Phases are ordered by architectural dependency, operational leverage, and risk reduction. Every phase must keep `teatimed` graphics-free, maintain `docs/protocol.md` and `docs/adr/` in sync, and pass `cargo fmt`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, headless builds (`--no-default-features`), and `cargo build --workspace --release`.
 
-### Priority 0 (P0) — CLI Completeness, Server Lifecycle & Transport Parity
+### Priority 0 (P0) — CLI Completeness, Server Lifecycle & Transport Parity *(Completed — ADR 0006)*
 
 **Why first:** Establishes the complete operational spine for both human users and automated callers (including later agent skills and remote setup) without breaking existing v1 protocol compatibility.
 
@@ -220,7 +222,7 @@ Phases are ordered by architectural dependency, operational leverage, and risk r
 
 ---
 
-### Priority 1 (P1) — Unified Action Dispatcher, Keybinding Engine & Multiplexer UX
+### Priority 1 (P1) — Unified Action Dispatcher, Keybinding Engine & Multiplexer UX *(Completed — ADR 0007)*
 
 **Why second:** Unblocks all 19 `FEATURES.md` multiplexer actions, sidebar/context-menu ergonomics, and keyboard-first workflows cleanly, before expanding protocol/scripting complexity.
 
@@ -247,7 +249,7 @@ Phases are ordered by architectural dependency, operational leverage, and risk r
 
 ---
 
-### Priority 2 (P2) — Server-Owned Multiplexing, Concurrent Clients & Client-Control IPC
+### Priority 2 (P2) — Server-Owned Multiplexing, Concurrent Clients & Client-Control IPC *(Completed — ADR 0008)*
 
 **Why third:** Aligns the runtime architecture completely with `PROJECT.md` ("The server owns: Session, window, and pane management... Multiple clients attached to the same session") and enables `-C/--client` control for CLI and agents.
 
@@ -272,7 +274,7 @@ Phases are ordered by architectural dependency, operational leverage, and risk r
 
 ---
 
-### Priority 3 (P3) — Terminal Fidelity, Deep Scrollback, Search & Rendering Performance
+### Priority 3 (P3) — Terminal Fidelity, Deep Scrollback, Search & Rendering Performance *(Completed — ADR 0009)*
 
 **Why fourth:** Makes Teatime production-ready for demanding daily workloads (Neovim, Vim, htop, less, Bash, Zsh, interactive SSH) and unlocks `client.find.open`.
 
