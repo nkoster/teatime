@@ -1,74 +1,602 @@
-use std::fmt::Write as _;
+use std::{collections::VecDeque, fmt::Write as _};
 
-use teatime_protocol::{MAX_HISTORY, RESET_ANSI_MODES, Size};
+use regex::RegexBuilder;
+use teatime_protocol::{
+    DEFAULT_SCROLLBACK_LINES, HyperlinkSpan, MAX_HYPERLINKS, MAX_RESPONSE, MAX_SCROLLBACK_LINES,
+    MAX_SEARCH_PREVIEW, MAX_TITLE, RESET_ANSI_MODES, SEARCH_CASE_SENSITIVE, SEARCH_REGEX,
+    SearchHit, Size, validate_hyperlink_uri,
+};
+use unicode_width::UnicodeWidthChar as _;
+use vt100::{MouseProtocolEncoding, MouseProtocolMode, capture};
 
-const SCROLLBACK: usize = MAX_HISTORY as usize;
+pub const DEFAULT_SCROLLBACK_BYTES: usize = 16 * 1024 * 1024;
+const MAX_ROW_BYTES: usize = 16 * 1024;
 const MAX_REPLY_BYTES: usize = 4096;
+const MAX_SNAPSHOT_ANSI: usize = MAX_RESPONSE - 64;
+const REGEX_SIZE_LIMIT: usize = 256 * 1024;
 
-pub struct Terminal(vt100::Parser<Replies>);
+pub struct SearchOutcome {
+    pub total_scrollback: u32,
+    pub screen_rows: u16,
+    pub truncated: bool,
+    pub hits: Vec<SearchHit>,
+}
+
+pub struct Terminal(vt100::Parser<State>);
 
 impl Terminal {
     pub fn new(size: Size) -> Self {
+        Self::with_scrollback(size, DEFAULT_SCROLLBACK_LINES as usize)
+    }
+
+    pub fn with_scrollback(size: Size, max_lines: usize) -> Self {
+        Self::with_scrollback_limits(size, max_lines, DEFAULT_SCROLLBACK_BYTES)
+    }
+
+    pub fn with_scrollback_limits(size: Size, max_lines: usize, max_bytes: usize) -> Self {
+        let capped_lines = max_lines.min(MAX_SCROLLBACK_LINES as usize);
         Self(vt100::Parser::new_with_callbacks(
             size.rows(),
             size.cols(),
-            SCROLLBACK,
-            Replies::default(),
+            0,
+            State::new(capped_lines, max_bytes),
         ))
     }
 
     pub fn resize(&mut self, size: Size) {
+        // Clear vt100's internal unbounded scrollback counter before resizing so
+        // growing height never injects phantom blank rows; scrollback is owned
+        // in State::scrollback via on_scroll.
+        self.0.screen_mut().clear_scrollback();
         self.0.set_size(size.rows(), size.cols());
+        self.0.callbacks_mut().clear_hyperlinks();
     }
 
     pub fn snapshot(&self) -> String {
         let formatted = self.0.screen().state_formatted();
-        let mut ansi = String::with_capacity(RESET_ANSI_MODES.len() + formatted.len());
+        let needed = RESET_ANSI_MODES.len().saturating_add(formatted.len());
+        if needed <= MAX_SNAPSHOT_ANSI {
+            let mut ansi = String::with_capacity(needed);
+            ansi.push_str(RESET_ANSI_MODES);
+            ansi.push_str(&formatted);
+            return ansi;
+        }
+        self.plain_fallback_snapshot()
+    }
+
+    fn plain_fallback_snapshot(&self) -> String {
+        let screen = self.0.screen();
+        let (rows, cols) = screen.size();
+        let mut ansi = String::new();
         ansi.push_str(RESET_ANSI_MODES);
-        ansi.push_str(&formatted);
+        ansi.push_str("\x1b[2J\x1b[H");
+        let suffix = format!(
+            "{}{}",
+            screen.cursor_state_formatted(),
+            screen.input_mode_formatted()
+        );
+        let budget = MAX_SNAPSHOT_ANSI.saturating_sub(suffix.len() + 16);
+        for (idx, line) in screen
+            .rows(0, cols.get())
+            .take(usize::from(rows.get()))
+            .enumerate()
+        {
+            if idx > 0 {
+                if ansi.len() + 2 > budget {
+                    break;
+                }
+                ansi.push_str("\r\n");
+            }
+            let remaining = budget.saturating_sub(ansi.len());
+            if line.len() <= remaining {
+                ansi.push_str(&line);
+            } else {
+                ansi.push_str(truncate_utf8(&line, remaining));
+                break;
+            }
+        }
+        ansi.push_str(&suffix);
         ansi
     }
 
-    /// The boolean indicates a full redraw after a buffer switch.
+    /// The boolean indicates a full redraw after a buffer switch or oversized diff.
     pub fn advance(&mut self, bytes: &[u8], attached: bool) -> Option<(bool, String)> {
+        let previous_alt = self.0.screen().alternate_screen();
         let previous = attached.then(|| self.0.screen().clone());
         self.0.process(bytes);
+        let current_alt = self.0.screen().alternate_screen();
+        if previous_alt != current_alt {
+            self.0.callbacks_mut().clear_hyperlinks();
+        }
         let previous = previous?;
         let current = self.0.screen();
-        if previous.alternate_screen() != current.alternate_screen() {
+        if previous_alt != current_alt {
             return Some((true, self.snapshot()));
         }
         let diff = current.state_diff(&previous);
-        (!diff.is_empty()).then_some((false, diff))
+        if diff.is_empty() {
+            None
+        } else if diff.len() > MAX_SNAPSHOT_ANSI {
+            Some((true, self.snapshot()))
+        } else {
+            Some((false, diff))
+        }
     }
 
     pub fn replies(&mut self) -> String {
-        std::mem::take(&mut self.0.callbacks_mut().0)
+        std::mem::take(&mut self.0.callbacks_mut().replies)
     }
 
-    pub fn history(&mut self, lines: u16) -> String {
-        let screen = self.0.screen_mut();
-        let (rows, cols) = screen.size();
-        let mut remaining = usize::from(lines).min(screen.scrollback_len());
-        let mut text = String::new();
-        while remaining != 0 {
-            screen.set_scrollback(remaining);
-            let count = remaining.min(usize::from(rows.get()));
-            for line in screen.rows(0, cols.get()).take(count) {
-                text.push_str(&line);
-                text.push('\n');
-            }
-            remaining -= count;
+    pub fn meta(&self) -> (String, Vec<HyperlinkSpan>) {
+        let cb = self.0.callbacks();
+        (cb.title.clone(), cb.hyperlinks.clone())
+    }
+
+    pub fn take_meta_if_dirty(&mut self) -> Option<(String, Vec<HyperlinkSpan>)> {
+        let cb = self.0.callbacks_mut();
+        if cb.meta_dirty {
+            cb.meta_dirty = false;
+            Some((cb.title.clone(), cb.hyperlinks.clone()))
+        } else {
+            None
         }
-        screen.set_scrollback(0);
+    }
+
+    pub fn scrollback_len(&self) -> usize {
+        self.0.callbacks().scrollback.len()
+    }
+
+    pub fn scrollback_bytes(&self) -> usize {
+        self.0.callbacks().scrollback.total_bytes
+    }
+
+    pub fn history(&self, lines: u16) -> String {
+        let scrollback = &self.0.callbacks().scrollback;
+        let count = usize::from(lines).min(scrollback.len());
+        let start = scrollback.len().saturating_sub(count);
+        let mut text = String::new();
+        for row in scrollback.rows.iter().skip(start) {
+            for piece in capture::basic_formatted_to_plain(row) {
+                text.push_str(piece);
+            }
+            text.push('\n');
+        }
         text
+    }
+
+    pub fn scrollback_slice(&self, offset: u32, limit: u16) -> (u32, u32, Vec<String>) {
+        self.0.callbacks().scrollback.slice(offset, limit)
+    }
+
+    pub fn search(
+        &self,
+        query: &str,
+        flags: u8,
+        max_matches: u16,
+    ) -> Result<SearchOutcome, &'static str> {
+        let case_sensitive = flags & SEARCH_CASE_SENSITIVE != 0;
+        let is_regex = flags & SEARCH_REGEX != 0;
+        let matcher = if is_regex {
+            let compiled = RegexBuilder::new(query)
+                .case_insensitive(!case_sensitive)
+                .size_limit(REGEX_SIZE_LIMIT)
+                .dfa_size_limit(REGEX_SIZE_LIMIT)
+                .build()
+                .map_err(|_| "invalid or overly complex search regex")?;
+            Matcher::Regex(compiled)
+        } else if case_sensitive {
+            Matcher::Exact(query.to_owned())
+        } else {
+            Matcher::CaseInsensitive(query.to_lowercase())
+        };
+
+        let scrollback = &self.0.callbacks().scrollback;
+        let total_scrollback = u32::try_from(scrollback.len()).unwrap_or(u32::MAX);
+        let screen = self.0.screen();
+        let (rows, cols) = screen.size();
+        let screen_rows = rows.get();
+        let limit = usize::from(max_matches);
+        let mut hits = Vec::new();
+        let mut truncated = false;
+        let mut plain_buf = String::new();
+
+        for (idx, row) in scrollback.rows.iter().enumerate() {
+            plain_buf.clear();
+            for piece in capture::basic_formatted_to_plain(row) {
+                plain_buf.push_str(piece);
+            }
+            if collect_line_matches(
+                &matcher,
+                &plain_buf,
+                u32::try_from(idx).unwrap_or(u32::MAX),
+                limit,
+                &mut hits,
+            ) {
+                truncated = true;
+                break;
+            }
+        }
+
+        if !truncated {
+            for (row_idx, line) in screen
+                .rows(0, cols.get())
+                .take(usize::from(screen_rows))
+                .enumerate()
+            {
+                let global_line = total_scrollback.saturating_add(row_idx as u32);
+                if collect_line_matches(&matcher, &line, global_line, limit, &mut hits) {
+                    truncated = true;
+                    break;
+                }
+            }
+        }
+
+        Ok(SearchOutcome {
+            total_scrollback,
+            screen_rows,
+            truncated,
+            hits,
+        })
     }
 }
 
-#[derive(Default)]
-struct Replies(String);
+enum Matcher {
+    Exact(String),
+    CaseInsensitive(String),
+    Regex(regex::Regex),
+}
 
-impl vt100::Callbacks for Replies {
+/// Returns `true` if `limit` was reached and at least one additional match was skipped.
+fn collect_line_matches(
+    matcher: &Matcher,
+    plain: &str,
+    line_num: u32,
+    limit: usize,
+    hits: &mut Vec<SearchHit>,
+) -> bool {
+    if plain.is_empty() {
+        return false;
+    }
+    match matcher {
+        Matcher::Exact(needle) => {
+            if needle.is_empty() {
+                return false;
+            }
+            for (start, matched) in plain.match_indices(needle.as_str()) {
+                if hits.len() >= limit {
+                    return true;
+                }
+                push_hit(plain, line_num, start, start + matched.len(), hits);
+            }
+            false
+        }
+        Matcher::CaseInsensitive(lower_needle) => {
+            if lower_needle.is_empty() {
+                return false;
+            }
+            // Fast path when line is pure ASCII.
+            if plain.is_ascii() && lower_needle.is_ascii() {
+                let haystack = plain.to_ascii_lowercase();
+                for (start, matched) in haystack.match_indices(lower_needle.as_str()) {
+                    if hits.len() >= limit {
+                        return true;
+                    }
+                    push_hit(plain, line_num, start, start + matched.len(), hits);
+                }
+                return false;
+            }
+            // General Unicode path preserving original byte offsets per char.
+            let mut folded = String::with_capacity(plain.len());
+            let mut map: Vec<(usize, usize)> = Vec::with_capacity(plain.len());
+            for (orig_start, ch) in plain.char_indices() {
+                let orig_end = orig_start + ch.len_utf8();
+                for lower in ch.to_lowercase() {
+                    let f_start = folded.len();
+                    folded.push(lower);
+                    for _ in f_start..folded.len() {
+                        map.push((orig_start, orig_end));
+                    }
+                }
+            }
+            for (f_start, matched) in folded.match_indices(lower_needle.as_str()) {
+                if hits.len() >= limit {
+                    return true;
+                }
+                let f_end = f_start + matched.len();
+                if f_start < map.len() && f_end > 0 && f_end <= map.len() {
+                    let orig_start = map[f_start].0;
+                    let orig_end = map[f_end - 1].1;
+                    push_hit(plain, line_num, orig_start, orig_end, hits);
+                }
+            }
+            false
+        }
+        Matcher::Regex(re) => {
+            for m in re.find_iter(plain) {
+                if m.is_empty() {
+                    continue;
+                }
+                if hits.len() >= limit {
+                    return true;
+                }
+                push_hit(plain, line_num, m.start(), m.end(), hits);
+            }
+            false
+        }
+    }
+}
+
+fn push_hit(plain: &str, line: u32, byte_start: usize, byte_end: usize, hits: &mut Vec<SearchHit>) {
+    let col = display_width(&plain[..byte_start]);
+    let width = display_width(&plain[byte_start..byte_end]).max(1);
+    let preview = build_preview(plain, byte_start, byte_end);
+    hits.push(SearchHit {
+        line,
+        col,
+        len: width,
+        preview,
+    });
+}
+
+fn display_width(text: &str) -> u16 {
+    let mut width = 0usize;
+    for ch in text.chars() {
+        let w = ch.width().unwrap_or(1).min(2);
+        width = width.saturating_add(w);
+    }
+    u16::try_from(width).unwrap_or(u16::MAX)
+}
+
+fn build_preview(plain: &str, byte_start: usize, byte_end: usize) -> String {
+    let trimmed = plain.trim_end();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let slice = if trimmed.len() <= MAX_SEARCH_PREVIEW {
+        trimmed
+    } else {
+        // Center preview window around the match while staying on UTF-8 boundaries.
+        let half = MAX_SEARCH_PREVIEW / 2;
+        let center = (byte_start + byte_end) / 2;
+        let mut start = center.saturating_sub(half);
+        while start > 0 && !trimmed.is_char_boundary(start) {
+            start -= 1;
+        }
+        let max_start = trimmed.len().saturating_sub(MAX_SEARCH_PREVIEW);
+        if start > max_start {
+            start = max_start;
+            while start < trimmed.len() && !trimmed.is_char_boundary(start) {
+                start += 1;
+            }
+        }
+        let mut end = (start + MAX_SEARCH_PREVIEW).min(trimmed.len());
+        while end > start && !trimmed.is_char_boundary(end) {
+            end -= 1;
+        }
+        &trimmed[start..end]
+    };
+    sanitize_single_line(slice, MAX_SEARCH_PREVIEW)
+}
+
+fn sanitize_single_line(raw: &str, max_bytes: usize) -> String {
+    let mut out = String::with_capacity(raw.len().min(max_bytes));
+    for ch in raw.chars() {
+        if ch.is_control() {
+            continue;
+        }
+        if out.len() + ch.len_utf8() > max_bytes {
+            break;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+struct ScrollbackBuffer {
+    rows: VecDeque<String>,
+    total_bytes: usize,
+    max_lines: usize,
+    max_bytes: usize,
+}
+
+impl ScrollbackBuffer {
+    fn new(max_lines: usize, max_bytes: usize) -> Self {
+        Self {
+            rows: VecDeque::new(),
+            total_bytes: 0,
+            max_lines,
+            max_bytes,
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.rows.len()
+    }
+
+    fn push(&mut self, mut formatted: String) {
+        if self.max_lines == 0 || self.max_bytes == 0 {
+            return;
+        }
+        if formatted.len() > MAX_ROW_BYTES {
+            let mut plain = String::new();
+            for piece in capture::basic_formatted_to_plain(&formatted) {
+                plain.push_str(piece);
+                if plain.len() >= MAX_ROW_BYTES {
+                    break;
+                }
+            }
+            formatted = truncate_utf8(&plain, MAX_ROW_BYTES).to_owned();
+        }
+        if formatted.len() > self.max_bytes {
+            formatted = truncate_utf8(&formatted, self.max_bytes).to_owned();
+            if formatted.contains('\x1b') {
+                // Strip escapes if truncation could have cut an SGR code.
+                let plain: String = capture::basic_formatted_to_plain(&formatted).collect();
+                formatted = truncate_utf8(&plain, self.max_bytes).to_owned();
+            }
+        }
+        let add_len = formatted.len();
+        while !self.rows.is_empty()
+            && (self.rows.len() >= self.max_lines
+                || self.total_bytes.saturating_add(add_len) > self.max_bytes)
+        {
+            if let Some(old) = self.rows.pop_front() {
+                self.total_bytes = self.total_bytes.saturating_sub(old.len());
+            }
+        }
+        self.total_bytes = self.total_bytes.saturating_add(add_len);
+        self.rows.push_back(formatted);
+    }
+
+    fn slice(&self, offset: u32, limit: u16) -> (u32, u32, Vec<String>) {
+        let total = self.rows.len();
+        let clamped_offset = (offset as usize).min(total);
+        let end = total.saturating_sub(clamped_offset);
+        let start = end.saturating_sub(usize::from(limit));
+        let mut out = Vec::with_capacity(end.saturating_sub(start));
+        for row in self.rows.iter().skip(start).take(end - start) {
+            out.push(row.clone());
+        }
+        (
+            u32::try_from(total).unwrap_or(u32::MAX),
+            u32::try_from(clamped_offset).unwrap_or(u32::MAX),
+            out,
+        )
+    }
+}
+
+struct State {
+    replies: String,
+    scrollback: ScrollbackBuffer,
+    title: String,
+    hyperlinks: Vec<HyperlinkSpan>,
+    active_link: Option<(u16, u16, String)>,
+    meta_dirty: bool,
+    sync_output: bool,
+    focus_events: bool,
+}
+
+impl State {
+    fn new(max_lines: usize, max_bytes: usize) -> Self {
+        Self {
+            replies: String::new(),
+            scrollback: ScrollbackBuffer::new(max_lines, max_bytes),
+            title: String::new(),
+            hyperlinks: Vec::new(),
+            active_link: None,
+            meta_dirty: false,
+            sync_output: false,
+            focus_events: false,
+        }
+    }
+
+    fn clear_hyperlinks(&mut self) {
+        self.active_link = None;
+        if !self.hyperlinks.is_empty() {
+            self.hyperlinks.clear();
+            self.meta_dirty = true;
+        }
+    }
+
+    fn push_reply(&mut self, text: &str) {
+        if self.replies.len().saturating_add(text.len()) <= MAX_REPLY_BYTES {
+            self.replies.push_str(text);
+        }
+    }
+}
+
+impl vt100::Callbacks for State {
+    fn set_window_title(&mut self, _: &mut vt100::Screen, title: &[u8]) {
+        let decoded = String::from_utf8_lossy(title);
+        let sanitized = sanitize_single_line(&decoded, MAX_TITLE);
+        if sanitized != self.title {
+            self.title = sanitized;
+            self.meta_dirty = true;
+        }
+    }
+
+    fn on_scroll(&mut self, contents: capture::RowContents<'_>, alternate_screen: bool) {
+        if !alternate_screen && self.scrollback.max_lines > 0 && self.scrollback.max_bytes > 0 {
+            let mut row = String::with_capacity(96);
+            let mut capture_state = capture::BasicFormattedCaptureState::new();
+            let _ = contents.write_formatted_basic(&mut row, &mut capture_state);
+            if row.contains('\x1b') && !row.ends_with("\x1b[0m") {
+                row.push_str("\x1b[0m");
+            }
+            self.scrollback.push(row);
+        }
+        if !self.hyperlinks.is_empty() {
+            self.hyperlinks.retain_mut(|link| {
+                if link.row == 0 {
+                    false
+                } else {
+                    link.row -= 1;
+                    true
+                }
+            });
+            self.meta_dirty = true;
+        }
+        if let Some((row, _, _)) = &mut self.active_link {
+            if *row == 0 {
+                self.active_link = None;
+            } else {
+                *row -= 1;
+            }
+        }
+    }
+
+    fn unhandled_osc(&mut self, screen: &mut vt100::Screen, params: &[&[u8]]) {
+        match params {
+            [b"8", _, uri_bytes] => {
+                if uri_bytes.is_empty() {
+                    if let Some((start_row, start_col, uri)) = self.active_link.take() {
+                        let (cur_row, cur_col) = screen.cursor_position();
+                        if cur_row == start_row && cur_col > start_col {
+                            self.hyperlinks.retain(|existing| {
+                                existing.row != start_row
+                                    || existing.end_col <= start_col
+                                    || existing.start_col >= cur_col
+                            });
+                            if self.hyperlinks.len() >= MAX_HYPERLINKS {
+                                self.hyperlinks.remove(0);
+                            }
+                            self.hyperlinks.push(HyperlinkSpan {
+                                row: start_row,
+                                start_col,
+                                end_col: cur_col,
+                                uri,
+                            });
+                            self.meta_dirty = true;
+                        }
+                    }
+                } else if let Ok(uri) = std::str::from_utf8(uri_bytes)
+                    && validate_hyperlink_uri(uri)
+                {
+                    let (row, col) = screen.cursor_position();
+                    self.active_link = Some((row, col, uri.to_owned()));
+                } else {
+                    self.active_link = None;
+                }
+            }
+            // OSC 10/11 foreground/background color queries (used by nvim/vim/delta/bat).
+            // Reply with deterministic neutral dark sRGB so apps don't stall on startup.
+            [b"10", b"?"] => self.push_reply("\x1b]10;rgb:dcdc/e9e9/e1e1\x1b\\"),
+            [b"11", b"?"] => self.push_reply("\x1b]11;rgb:1010/1919/1818\x1b\\"),
+            _ => {}
+        }
+    }
+
     fn unhandled_csi(
         &mut self,
         screen: &mut vt100::Screen,
@@ -77,23 +605,133 @@ impl vt100::Callbacks for Replies {
         params: &[&[u16]],
         command: char,
     ) {
-        // Each reply below fits within 32 bytes, even at u16-sized dimensions.
-        if self.0.len() > MAX_REPLY_BYTES - 32 {
+        if self.replies.len() > MAX_REPLY_BYTES - 48 {
             return;
         }
         match (first, second, params, command) {
-            (None, None, [[5]], 'n') => self.0.push_str("\x1b[0n"),
+            (None, None, [[5]], 'n') => self.replies.push_str("\x1b[0n"),
             (None, None, [[6]], 'n') => {
                 let (row, col) = screen.cursor_position();
                 let _ = write!(
-                    self.0,
+                    self.replies,
                     "\x1b[{};{}R",
                     row.saturating_add(1),
                     col.saturating_add(1)
                 );
             }
-            (None, None, [] | [[0]], 'c') => self.0.push_str("\x1b[?1;2c"),
-            (Some(b'>'), None, [] | [[0]], 'c') => self.0.push_str("\x1b[>0;0;0c"),
+            (Some(b'?'), None, [[6]], 'n') => {
+                let (row, col) = screen.cursor_position();
+                let _ = write!(
+                    self.replies,
+                    "\x1b[?{};{}R",
+                    row.saturating_add(1),
+                    col.saturating_add(1)
+                );
+            }
+            (None, None, [] | [[0]], 'c') => self.replies.push_str("\x1b[?1;2c"),
+            (Some(b'>'), None, [] | [[0]], 'c') => self.replies.push_str("\x1b[>0;0;0c"),
+            (None, None, [[18]], 't') => {
+                let (rows, cols) = screen.size();
+                let _ = write!(self.replies, "\x1b[8;{};{}t", rows.get(), cols.get());
+            }
+            // Kitty keyboard protocol query: report 0 flags explicitly so apps don't hang.
+            (Some(b'?'), None, [] | [[0]], 'u') => self.replies.push_str("\x1b[?0u"),
+            // Track DECSET/DECRST private modes not natively tracked by vt100.
+            (Some(b'?'), None, list, 'h') => {
+                for item in list {
+                    match item.first().copied() {
+                        Some(1004) => self.focus_events = true,
+                        Some(2026) => self.sync_output = true,
+                        _ => {}
+                    }
+                }
+            }
+            (Some(b'?'), None, list, 'l') => {
+                for item in list {
+                    match item.first().copied() {
+                        Some(1004) => self.focus_events = false,
+                        Some(2026) => self.sync_output = false,
+                        _ => {}
+                    }
+                }
+            }
+            // DECRQM: request DEC private mode status.
+            (Some(b'?'), Some(b'$'), [[mode]], 'p') => {
+                let status = match *mode {
+                    1 => {
+                        if screen.application_cursor() {
+                            1
+                        } else {
+                            2
+                        }
+                    }
+                    25 => {
+                        if !screen.hide_cursor() {
+                            1
+                        } else {
+                            2
+                        }
+                    }
+                    1000 => {
+                        if screen.mouse_protocol_mode() == MouseProtocolMode::PressRelease {
+                            1
+                        } else {
+                            2
+                        }
+                    }
+                    1002 => {
+                        if screen.mouse_protocol_mode() == MouseProtocolMode::ButtonMotion {
+                            1
+                        } else {
+                            2
+                        }
+                    }
+                    1003 => {
+                        if screen.mouse_protocol_mode() == MouseProtocolMode::AnyMotion {
+                            1
+                        } else {
+                            2
+                        }
+                    }
+                    1004 => {
+                        if self.focus_events {
+                            1
+                        } else {
+                            2
+                        }
+                    }
+                    1006 => {
+                        if screen.mouse_protocol_encoding() == MouseProtocolEncoding::Sgr {
+                            1
+                        } else {
+                            2
+                        }
+                    }
+                    1049 => {
+                        if screen.alternate_screen() {
+                            1
+                        } else {
+                            2
+                        }
+                    }
+                    2004 => {
+                        if screen.bracketed_paste() {
+                            1
+                        } else {
+                            2
+                        }
+                    }
+                    2026 => {
+                        if self.sync_output {
+                            1
+                        } else {
+                            2
+                        }
+                    }
+                    _ => 0,
+                };
+                let _ = write!(self.replies, "\x1b[?{mode};{status}$y");
+            }
             _ => {}
         }
     }
@@ -133,6 +771,8 @@ mod tests {
         projection.process(diff.as_bytes());
         assert_eq!(projection.screen().contents(), "界e\u{301}q");
         assert!(!projection.screen().hide_cursor());
+        // OSC 2 title is captured cleanly in structured metadata, not on the raw ANSI stream.
+        assert_eq!(terminal.meta().0, "not-on-the-wire");
     }
 
     #[test]
@@ -141,6 +781,100 @@ mod tests {
         terminal.advance(b"abc\x1b[5n\x1b[6n\x1b[c\x1b[>c", false);
         assert_eq!(terminal.replies(), "\x1b[0n\x1b[1;4R\x1b[?1;2c\x1b[>0;0;0c");
         assert!(terminal.replies().is_empty());
+
+        terminal.advance(
+            b"\x1b[?2004h\x1b[?2026h\x1b[?6n\x1b[18t\x1b[?u\x1b[?2004$p\x1b[?2026$p\x1b[?9999$p",
+            false,
+        );
+        assert_eq!(
+            terminal.replies(),
+            "\x1b[?1;4R\x1b[8;24;80t\x1b[?0u\x1b[?2004;1$y\x1b[?2026;1$y\x1b[?9999;0$y"
+        );
+
+        terminal.advance(b"\x1b]10;?\x07\x1b]11;?\x1b\\", false);
+        assert_eq!(
+            terminal.replies(),
+            "\x1b]10;rgb:dcdc/e9e9/e1e1\x1b\\\x1b]11;rgb:1010/1919/1818\x1b\\"
+        );
+    }
+
+    #[test]
+    fn captures_osc2_titles_and_validated_osc8_hyperlinks() {
+        let mut terminal = Terminal::new(Size::DEFAULT);
+        terminal.advance(
+            b"\x1b]2;editor \x07\x1b]8;;https://example.com/docs\x1b\\docs\x1b]8;;\x1b\\ \x1b]8;;javascript:alert(1)\x1b\\bad\x1b]8;;\x1b\\",
+            false,
+        );
+        let (title, links) = terminal.take_meta_if_dirty().unwrap();
+        assert_eq!(title, "editor ");
+        assert_eq!(links.len(), 1);
+        assert_eq!(
+            links[0],
+            HyperlinkSpan {
+                row: 0,
+                start_col: 0,
+                end_col: 4,
+                uri: "https://example.com/docs".into(),
+            }
+        );
+        assert!(terminal.take_meta_if_dirty().is_none());
+    }
+
+    #[test]
+    fn deep_scrollback_pagination_memory_cap_and_search() {
+        let mut terminal = Terminal::with_scrollback(Size::new(4, 40).unwrap(), 500);
+        for i in 0..300 {
+            let line = if i == 42 {
+                format!("\x1b[31mERROR line-{i:03} target\x1b[0m\r\n")
+            } else {
+                format!("info line-{i:03}\r\n")
+            };
+            terminal.advance(line.as_bytes(), false);
+        }
+        assert!(terminal.scrollback_len() >= 290);
+        assert!(terminal.scrollback_len() <= 500);
+
+        let (total, offset, slice) = terminal.scrollback_slice(0, 5);
+        assert_eq!(offset, 0);
+        assert_eq!(slice.len(), 5);
+        assert!(total >= 290);
+
+        // Case-insensitive plain search finds the styled scrollback line.
+        let outcome = terminal.search("error line-042", 0, 50).unwrap();
+        assert_eq!(outcome.total_scrollback, total);
+        assert_eq!(outcome.screen_rows, 4);
+        assert!(!outcome.truncated);
+        assert_eq!(outcome.hits.len(), 1);
+        assert_eq!(outcome.hits[0].col, 0);
+        assert_eq!(outcome.hits[0].len, "error line-042".len() as u16);
+        assert!(outcome.hits[0].preview.contains("ERROR line-042 target"));
+
+        // Case-sensitive search does not match lowercase.
+        let cs = terminal
+            .search("error line-042", SEARCH_CASE_SENSITIVE, 50)
+            .unwrap();
+        assert!(cs.hits.is_empty());
+
+        // Regex search finds matching lines and respects max_matches truncation.
+        let re = terminal
+            .search(r"line-0[0-9]{2}", SEARCH_REGEX, 10)
+            .unwrap();
+        assert!(re.truncated);
+        assert_eq!(re.hits.len(), 10);
+
+        // Invalid regex returns an explicit error.
+        assert!(terminal.search("[unclosed", SEARCH_REGEX, 10).is_err());
+
+        // Memory-capped buffer evicts oldest rows cleanly.
+        let mut capped = Terminal::with_scrollback_limits(Size::new(2, 40).unwrap(), 10_000, 1024);
+        for i in 0..200 {
+            capped.advance(
+                format!("payload-{i:04}-0123456789abcdef\r\n").as_bytes(),
+                false,
+            );
+        }
+        assert!(capped.scrollback_bytes() <= 1024);
+        assert!(capped.scrollback_len() > 0);
     }
 
     #[test]
@@ -165,11 +899,28 @@ mod tests {
             .encode()
             .is_ok()
         );
+
+        // Even an extreme 500x1000 colorful grid falls back cleanly within MAX_RESPONSE.
+        let huge = Size::new(500, 1000).unwrap();
+        let mut huge_term = Terminal::new(huge);
+        let row_payload = "\x1b[38;2;10;20;30;48;2;40;50;60mX".repeat(1000);
+        for _ in 0..500 {
+            huge_term.advance(row_payload.as_bytes(), false);
+        }
+        assert!(
+            Message::Snapshot {
+                seq: 0,
+                size: huge,
+                ansi: huge_term.snapshot()
+            }
+            .encode()
+            .is_ok()
+        );
     }
 
     #[test]
     fn terminal_retains_bounded_history_and_recovers_after_long_sequences() {
-        let mut terminal = Terminal::new(Size::DEFAULT);
+        let mut terminal = Terminal::with_scrollback(Size::DEFAULT, 256);
         for i in 0..256 {
             let size = Size::new(1 + i % 120, 1 + i % 300).unwrap();
             terminal.resize(size);
@@ -182,7 +933,7 @@ mod tests {
                 terminal.advance(&[b'x'; 8192], false);
             }
             terminal.advance(b"\x07", false);
-            assert!(terminal.0.screen().scrollback_len() <= SCROLLBACK);
+            assert!(terminal.scrollback_len() <= 256);
             assert!(terminal.snapshot().len() < teatime_protocol::MAX_RESPONSE);
         }
         terminal.resize(Size::DEFAULT);
