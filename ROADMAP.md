@@ -4,7 +4,7 @@ This document provides a comprehensive, evidence-based feature gap analysis of t
 
 > **Relationship to existing roadmap:** This document expands and operationalizes the high-level phases in [docs/roadmap.md](docs/roadmap.md) with concrete feature mappings, architectural prerequisites, protocol/crate impacts, and acceptance criteria.
 >
-> **Implementation progress:** **P0** ([ADR 0006](docs/adr/0006-server-lifecycle-and-cli.md)), **P1** ([ADR 0007](docs/adr/0007-action-dispatcher-and-keybindings.md)), **P2** ([ADR 0008](docs/adr/0008-server-multiplexing-and-client-ipc.md)), **P3** ([ADR 0009](docs/adr/0009-deep-scrollback-search-and-terminal-fidelity.md)), and **P4** ([ADR 0010](docs/adr/0010-layered-configuration-and-lua.md)) are implemented and verified. **P5** ([ADR 0011](docs/adr/0011-remote-transport-and-tailscale.md)) is implemented, with live tailnet verification pending. **P6 (Desktop UI/UX Redesign & Maximum Terminal Space)** is currently the **highest active priority (next up)**, followed by **P7**.
+> **Implementation progress:** **P0** ([ADR 0006](docs/adr/0006-server-lifecycle-and-cli.md)), **P1** ([ADR 0007](docs/adr/0007-action-dispatcher-and-keybindings.md)), **P2** ([ADR 0008](docs/adr/0008-server-multiplexing-and-client-ipc.md)), **P3** ([ADR 0009](docs/adr/0009-deep-scrollback-search-and-terminal-fidelity.md)), **P4** ([ADR 0010](docs/adr/0010-layered-configuration-and-lua.md)), and **P6 (Desktop UI/UX Redesign & Maximum Terminal Space)** are implemented and verified. **P5** ([ADR 0011](docs/adr/0011-remote-transport-and-tailscale.md)) is implemented, with live tailnet verification pending. **P7 (Provider-Neutral Agent Integration & Cross-Platform Validation)** is next up.
 
 ---
 
@@ -195,7 +195,7 @@ Before implementing major roadmap items, the following structural decisions shou
 
 Phases are ordered by architectural dependency, operational leverage, and risk reduction. Every phase must keep `teatimed` graphics-free, maintain `docs/protocol.md` and `docs/adr/` in sync, and pass `cargo fmt`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, headless builds (`--no-default-features`), and `cargo build --workspace --release`.
 
-> **Current Top Priority:** [Priority 6 (P6) — Desktop UI/UX Redesign, Modern Neutral Styling & Maximum Terminal Space](#priority-6-p6--desktop-uiux-redesign-modern-neutral-styling--maximum-terminal-space-current-top-priority--next-up) is prioritized first among all open work.
+> **Next Up:** [Priority 7 (P7) — Provider-Neutral Agent Integration & Cross-Platform Validation](#priority-7-p7--provider-neutral-agent-integration--cross-platform-validation) is next after P6.
 
 ### Priority 0 (P0) — CLI Completeness, Server Lifecycle & Transport Parity *(Completed — ADR 0006)*
 
@@ -354,7 +354,7 @@ Phases are ordered by architectural dependency, operational leverage, and risk r
 
 ---
 
-### Priority 6 (P6) — Desktop UI/UX Redesign, Modern Neutral Styling & Maximum Terminal Space *(Current Top Priority — Next Up)*
+### Priority 6 (P6) — Desktop UI/UX Redesign, Modern Neutral Styling & Maximum Terminal Space *(Completed)*
 
 **Why highest priority now:** The current GUI chrome, windows, and dialogs (`crates/teatime/src/gui/mod.rs`, `settings.rs`, `terminal.rs`) carry an unrefined initial layout and a muddy green/yellow-beige palette ("AI tint"), waste vertical and perimeter space with a multi-row toolbar and large outer margins, and present raw unstyled `egui::Window` modals and flat ungrouped settings. Redesigning the desktop UI/UX now establishes a sleek, modern, minimalist native feel where the terminal canvas comes first before wider distribution and agent workflows.
 

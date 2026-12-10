@@ -10,7 +10,14 @@ JSON. `teatime config show` shows the effective configuration.
 
 ```lua
 teatime.config {
-  appearance = { toolbar = "left", icon = "midnight" },
+  appearance = {
+    toolbar = "left",
+    padding = 4,
+    auto_hide_tab_bar = false,
+    dark_theme = "Obsidian",
+    light_theme = "Paper",
+    icon = "midnight",
+  },
   terminal = { font_family = "DejaVu Sans Mono", font_size = 16 },
   keybindings = { prefix = "Ctrl+A" },
 }

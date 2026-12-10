@@ -10,7 +10,7 @@ panes. Store window geometry and layouts as client state.
 | --- | --- | --- |
 | Configuration and entry points | Extend `teatime` with typed XDG storage, configuration commands and server dispatch. | CLI and settings read the same schema. Validation, migration, concurrent writes and atomic replacement have tests. |
 | Native window and terminal | Add optional eframe, a bounded attachment worker and a terminal renderer. | No-argument launch or `gui` opens a native window and can start the daemon. A real shell renders and accepts input. Closing and reattaching preserves the shell. Headless Cargo builds omit the GUI stack. |
-| Appearance and layouts | Add first-run onboarding, settings, themes, clipboard, native viewports and persisted tab/split layouts. | All four toolbar positions preserve the active layout. Live appearance changes keep attachments open. Fixture themes round-trip and invalid themes fail validation. |
+| Appearance and layouts | Add first-run onboarding, grouped settings, neutral chrome and themes, clipboard, native viewports, floating overlays and persisted tab/split layouts. | All four chrome bar positions preserve the active layout. Auto-hide single-tab mode and configurable canvas padding maximize terminal viewport space. Floating overlays (`Find`, prefix chord, status pills) never resize the PTY. Live appearance changes keep attachments open. Fixture themes round-trip and invalid themes fail validation. |
 | Desktop integration and verification | Package the launcher and original icon and verify X11 and Wayland separately. | The desktop entry launches `teatime`, headless tests still pass, and the GUI is exercised on each available compositor. |
 
 Use eframe and winit for native windows, input and clipboard with the Glow
