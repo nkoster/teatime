@@ -114,6 +114,7 @@ pub struct Client {
     pub reader: FrameReader<Reader>,
     writer: Writer,
     timeout: Duration,
+    negotiated: u32,
     _proxy: Option<Child>,
     stderr: Option<JoinHandle<String>>,
 }
@@ -134,6 +135,16 @@ impl Client {
         capabilities: u32,
         io_timeout: Duration,
     ) -> io::Result<Self> {
+        Self::connect_negotiated(target, capabilities, 0, io_timeout).await
+    }
+
+    pub async fn connect_negotiated(
+        target: &Target,
+        required: u32,
+        optional: u32,
+        io_timeout: Duration,
+    ) -> io::Result<Self> {
+        let advertised = required | optional;
         let (reader, writer, proxy, stderr): (Reader, Writer, _, _) = match target {
             Target::Local(path) => {
                 let stream = timeout(io_timeout, UnixStream::connect(path))
@@ -181,6 +192,7 @@ impl Client {
             reader: FrameReader::new(reader, Incoming::Responses),
             writer,
             timeout: io_timeout,
+            negotiated: 0,
             _proxy: proxy,
             stderr,
         };
@@ -189,26 +201,31 @@ impl Client {
                 .send(Message::Hello {
                     min: VERSION,
                     max: VERSION,
-                    capabilities,
+                    capabilities: advertised,
                 })
                 .await?;
-            if client.receive().await?
-                != (Message::Welcome {
+            match client.receive().await? {
+                Message::Welcome {
                     version: VERSION,
                     capabilities,
-                })
-            {
-                return Err(invalid(
+                } if capabilities & required == required => {
+                    client.negotiated = capabilities;
+                    Ok(())
+                }
+                _ => Err(invalid(
                     "daemon did not negotiate the requested protocol capabilities",
-                ));
+                )),
             }
-            Ok(())
         }
         .await;
         if let Err(error) = handshake {
             return Err(client.enrich_error(error).await);
         }
         Ok(client)
+    }
+
+    pub fn supports(&self, capability: u32) -> bool {
+        self.negotiated & capability == capability
     }
 
     /// Connects directly first (avoiding spurious probe connections) and only starts
@@ -220,7 +237,19 @@ impl Client {
         state_dir: Option<&Path>,
         auto_start: bool,
     ) -> io::Result<Self> {
-        match Self::connect_with_timeout(target, capabilities, io_timeout).await {
+        Self::connect_auto_negotiated(target, capabilities, 0, io_timeout, state_dir, auto_start)
+            .await
+    }
+
+    pub async fn connect_auto_negotiated(
+        target: &Target,
+        required: u32,
+        optional: u32,
+        io_timeout: Duration,
+        state_dir: Option<&Path>,
+        auto_start: bool,
+    ) -> io::Result<Self> {
+        match Self::connect_negotiated(target, required, optional, io_timeout).await {
             Ok(client) => Ok(client),
             Err(error)
                 if auto_start
@@ -232,7 +261,7 @@ impl Client {
                 if let (Target::Local(path), Some(state)) = (target, state_dir) {
                     tracing::debug!(socket = %path.display(), "starting local daemon on demand");
                     start_local_with_timeout(path, state, true, io_timeout).await?;
-                    Self::connect_with_timeout(target, capabilities, io_timeout).await
+                    Self::connect_negotiated(target, required, optional, io_timeout).await
                 } else {
                     Err(error)
                 }
