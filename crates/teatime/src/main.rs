@@ -4,6 +4,7 @@ mod action;
 mod cli;
 mod client;
 mod config;
+mod control;
 #[cfg(feature = "gui")]
 mod gui;
 mod keybind;
@@ -19,15 +20,20 @@ use std::{
     time::Duration,
 };
 
-use teatime_protocol::{ANSI_DISPLAY, ErrorCode, MAX_INPUT, Message, Name, Size, VERSION, invalid};
+use teatime_protocol::{
+    ANSI_DISPLAY, ErrorCode, LayoutNode, MAX_INPUT, MULTI_ATTACH, MULTIPLEX, Message, Name,
+    SessionLayout, Size, SplitAxis, VERSION, invalid,
+};
 use teatime_unix::default_socket;
 use tokio::{
     signal::unix::{Signal, SignalKind, signal},
     time::{Instant, timeout, timeout_at},
 };
 
+use action::Action;
 use cli::{
-    Command, GlobalOptions, MAIN_USAGE, ParseOutcome, ServerCommand, ServerSpec, SessionTarget,
+    Command, GlobalOptions, MAIN_USAGE, PaneCommand, ParseOutcome, ServerCommand, ServerSpec,
+    SessionCommand, SessionTarget, WindowCommand,
 };
 use client::{Client, StartOutcome, Target, require_response};
 use config::{Config, Theme};
@@ -119,7 +125,7 @@ fn graphical(options: &GlobalOptions, settings: bool) -> io::Result<u8> {
     };
     #[cfg(feature = "gui")]
     {
-        gui::run(socket, settings).map(|()| 0)
+        gui::run(socket, settings, options.client_label.clone()).map(|()| 0)
     }
     #[cfg(not(feature = "gui"))]
     {
@@ -462,15 +468,17 @@ async fn run_session_command(
                     }
                 }
             };
-            let client = Client::connect_auto(
+            let optional = if options.exclusive { 0 } else { MULTI_ATTACH };
+            let client = Client::connect_auto_negotiated(
                 &target,
                 ANSI_DISPLAY,
+                optional,
                 options.timeout,
                 state_dir,
                 auto_start,
             )
             .await?;
-            attach(client, name).await
+            attach(client, AttachTarget::Session(name)).await
         }
         Command::Connect { server, session } => {
             if options.server.is_some() {
@@ -524,15 +532,250 @@ async fn run_session_command(
                     }
                 }
             };
-            let client = Client::connect_auto(
+            let optional = if options.exclusive { 0 } else { MULTI_ATTACH };
+            let client = Client::connect_auto_negotiated(
                 &target,
                 ANSI_DISPLAY,
+                optional,
                 options.timeout,
                 state_dir,
                 auto_start,
             )
             .await?;
-            attach(client, name).await
+            attach(client, AttachTarget::Session(name)).await
+        }
+        Command::Session(SessionCommand::Layout(name)) => {
+            let target = Target::resolve(options.server.as_ref(), config)?;
+            let mut client = Client::connect_auto(
+                &target,
+                ANSI_DISPLAY | MULTIPLEX,
+                options.timeout,
+                state_dir,
+                auto_start,
+            )
+            .await?;
+            client.send(Message::LayoutQuery(name)).await?;
+            let Message::Layout(layout) = client.receive().await? else {
+                return Err(invalid("unexpected daemon layout response"));
+            };
+            if options.json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&layout_to_json(&layout))?
+                );
+            } else {
+                print_layout(&layout)?;
+            }
+            Ok(0)
+        }
+        Command::Window(win_cmd) => {
+            let target = Target::resolve(options.server.as_ref(), config)?;
+            let mut client = Client::connect_auto(
+                &target,
+                ANSI_DISPLAY | MULTIPLEX,
+                options.timeout,
+                state_dir,
+                auto_start,
+            )
+            .await?;
+            match win_cmd {
+                WindowCommand::New { session, title } => {
+                    client.send(Message::NewWindow { session, title }).await?;
+                    let Message::PaneCreated {
+                        window_id,
+                        pane_id,
+                        pid,
+                    } = client.receive().await?
+                    else {
+                        return Err(invalid("unexpected new-window response"));
+                    };
+                    if options.json {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&serde_json::json!({
+                                "window_id": window_id,
+                                "pane_id": pane_id,
+                                "pid": pid,
+                            }))?
+                        );
+                    } else {
+                        println!("{window_id}\t{pane_id}\t{pid}");
+                    }
+                    Ok(0)
+                }
+                WindowCommand::Rename {
+                    session,
+                    window_id,
+                    title,
+                } => {
+                    client
+                        .send(Message::RenameWindow {
+                            session,
+                            window_id,
+                            title,
+                        })
+                        .await?;
+                    match client.receive().await? {
+                        Message::Ok => Ok(0),
+                        _ => Err(invalid("unexpected rename-window response")),
+                    }
+                }
+            }
+        }
+        Command::Pane(pane_cmd) => {
+            let target = Target::resolve(options.server.as_ref(), config)?;
+            match pane_cmd {
+                PaneCommand::Split {
+                    session,
+                    pane_id,
+                    axis,
+                } => {
+                    let mut client = Client::connect_auto(
+                        &target,
+                        ANSI_DISPLAY | MULTIPLEX,
+                        options.timeout,
+                        state_dir,
+                        auto_start,
+                    )
+                    .await?;
+                    client
+                        .send(Message::SplitPane {
+                            session,
+                            pane_id,
+                            axis,
+                        })
+                        .await?;
+                    let Message::PaneCreated {
+                        window_id,
+                        pane_id,
+                        pid,
+                    } = client.receive().await?
+                    else {
+                        return Err(invalid("unexpected split-pane response"));
+                    };
+                    if options.json {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&serde_json::json!({
+                                "window_id": window_id,
+                                "pane_id": pane_id,
+                                "pid": pid,
+                            }))?
+                        );
+                    } else {
+                        println!("{window_id}\t{pane_id}\t{pid}");
+                    }
+                    Ok(0)
+                }
+                PaneCommand::Close { session, pane_id } => {
+                    let mut client = Client::connect_with_timeout(
+                        &target,
+                        ANSI_DISPLAY | MULTIPLEX,
+                        options.timeout,
+                    )
+                    .await?;
+                    client.send(Message::ClosePane { session, pane_id }).await?;
+                    match client.receive().await? {
+                        Message::Ok => Ok(0),
+                        _ => Err(invalid("unexpected close-pane response")),
+                    }
+                }
+                PaneCommand::Select {
+                    session,
+                    window_id,
+                    pane_id,
+                } => {
+                    let mut client = Client::connect_with_timeout(
+                        &target,
+                        ANSI_DISPLAY | MULTIPLEX,
+                        options.timeout,
+                    )
+                    .await?;
+                    client
+                        .send(Message::SelectPane {
+                            session,
+                            window_id,
+                            pane_id,
+                        })
+                        .await?;
+                    match client.receive().await? {
+                        Message::Ok => Ok(0),
+                        _ => Err(invalid("unexpected select-pane response")),
+                    }
+                }
+                PaneCommand::Resize {
+                    session,
+                    pane_id,
+                    share_milli,
+                } => {
+                    let mut client = Client::connect_with_timeout(
+                        &target,
+                        ANSI_DISPLAY | MULTIPLEX,
+                        options.timeout,
+                    )
+                    .await?;
+                    client
+                        .send(Message::ResizeSplit {
+                            session,
+                            pane_id,
+                            share_milli,
+                        })
+                        .await?;
+                    match client.receive().await? {
+                        Message::Ok => Ok(0),
+                        _ => Err(invalid("unexpected resize-split response")),
+                    }
+                }
+                PaneCommand::Attach { pane_id } => {
+                    let optional = if options.exclusive { 0 } else { MULTI_ATTACH };
+                    let client = Client::connect_auto_negotiated(
+                        &target,
+                        ANSI_DISPLAY | MULTIPLEX,
+                        optional,
+                        options.timeout,
+                        state_dir,
+                        auto_start,
+                    )
+                    .await?;
+                    attach(client, AttachTarget::Pane(pane_id)).await
+                }
+            }
+        }
+        Command::Clients => {
+            let clients = control::list_clients(options.timeout).await?;
+            if options.json {
+                println!("{}", serde_json::to_string_pretty(&clients)?);
+            } else {
+                let mut out = io::stdout().lock();
+                for c in clients {
+                    writeln!(
+                        out,
+                        "{}\t{}\t{}\t{}",
+                        c.id,
+                        c.label.as_deref().unwrap_or("-"),
+                        c.pid,
+                        c.windows
+                    )?;
+                }
+            }
+            Ok(0)
+        }
+        Command::Action { name, args_json } => {
+            let action = parse_cli_action(&name, args_json.as_deref())?;
+            let client =
+                control::resolve_client(options.client.as_deref(), options.timeout).await?;
+            control::dispatch_to_client(&client, action, options.timeout).await?;
+            if options.json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "ok": true,
+                        "client": client.id,
+                        "action": name,
+                    }))?
+                );
+            }
+            Ok(0)
         }
         _ => Err(invalid("expected a session command")),
     }
@@ -667,7 +910,128 @@ fn configure(args: &[String], json: bool) -> io::Result<()> {
     Ok(())
 }
 
-async fn attach(mut client: Client, name: Name) -> io::Result<u8> {
+enum AttachTarget {
+    Session(Name),
+    Pane(u32),
+}
+
+fn parse_cli_action(name: &str, args_json: Option<&str>) -> io::Result<Action> {
+    let payload = match args_json {
+        Some(raw) => {
+            let args: serde_json::Value = serde_json::from_str(raw)
+                .map_err(|e| invalid(format!("invalid action args JSON: {e}")))?;
+            serde_json::json!({ "action": name, "args": args })
+        }
+        None => serde_json::json!({ "action": name }),
+    };
+    let action: Action = serde_json::from_value(payload)
+        .map_err(|e| invalid(format!("invalid action '{name}': {e}")))?;
+    action.validate()?;
+    Ok(action)
+}
+
+fn layout_to_json(layout: &SessionLayout) -> serde_json::Value {
+    serde_json::json!({
+        "session": layout.session.to_string(),
+        "active_window": layout.active_window,
+        "windows": layout.windows.iter().map(|w| {
+            serde_json::json!({
+                "id": w.id,
+                "title": w.title,
+                "active_pane": w.active_pane,
+                "root": layout_node_to_json(&w.root),
+            })
+        }).collect::<Vec<_>>(),
+    })
+}
+
+fn layout_node_to_json(node: &LayoutNode) -> serde_json::Value {
+    match node {
+        LayoutNode::Leaf {
+            pane_id,
+            pid,
+            attachments,
+        } => serde_json::json!({
+            "type": "pane",
+            "pane_id": pane_id,
+            "pid": pid,
+            "attachments": attachments,
+        }),
+        LayoutNode::Split {
+            axis,
+            share_milli,
+            first,
+            second,
+        } => serde_json::json!({
+            "type": "split",
+            "axis": match axis {
+                SplitAxis::Horizontal => "horizontal",
+                SplitAxis::Vertical => "vertical",
+            },
+            "share_milli": share_milli,
+            "first": layout_node_to_json(first),
+            "second": layout_node_to_json(second),
+        }),
+    }
+}
+
+fn print_layout(layout: &SessionLayout) -> io::Result<()> {
+    let mut out = io::stdout().lock();
+    writeln!(
+        out,
+        "session\t{}\tactive_window={}",
+        layout.session, layout.active_window
+    )?;
+    for w in &layout.windows {
+        let marker = if w.id == layout.active_window {
+            "*"
+        } else {
+            " "
+        };
+        let title = if w.title.is_empty() {
+            "-"
+        } else {
+            w.title.as_str()
+        };
+        writeln!(
+            out,
+            "{marker} window {} title={title} active_pane={}",
+            w.id, w.active_pane
+        )?;
+        print_layout_node(&mut out, &w.root, 2)?;
+    }
+    Ok(())
+}
+
+fn print_layout_node(out: &mut impl Write, node: &LayoutNode, indent: usize) -> io::Result<()> {
+    let pad = " ".repeat(indent);
+    match node {
+        LayoutNode::Leaf {
+            pane_id,
+            pid,
+            attachments,
+        } => writeln!(
+            out,
+            "{pad}pane {pane_id} pid={pid} attachments={attachments}"
+        ),
+        LayoutNode::Split {
+            axis,
+            share_milli,
+            first,
+            second,
+        } => {
+            let axis_name = match axis {
+                SplitAxis::Horizontal => "horizontal",
+                SplitAxis::Vertical => "vertical",
+            };
+            writeln!(out, "{pad}split {axis_name} share={share_milli}/1000")?;
+            print_layout_node(out, first, indent + 2)?;
+            print_layout_node(out, second, indent + 2)
+        }
+    }
+}
+
+async fn attach(mut client: Client, target: AttachTarget) -> io::Result<u8> {
     let mut tty = Tty::open()?;
     let size = tty.size()?;
     let resize = signal(SignalKind::window_change())?;
@@ -681,7 +1045,7 @@ async fn attach(mut client: Client, name: Name) -> io::Result<u8> {
         _ = terminate.recv() => Ok(143),
         _ = hangup.recv() => Ok(129),
         _ = quit.recv() => Ok(131),
-        result = start_attachment(&mut client, &mut tty, name, size, resize) => result,
+        result = start_attachment(&mut client, &mut tty, target, size, resize) => result,
     };
     drop(client);
     let restored = timeout(Duration::from_secs(1), tty.leave()).await;
@@ -693,12 +1057,16 @@ async fn attach(mut client: Client, name: Name) -> io::Result<u8> {
 async fn start_attachment(
     client: &mut Client,
     tty: &mut Tty,
-    name: Name,
+    target: AttachTarget,
     size: Size,
     resize: Signal,
 ) -> io::Result<u8> {
     let io_timeout = client.timeout();
-    client.send(Message::Attach { name, size }).await?;
+    let request = match target {
+        AttachTarget::Session(name) => Message::Attach { name, size },
+        AttachTarget::Pane(pane_id) => Message::AttachPane { pane_id, size },
+    };
+    client.send(request).await?;
     let Message::Snapshot {
         seq: 0,
         size: actual,
@@ -707,12 +1075,17 @@ async fn start_attachment(
     else {
         return Err(invalid("expected initial terminal snapshot"));
     };
-    if size != actual {
+    let valid_size = if client.supports(MULTI_ATTACH) {
+        actual.rows() <= size.rows() && actual.cols() <= size.cols()
+    } else {
+        size == actual
+    };
+    if !valid_size {
         return Err(invalid("daemon attached at an unexpected terminal size"));
     }
 
     timeout(io_timeout, tty.enter()).await??;
-    present(client, tty, size, ansi, resize).await
+    present(client, tty, actual, ansi, resize).await
 }
 
 async fn present(
