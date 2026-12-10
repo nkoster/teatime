@@ -9,8 +9,9 @@ use std::{
 };
 
 use teatime_protocol::{
-    ANSI_DISPLAY, ErrorCode, FrameReader, HISTORY, Incoming, MAX_INPUT, MAX_REQUEST, MAX_SESSIONS,
-    Message, Name, SERVER_CONTROL, SessionInfo, Size, VERSION, write_frame,
+    ANSI_DISPLAY, ErrorCode, FrameReader, HISTORY, Incoming, LayoutNode, MAX_INPUT, MAX_REQUEST,
+    MAX_SESSIONS, MULTI_ATTACH, MULTIPLEX, Message, Name, SERVER_CONTROL, SessionInfo, Size,
+    SplitAxis, VERSION, write_frame,
 };
 use tokio::{
     io::AsyncWriteExt,
@@ -949,6 +950,363 @@ async fn negotiated_server_control_reports_status_and_shuts_down_gracefully() {
     }
     assert!(!daemon.socket.exists());
     assert_reaped(pid);
+}
+
+#[tokio::test]
+async fn multi_client_attach_syncs_output_reconciles_size_and_isolates_slow_peer() {
+    let daemon = Daemon::start().await;
+    let name = "shared-multi".parse::<Name>().unwrap();
+    daemon.create(&name).await;
+
+    let attach_shared = |socket: PathBuf, size: Size| {
+        let name = name.clone();
+        async move {
+            let mut peer = Peer::open(&socket).await;
+            peer.send(Message::Hello {
+                min: VERSION,
+                max: VERSION,
+                capabilities: ANSI_DISPLAY | MULTI_ATTACH,
+            })
+            .await;
+            assert_eq!(
+                peer.receive().await,
+                Message::Welcome {
+                    version: VERSION,
+                    capabilities: ANSI_DISPLAY | MULTI_ATTACH,
+                }
+            );
+            peer.send(Message::Attach { name, size }).await;
+            let first = peer.receive().await;
+            let actual = match &first {
+                Message::Snapshot {
+                    seq: 0,
+                    size: actual,
+                    ..
+                } => *actual,
+                other => panic!("expected initial snapshot, got {other:?}"),
+            };
+            let mut display = Display {
+                terminal: vt100::Parser::new(actual.rows(), actual.cols(), 0),
+                seq: None,
+            };
+            display.apply(first);
+            (display, peer, actual)
+        }
+    };
+
+    let big = Size::new(30, 100).unwrap();
+    let small = Size::new(20, 80).unwrap();
+
+    // First client attaches at 30x100.
+    let (mut d1, mut p1, s1) = attach_shared(daemon.socket.clone(), big).await;
+    assert_eq!(s1, big);
+
+    // Second client attaches at 20x80 -> effective size becomes 20x80 for both.
+    let (mut d2, mut p2, s2) = attach_shared(daemon.socket.clone(), small).await;
+    assert_eq!(s2, small);
+
+    // Client 1 receives a replacement Snapshot at 20x80.
+    timeout(WAIT, async {
+        loop {
+            let msg = p1.receive().await;
+            let resized = matches!(msg, Message::Snapshot { size: actual, .. } if actual == small);
+            d1.apply(msg);
+            if resized {
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
+
+    // Legacy exclusive client (without MULTI_ATTACH) is still rejected.
+    assert_error(
+        daemon
+            .request(Message::Attach {
+                name: name.clone(),
+                size: Size::DEFAULT,
+            })
+            .await,
+        ErrorCode::Attached,
+    );
+
+    // Input from client 2 reaches both clients and PTY reports 20x80.
+    p2.input(b"printf '\\nmulti-size-%s\\n' \"$(stty size)\"\r")
+        .await;
+    d1.until(&mut p1, "multi-size-20 80").await;
+    d2.until(&mut p2, "multi-size-20 80").await;
+
+    // Detaching the smaller client expands the remaining client back to 30x100.
+    p2.detach().await;
+    drop(p2);
+    timeout(WAIT, async {
+        loop {
+            let msg = p1.receive().await;
+            let expanded = matches!(msg, Message::Snapshot { size: actual, .. } if actual == big);
+            d1.apply(msg);
+            if expanded {
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
+
+    // Attach a third peer at 120x300 that never reads; flood output while p1 actively drains
+    // frames in a concurrent task and confirm ONLY p_slow is evicted while p1 stays healthy.
+    let flood_size = Size::new(120, 300).unwrap();
+    p1.send(Message::Resize(flood_size)).await;
+    timeout(WAIT, async {
+        loop {
+            let msg = p1.receive().await;
+            let resized =
+                matches!(msg, Message::Snapshot { size: actual, .. } if actual == flood_size);
+            d1.apply(msg);
+            if resized {
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    let (_d_slow, mut p_slow, _) = attach_shared(daemon.socket.clone(), flood_size).await;
+    p1.input(b"yes 0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ | head -n 40000; printf '\\033[2J\\033[Hhealthy-%s\\n' alive; touch multi-done\r").await;
+
+    // Drain p1 continuously at wire speed (verifying monotonic sequence numbers)
+    // while p_slow never reads.
+    let mut seq = d1.seq.unwrap();
+    let mut saw_healthy = false;
+    timeout(WAIT, async {
+        while !saw_healthy {
+            let msg = p1.receive().await;
+            let (next, ansi) = match &msg {
+                Message::Snapshot { seq, ansi, .. } | Message::Update { seq, ansi } => (*seq, ansi),
+                other => panic!("unexpected frame on healthy peer: {other:?}"),
+            };
+            assert_eq!(next, seq + 1);
+            seq = next;
+            if ansi.contains("healthy-alive") {
+                saw_healthy = true;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    d1.seq = Some(seq);
+    daemon.wait_for_file("multi-done").await;
+
+    timeout(WAIT, async {
+        loop {
+            match p_slow.reader.read().await {
+                Ok(Some(_)) => {}
+                Ok(None) => break,
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::UnexpectedEof | io::ErrorKind::ConnectionReset
+                    ) =>
+                {
+                    break;
+                }
+                Err(error) => panic!("unexpected slow-peer error: {error}"),
+            }
+        }
+    })
+    .await
+    .unwrap();
+
+    // Healthy peer can still interact normally.
+    p1.input(b"printf 'still-%s\\n' ok\r").await;
+    d1.until(&mut p1, "still-ok").await;
+    assert_eq!(daemon.request(Message::Kill(name)).await, Message::Ok);
+}
+
+#[tokio::test]
+async fn server_owned_multiplexing_windows_panes_split_close_and_kill_reap() {
+    let daemon = Daemon::start().await;
+    let name = "mux".parse::<Name>().unwrap();
+    let pid1 = daemon.create(&name).await;
+
+    let mux_request = |socket: PathBuf, req: Message| async move {
+        let mut peer = Peer::open(&socket).await;
+        peer.send(Message::Hello {
+            min: VERSION,
+            max: VERSION,
+            capabilities: ANSI_DISPLAY | MULTIPLEX,
+        })
+        .await;
+        assert_eq!(
+            peer.receive().await,
+            Message::Welcome {
+                version: VERSION,
+                capabilities: ANSI_DISPLAY | MULTIPLEX,
+            }
+        );
+        peer.send(req).await;
+        peer.receive().await
+    };
+
+    // Without MULTIPLEX negotiated, LayoutQuery is rejected.
+    assert_error(
+        daemon.request(Message::LayoutQuery(name.clone())).await,
+        ErrorCode::Invalid,
+    );
+
+    // Initial layout has 1 window and 1 pane.
+    let Message::Layout(initial) =
+        mux_request(daemon.socket.clone(), Message::LayoutQuery(name.clone())).await
+    else {
+        panic!("expected Layout");
+    };
+    assert_eq!(initial.windows.len(), 1);
+    let win1 = initial.windows[0].id;
+    let pane1 = initial.windows[0].active_pane;
+
+    // Split pane 1 horizontally -> creates pane 2 with its own live shell PID.
+    let Message::PaneCreated {
+        window_id,
+        pane_id: pane2,
+        pid: pid2,
+    } = mux_request(
+        daemon.socket.clone(),
+        Message::SplitPane {
+            session: name.clone(),
+            pane_id: pane1,
+            axis: SplitAxis::Horizontal,
+        },
+    )
+    .await
+    else {
+        panic!("expected PaneCreated");
+    };
+    assert_eq!(window_id, win1);
+    assert_ne!(pane2, pane1);
+    assert_ne!(pid2, pid1);
+
+    // Attach directly to pane 2 via AttachPane and run a command.
+    let mut pane2_peer = Peer::open(&daemon.socket).await;
+    pane2_peer
+        .send(Message::Hello {
+            min: VERSION,
+            max: VERSION,
+            capabilities: ANSI_DISPLAY | MULTI_ATTACH | MULTIPLEX,
+        })
+        .await;
+    let _ = pane2_peer.receive().await;
+    pane2_peer
+        .send(Message::AttachPane {
+            pane_id: pane2,
+            size: Size::DEFAULT,
+        })
+        .await;
+    let mut pane2_display = Display {
+        terminal: vt100::Parser::new(Size::DEFAULT.rows(), Size::DEFAULT.cols(), 0),
+        seq: None,
+    };
+    pane2_display.apply(pane2_peer.receive().await);
+    pane2_peer.input(b"printf '\\npane-two-%s\\n' live\r").await;
+    pane2_display.until(&mut pane2_peer, "pane-two-live").await;
+
+    // Create a second window, rename window 1, resize split, and query layout.
+    let Message::PaneCreated {
+        window_id: win2,
+        pane_id: pane3,
+        pid: pid3,
+    } = mux_request(
+        daemon.socket.clone(),
+        Message::NewWindow {
+            session: name.clone(),
+            title: "logs".into(),
+        },
+    )
+    .await
+    else {
+        panic!("expected PaneCreated for window 2");
+    };
+    assert_ne!(win2, win1);
+    assert_ne!(pane3, pane2);
+    assert_eq!(
+        mux_request(
+            daemon.socket.clone(),
+            Message::RenameWindow {
+                session: name.clone(),
+                window_id: win1,
+                title: "editor".into(),
+            },
+        )
+        .await,
+        Message::Ok
+    );
+    assert_eq!(
+        mux_request(
+            daemon.socket.clone(),
+            Message::ResizeSplit {
+                session: name.clone(),
+                pane_id: pane2,
+                share_milli: 650,
+            },
+        )
+        .await,
+        Message::Ok
+    );
+    assert_eq!(
+        mux_request(
+            daemon.socket.clone(),
+            Message::SelectPane {
+                session: name.clone(),
+                window_id: win1,
+                pane_id: pane1,
+            },
+        )
+        .await,
+        Message::Ok
+    );
+
+    let Message::Layout(layout) =
+        mux_request(daemon.socket.clone(), Message::LayoutQuery(name.clone())).await
+    else {
+        panic!("expected Layout");
+    };
+    assert_eq!(layout.active_window, win1);
+    assert_eq!(layout.windows.len(), 2);
+    assert_eq!(layout.windows[0].title, "editor");
+    assert_eq!(layout.windows[1].title, "logs");
+    assert!(matches!(
+        &layout.windows[0].root,
+        LayoutNode::Split {
+            axis: SplitAxis::Horizontal,
+            share_milli: 650,
+            first,
+            second,
+        } if matches!(first.as_ref(), LayoutNode::Leaf { pane_id, .. } if *pane_id == pane1)
+            && matches!(second.as_ref(), LayoutNode::Leaf { pane_id, attachments: 1, .. } if *pane_id == pane2)
+    ));
+
+    // Close pane 2 explicitly -> confirms reaping while pane 1 and pane 3 survive.
+    drop(pane2_peer);
+    assert_eq!(
+        mux_request(
+            daemon.socket.clone(),
+            Message::ClosePane {
+                session: name.clone(),
+                pane_id: pane2,
+            },
+        )
+        .await,
+        Message::Ok
+    );
+    assert_reaped(pid2);
+    signal(pid1, 0).unwrap();
+    signal(pid3, 0).unwrap();
+
+    // Kill the session -> reaps all remaining panes across all windows.
+    assert_eq!(
+        daemon.request(Message::Kill(name.clone())).await,
+        Message::Ok
+    );
+    assert_reaped(pid1);
+    assert_reaped(pid3);
+    assert!(daemon.list().await.is_empty());
 }
 
 fn race(daemon: &Daemon, request: impl Fn(u16) -> Message) -> JoinSet<(Message, Peer)> {
