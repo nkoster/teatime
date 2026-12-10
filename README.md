@@ -40,7 +40,7 @@ Use `teatime server run` (or bare `teatime server`) for a foreground daemon, and
 `teatime server install` / `uninstall` for login/boot user service management.
 CLI session commands auto-start a missing local daemon by default (override with
 `--autostart` / `--no-autostart`) and support `-S`/`--server` (local path,
-`unix://`, `ssh://`, or a configured remote host label), `--timeout`, `--color`,
+`unix://`, `ssh://`, `tailscale://`, or a configured remote host label), `--timeout`, `--color`,
 `-v`/`--verbose`, `--json`, `teatime connect user@host`, and
 `teatime attach user@host/dev`.
 
@@ -72,9 +72,11 @@ target/debug/teatime -C gui-1234 action client.sidebar.toggle
 ```
 
 The GUI's **View → History** reads up to 128 retained rows from the server.
-Sessions live until the shell exits or the daemon stops. For remote sessions,
-add an OpenSSH destination in Settings. The destination needs `teatime` on its
-remote PATH and a working OpenSSH authentication setup.
+Sessions live until the shell exits or the daemon stops. Manage remote
+destinations with `teatime remote add|list|remove|test|install`. Remote
+TTY and GUI attachments recover from connection loss using a fresh
+snapshot. Use a `tailscale://USER@HOST` destination for Tailscale SSH.
+See the [remote guide](docs/remote.md) for deployment and tailnet setup.
 
 On Linux, `make release` installs the binaries under `~/.local/bin`.
 `make install-desktop` installs the launcher and icon under the XDG data

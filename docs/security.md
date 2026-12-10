@@ -4,9 +4,12 @@ The daemon runs as the invoking user. That Unix account is the trust boundary.
 A same-UID peer can create, attach to, and end any of its sessions and can type
 arbitrary shell commands as that user. A different UID must be denied by the
 private socket directory and peer credentials. Root can bypass the boundary.
-The daemon exposes no network listener. Remote desktop sessions use the local
-OpenSSH client and a `teatime proxy` under the authenticated remote account.
-The client uses OpenSSH host verification and batch authentication.
+The daemon exposes no network listener. Remote sessions relay frames through
+`teatime proxy` under the authenticated remote Unix account. OpenSSH uses
+strict host-key verification and batch authentication. A `tailscale://`
+destination uses Tailscale SSH with tailnet-advertised host keys and tailnet
+SSH policy. The proxy connects through the same UID-checked socket.
+See [ADR 0011](adr/0011-remote-transport-and-tailscale.md).
 
 The socket parent must be owned by the daemon UID, private, and a real directory.
 A per-socket advisory lease prevents concurrent daemons from replacing each
@@ -27,11 +30,25 @@ socket under `$XDG_RUNTIME_DIR/teatime/clients/` (`0o700` directory, `0o600`
 socket) with the same peer-UID verification (`verify_peer`), 64 KiB frame size
 cap, and 5-second I/O deadline so `-C/--client` action dispatch cannot cross
 Unix user boundaries or depend on `teatimed` graphics state. The model
-synthesizes display output from parsed state. Clipboard, title and hyperlink
-escape requests are discarded. Graphical clipboard access is driven by user
-interaction. Further terminal escape and parser auditing, fuzzing and operation
-under hostile terminal output are required before offering a network listener
-outside SSH.
+synthesizes display output from parsed state. Clipboard escape requests are
+discarded. Titles and validated hyperlinks travel as structured metadata and
+opening a link requires user interaction. The wire decoder checks display
+sequences before forwarding a frame to a TTY, allowing only the projection's
+cursor, styling and input-mode operations. Scrollback styling accepts SGR;
+plain history, search previews and tool diagnostics reject or remove terminal
+controls. The layout parser verifies active IDs and rejects duplicates and
+oversized trees.
+
+A lost transport triggers a bounded reattachment window. Pending input is
+discarded, and IDs and sequence numbers are checked for each new projection.
+SSH diagnostics and management tool output are bounded. Remote deployment
+requires explicit confirmation and a verified executable before replacement
+under the remote user's home directory.
+
+The frame reader and VT parser run in seeded AddressSanitizer fuzz smokes.
+Property tests cover message round trips, limits and layout invariants.
+These checks cover the project's frame and projection paths. The operating
+system, OpenSSH and Tailscale retain their own trust and update boundaries.
 
 Local `init.lua` runs in a fresh bounded Lua VM. It receives a read-only
 declarative API and no standard-library access. The daemon does not execute Lua.

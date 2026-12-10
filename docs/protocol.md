@@ -127,3 +127,19 @@ a frame. It closes a stalled writer or an attachment whose output queue fills.
 Such a close can interrupt a frame in flight. Each replacement frame resets
 display attributes, cursor and supported input modes before redrawing. Display
 streams are generated from the server-owned terminal state.
+
+## Remote attachment recovery and response validation
+
+OpenSSH and Tailscale SSH carry the same framed stream through the remote
+account's Unix socket. Reconnection performs a new Hello/Welcome and Attach
+or AttachPane exchange. Its initial Snapshot starts at sequence zero. The
+client discards pending input and previous projection sequence state when
+the transport drops. Attach preserves the daemon's existing PTY and screen.
+
+Snapshot and Update contain complete ANSI projection operations. Valid
+sequences cover cursor position, cursor visibility and shape, erase display or
+line, SGR, keypad and cursor mode, bracketed paste and negotiated mouse modes.
+Receivers reject incomplete sequences, raw OSC/DCS and device queries.
+ScrollbackSlice rows accept SGR styling. HistoryText accepts plain text and
+line separators. Layout responses require unique window and pane IDs, with
+active IDs belonging to their corresponding layout.
