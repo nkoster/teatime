@@ -7,7 +7,7 @@ mod session;
 mod socket;
 pub mod terminal;
 
-pub use server::serve;
+pub use server::{ServerConfig, serve, serve_with_config};
 
 use teatime_protocol::{ErrorCode, Message};
 
