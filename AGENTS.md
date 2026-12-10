@@ -11,4 +11,5 @@ with docs/protocol.md and record significant changes in docs/adr/.
 Use foreground daemons and private temporary directories for integration tests.
 Test malformed frames, disconnects, resize, child exit, and shutdown alongside
 success paths. Before reporting completion, run formatting, Clippy, workspace
-tests and a workspace release build as listed in PROJECT.md.
+tests and a workspace release build as listed in PROJECT.md. Never push commits
+or tags to any Git remote; keep all Git operations local.
