@@ -435,3 +435,146 @@ fn cli_remote_ssh_transport_relays_commands_and_surfaces_stderr() {
 
     assert!(fixture.call(&["server", "stop"]).status.success());
 }
+
+#[tokio::test]
+async fn cli_server_multiplexing_and_client_control_ipc() {
+    use std::os::unix::fs::PermissionsExt;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::UnixListener;
+
+    let fixture = Fixture::new();
+    let _guard = StopOnDrop(&fixture);
+    assert!(fixture.call(&["server", "start"]).status.success());
+    assert!(fixture.call(&["new", "dev"]).status.success());
+
+    // Inspect initial server layout via CLI.
+    let layout_out = fixture.call(&["session", "layout", "dev", "--json"]);
+    assert!(layout_out.status.success(), "{layout_out:?}");
+    let layout: serde_json::Value = serde_json::from_slice(&layout_out.stdout).unwrap();
+    let win1 = layout["windows"][0]["id"].as_u64().unwrap();
+    let pane1 = layout["windows"][0]["active_pane"].as_u64().unwrap();
+
+    // Split pane 1, create window 2, rename window 1, resize split, and close pane 2.
+    let split_out = fixture.call(&[
+        "pane",
+        "split",
+        "dev",
+        &pane1.to_string(),
+        "right",
+        "--json",
+    ]);
+    assert!(split_out.status.success(), "{split_out:?}");
+    let split: serde_json::Value = serde_json::from_slice(&split_out.stdout).unwrap();
+    let pane2 = split["pane_id"].as_u64().unwrap();
+
+    let win_out = fixture.call(&["window", "new", "dev", "logs", "--json"]);
+    assert!(win_out.status.success(), "{win_out:?}");
+    let new_win: serde_json::Value = serde_json::from_slice(&win_out.stdout).unwrap();
+    assert!(new_win["window_id"].as_u64().unwrap() > win1);
+
+    assert!(
+        fixture
+            .call(&["window", "rename", "dev", &win1.to_string(), "main"])
+            .status
+            .success()
+    );
+    assert!(
+        fixture
+            .call(&["pane", "resize", "dev", &pane2.to_string(), "600"])
+            .status
+            .success()
+    );
+    assert!(
+        fixture
+            .call(&[
+                "pane",
+                "select",
+                "dev",
+                &win1.to_string(),
+                &pane1.to_string()
+            ])
+            .status
+            .success()
+    );
+    assert!(
+        fixture
+            .call(&["pane", "close", "dev", &pane2.to_string()])
+            .status
+            .success()
+    );
+
+    // Verify client-control IPC discovery (`teatime clients`) and `-C` action dispatch.
+    let clients_dir = fixture.0.join("teatime/clients");
+    fs::create_dir_all(&clients_dir).unwrap();
+    fs::set_permissions(&clients_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    let sock_path = clients_dir.join("gui-test.sock");
+    let listener = UnixListener::bind(&sock_path).unwrap();
+    fs::set_permissions(&sock_path, fs::Permissions::from_mode(0o600)).unwrap();
+
+    let sock_for_server = sock_path.clone();
+    let mock_client = tokio::spawn(async move {
+        let mut received_actions = Vec::new();
+        for _ in 0..3 {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut hdr = [0u8; 4];
+            stream.read_exact(&mut hdr).await.unwrap();
+            let len = u32::from_be_bytes(hdr) as usize;
+            let mut body = vec![0u8; len];
+            stream.read_exact(&mut body).await.unwrap();
+            let req: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            let reply = if req["type"] == "info" {
+                serde_json::json!({
+                    "type": "info",
+                    "id": "gui-test",
+                    "label": "desk",
+                    "pid": std::process::id(),
+                    "windows": 1,
+                    "socket": sock_for_server,
+                })
+            } else {
+                received_actions.push(req["action"].clone());
+                serde_json::json!({ "type": "ok" })
+            };
+            let out = serde_json::to_vec(&reply).unwrap();
+            stream
+                .write_all(&(out.len() as u32).to_be_bytes())
+                .await
+                .unwrap();
+            stream.write_all(&out).await.unwrap();
+        }
+        received_actions
+    });
+
+    // Spawn CLI invocations on blocking threads so the local mock_client task stays responsive.
+    let clients_out = tokio::task::spawn_blocking({
+        let mut cmd = fixture.command(&["clients", "--json"]);
+        move || cmd.output().unwrap()
+    })
+    .await
+    .unwrap();
+    assert!(clients_out.status.success(), "{clients_out:?}");
+    let clients_json: serde_json::Value = serde_json::from_slice(&clients_out.stdout).unwrap();
+    assert_eq!(clients_json[0]["id"], "gui-test");
+    assert_eq!(clients_json[0]["label"], "desk");
+
+    let action_out = tokio::task::spawn_blocking({
+        let mut cmd = fixture.command(&[
+            "-C",
+            "desk",
+            "action",
+            "pane.split",
+            "{\"direction\":\"right\"}",
+            "--json",
+        ]);
+        move || cmd.output().unwrap()
+    })
+    .await
+    .unwrap();
+    assert!(action_out.status.success(), "{action_out:?}");
+    let actions = timeout(WAIT, mock_client).await.unwrap().unwrap();
+    assert_eq!(actions.len(), 1);
+    assert_eq!(actions[0]["action"], "pane.split");
+    assert_eq!(actions[0]["args"]["direction"], "right");
+
+    assert!(fixture.call(&["server", "stop"]).status.success());
+}
