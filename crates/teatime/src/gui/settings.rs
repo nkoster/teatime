@@ -5,10 +5,12 @@ use eframe::egui::{
     vec2,
 };
 
-use super::terminal::rgb;
+use teatime_config::migration::{Migration, Source};
+
+use super::{integration, terminal::rgb};
 use crate::{
     action::{Action, Direction, SplitDirection},
-    config::{Config, Cursor, Interface, Remote, Scheme, Theme, Toolbar},
+    config::{Config, Cursor, Icon, Interface, Remote, Scheme, Theme, Toolbar},
     keybind::BindingEntry,
     storage::Paths,
 };
@@ -82,12 +84,7 @@ impl Settings {
                 .as_ref()
                 .map(|path| path.to_string_lossy().into_owned())
                 .unwrap_or_default(),
-            font: config
-                .terminal
-                .font_file
-                .as_ref()
-                .map(|path| path.to_string_lossy().into_owned())
-                .unwrap_or_default(),
+            font: font_label(config),
             prefix: config.keybindings.prefix.clone(),
             bind_keys: String::new(),
             bind_action: 0,
@@ -99,6 +96,8 @@ impl Settings {
         &mut self,
         ui: &mut Ui,
         config: &mut Config,
+        effective: &Config,
+        has_lua: bool,
         paths: &Paths,
         persistence: Option<&str>,
     ) -> bool {
@@ -150,23 +149,28 @@ impl Settings {
                 egui::ScrollArea::vertical().id_salt(self.page.title()).show(ui, |ui| {
                     ui.label(RichText::new(self.page.title()).size(27.).strong());
                     ui.add_space(14.);
+                    if has_lua {
+                        ui.label("Changes are saved to config.json. Settings declared in init.lua take precedence.");
+                    }
                     match self.page {
-                        Page::Appearance => { appearance(ui, config, false); }
+                        Page::Appearance => { appearance(ui, config, false); icon_picker(ui, config); }
                         Page::Themes => self.themes(ui, config),
                         Page::Fonts => {
-                            ui.label("Monospace OpenType or TrueType font");
+                            ui.label("Monospace font family or absolute font file path");
                             ui.add(egui::TextEdit::singleline(&mut self.font)
                                 .hint_text("Use the built-in monospace font").desired_width(350.0));
                             if ui.button("Apply font").clicked() {
                                 let path = PathBuf::from(self.font.trim());
-                                if self.font.trim().is_empty() {
-                                    config.terminal.font_file = None;
-                                    self.feedback = None;
-                                } else {
-                                    match super::read_font(&path) {
-                                        Ok(_) => { config.terminal.font_file = Some(path); self.feedback = None; }
-                                        Err(error) => self.feedback = Some(error.to_string()),
-                                    }
+                                let mut next = config.clone();
+                                let font = self.font.trim();
+                                next.terminal.font_file = path.is_absolute().then(|| path.clone());
+                                next.terminal.font_family = (!font.is_empty() && !path.is_absolute()).then(|| font.to_owned());
+                                match next.validate().and_then(|()| {
+                                    next.terminal.font_file.as_deref()
+                                        .map_or(Ok(()), |path| super::read_font(path, 0).map(|_| ()))
+                                }) {
+                                    Ok(()) => { *config = next; self.feedback = None; }
+                                    Err(error) => self.feedback = Some(error.to_string()),
                                 }
                             }
                             ui.add(egui::Slider::new(&mut config.terminal.font_size, 8.0..=36.0).text("Font size (pt)"));
@@ -188,9 +192,10 @@ impl Settings {
                             ui.label("Toolbar and tabs");
                             toolbar(ui, &mut config.appearance.toolbar);
                         }
-                        Page::Shortcuts => self.shortcuts_page(ui, config, paths),
+                        Page::Shortcuts => self.shortcuts_page(ui, config, effective, paths),
                         Page::Terminal => {
                             ui.checkbox(&mut config.terminal.confirm_multiline_paste, "Confirm multiline paste");
+                            ui.checkbox(&mut config.terminal.mouse_reporting, "Send mouse events to terminal applications");
                             ui.label("Terminal capabilities are negotiated with the session server.");
                         }
                         Page::Scrollback => {
@@ -229,6 +234,7 @@ impl Settings {
                         Page::Advanced => {
                             ui.label("Configuration and desktop state");
                             ui.monospace(paths.config_file().display().to_string());
+                            ui.monospace(paths.lua_file().display().to_string());
                             ui.monospace(paths.desktop_file().display().to_string());
                             if ui.button("Reload configuration from disk").clicked() { reload = true; }
                         }
@@ -256,20 +262,23 @@ impl Settings {
                 .map(|path| path.to_string_lossy().into_owned())
                 .unwrap_or_default();
         }
-        if previous.terminal.font_file != live.terminal.font_file {
-            self.font = live
-                .terminal
-                .font_file
-                .as_ref()
-                .map(|path| path.to_string_lossy().into_owned())
-                .unwrap_or_default();
+        if previous.terminal.font_file != live.terminal.font_file
+            || previous.terminal.font_family != live.terminal.font_family
+        {
+            self.font = font_label(live);
         }
         if previous.keybindings.prefix != live.keybindings.prefix {
             self.prefix = live.keybindings.prefix.clone();
         }
     }
 
-    fn shortcuts_page(&mut self, ui: &mut Ui, config: &mut Config, paths: &Paths) {
+    fn shortcuts_page(
+        &mut self,
+        ui: &mut Ui,
+        config: &mut Config,
+        effective: &Config,
+        paths: &Paths,
+    ) {
         ui.label("Configure a prefix key (e.g. Ctrl+B) and custom action bindings.");
         ui.horizontal(|ui| {
             ui.label("Prefix key");
@@ -353,7 +362,7 @@ impl Settings {
 
         ui.add_space(12.);
         ui.label(RichText::new("Active bindings").strong());
-        match config.active_bindings(Some(paths)) {
+        match effective.active_bindings(Some(paths)) {
             Ok(active) => {
                 egui::Grid::new("active-bindings-grid")
                     .striped(true)
@@ -541,55 +550,177 @@ impl Settings {
     }
 }
 
-pub fn onboarding(ui: &mut Ui, config: &mut Config, error: Option<&str>) -> bool {
-    let mut finish = false;
-    egui::CentralPanel::default()
-        .frame(Frame::new().inner_margin(Margin::symmetric(40, 30)))
-        .show(ui, |ui| {
-            egui::ScrollArea::vertical().show(ui, |ui| {
-                ui.set_max_width(920.);
-                ui.horizontal(|ui| {
-                    mark(ui, 30.);
-                    ui.label(RichText::new("Teatime").size(20.).strong());
-                });
-                ui.add_space(17.);
-                ui.label(RichText::new("Make Teatime yours").size(34.).strong());
-                ui.label("Choose how your terminal looks. You can change these settings anytime.");
-                ui.add_space(20.);
-                if ui.available_width() >= 710. {
-                    ui.columns(2, |columns| {
-                        appearance(&mut columns[0], config, true);
-                        columns[1].label(RichText::new("Terminal preview").strong());
-                        columns[1].add_space(6.);
-                        let theme = selected_theme(columns[1].ctx(), config);
-                        theme_preview(&mut columns[1], theme, 15.);
-                        columns[1].add_space(12.);
-                        theme_selectors(&mut columns[1], config);
+fn font_label(config: &Config) -> String {
+    config
+        .terminal
+        .font_file
+        .as_ref()
+        .map(|path| path.to_string_lossy().into_owned())
+        .or_else(|| config.terminal.font_family.clone())
+        .unwrap_or_default()
+}
+
+pub struct Onboarding {
+    imports: Vec<(Source, PathBuf)>,
+    preview: Option<Migration>,
+    feedback: Option<String>,
+}
+
+impl Default for Onboarding {
+    fn default() -> Self {
+        Self {
+            imports: [Source::Tmux, Source::Ghostty, Source::Herd]
+                .into_iter()
+                .filter_map(|source| source.discover().map(|path| (source, path)))
+                .collect(),
+            preview: None,
+            feedback: None,
+        }
+    }
+}
+
+impl Onboarding {
+    pub fn show(&mut self, ui: &mut Ui, config: &mut Config, error: Option<&str>) -> bool {
+        let mut finish = false;
+        egui::CentralPanel::default()
+            .frame(Frame::new().inner_margin(Margin::symmetric(40, 30)))
+            .show(ui, |ui| {
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    ui.set_max_width(920.);
+                    ui.horizontal(|ui| {
+                        mark(ui, 30.);
+                        ui.label(RichText::new("Teatime").size(20.).strong());
                     });
-                } else {
-                    appearance(ui, config, true);
+                    ui.add_space(17.);
+                    ui.label(RichText::new("Make Teatime yours").size(34.).strong());
+                    ui.label(
+                        "Choose how your terminal looks. You can change these settings anytime.",
+                    );
+                    ui.add_space(20.);
+                    if ui.available_width() >= 710. {
+                        ui.columns(2, |columns| {
+                            appearance(&mut columns[0], config, true);
+                            columns[1].label(RichText::new("Terminal preview").strong());
+                            columns[1].add_space(6.);
+                            let theme = selected_theme(columns[1].ctx(), config);
+                            theme_preview(&mut columns[1], theme, 15.);
+                            columns[1].add_space(12.);
+                            theme_selectors(&mut columns[1], config);
+                        });
+                    } else {
+                        appearance(ui, config, true);
+                        ui.add_space(14.);
+                        theme_preview(ui, selected_theme(ui.ctx(), config), 15.);
+                        theme_selectors(ui, config);
+                    }
+                    ui.add_space(12.);
+                    icon_picker(ui, config);
+                    self.import(ui, config);
+                    self.integration(ui, config.appearance.icon);
+                    if let Some(error) = error {
+                        ui.add_space(8.);
+                        ui.colored_label(ui.visuals().error_fg_color, error);
+                    }
                     ui.add_space(14.);
-                    theme_preview(ui, selected_theme(ui.ctx(), config), 15.);
-                    theme_selectors(ui, config);
-                }
-                if let Some(error) = error {
-                    ui.add_space(8.);
-                    ui.colored_label(ui.visuals().error_fg_color, error);
-                }
-                ui.add_space(14.);
-                ui.separator();
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    finish = ui
-                        .add(
-                            egui::Button::new(RichText::new("Open terminal").strong())
-                                .fill(ui.visuals().selection.bg_fill)
-                                .min_size(vec2(154., 36.)),
-                        )
-                        .clicked();
+                    ui.separator();
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        finish = ui
+                            .add(
+                                egui::Button::new(RichText::new("Open terminal").strong())
+                                    .fill(ui.visuals().selection.bg_fill)
+                                    .min_size(vec2(154., 36.)),
+                            )
+                            .clicked();
+                    });
                 });
             });
+        finish
+    }
+
+    fn import(&mut self, ui: &mut Ui, config: &mut Config) {
+        if self.imports.is_empty() {
+            return;
+        }
+        ui.collapsing("Import existing configuration", |ui| {
+            for (source, path) in &self.imports {
+                if ui
+                    .button(format!("Preview {source} import"))
+                    .on_hover_text(path.display().to_string())
+                    .clicked()
+                {
+                    match Migration::read(*source, path, config) {
+                        Ok(report) => {
+                            self.preview = Some(report);
+                            self.feedback = None;
+                        }
+                        Err(error) => {
+                            self.preview = None;
+                            self.feedback = Some(error.to_string());
+                        }
+                    }
+                }
+            }
+            if let Some(report) = &self.preview {
+                egui::ScrollArea::vertical()
+                    .id_salt("import-preview")
+                    .max_height(150.)
+                    .show(ui, |ui| {
+                        for entry in &report.entries {
+                            let status = entry.reason.as_deref().unwrap_or("Ready to import");
+                            ui.label(format!("{} · {} · {status}", entry.line, entry.directive));
+                        }
+                    });
+                if ui.button("Use compatible settings").clicked()
+                    && let Some(report) = self.preview.take()
+                {
+                    // Rebase on any edits made while the preview was open.
+                    match Migration::read(report.source, &report.path, config) {
+                        Ok(latest) => {
+                            *config = latest.config;
+                            self.feedback = Some(
+                                "Imported settings will be saved when you open the terminal."
+                                    .into(),
+                            );
+                        }
+                        Err(error) => self.feedback = Some(error.to_string()),
+                    }
+                }
+            }
         });
-    finish
+    }
+
+    fn integration(&mut self, ui: &mut Ui, variant: Icon) {
+        ui.collapsing("Desktop and command-line integration", |ui| {
+            #[cfg(target_os = "linux")]
+            if ui.button("Install desktop launcher").clicked() {
+                self.feedback = Some(
+                    integration::install_desktop(variant).unwrap_or_else(|error| error.to_string()),
+                );
+            }
+            #[cfg(not(target_os = "linux"))]
+            let _ = variant;
+            if ui.button("Add CLI to ~/.local/bin").clicked() {
+                self.feedback =
+                    Some(integration::install_cli().unwrap_or_else(|error| error.to_string()));
+            }
+        });
+        if let Some(message) = &self.feedback {
+            ui.label(message);
+        }
+    }
+}
+
+fn icon_picker(ui: &mut Ui, config: &mut Config) {
+    ui.label(RichText::new("Application icon").strong());
+    choices(
+        ui,
+        &mut config.appearance.icon,
+        &[
+            (Icon::Classic, "Classic"),
+            (Icon::Midnight, "Midnight"),
+            (Icon::Porcelain, "Porcelain"),
+        ],
+    );
 }
 
 fn appearance(ui: &mut Ui, config: &mut Config, include_toolbar: bool) {
