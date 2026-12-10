@@ -1,6 +1,6 @@
 # Teatime
 
-**Your terminal. Anywhere.**
+**It's Terminal o'clock!**
 
 Teatime is a native Rust terminal emulator and multiplexer built around
 persistent sessions. The desktop app arranges named shells into windows,
