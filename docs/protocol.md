@@ -6,7 +6,7 @@ payload. A size of zero, unknown tag, unexpected direction, invalid field or
 trailing bytes in a fixed-size message is a protocol error. Integers below are
 unsigned and big-endian unless marked signed. A name is 1–64 ASCII bytes
 consisting of letters, digits, dot, underscore or hyphen. Sizes are two u16
-values, rows then columns, with limits of 120 rows and 300 columns.
+values, rows then columns, with limits of 500 rows and 1000 columns.
 
 | Tag | Direction | Payload |
 | --- | --- | --- |
@@ -40,13 +40,20 @@ values, rows then columns, with limits of 120 rows and 300 columns.
 | 28 | C → S | SelectPane: window_id u32, pane_id u32, session name |
 | 29 | C → S | RenameWindow: window_id u32, session name length u8, session name, title length u8, title |
 | 30 | C → S | ResizeSplit: pane_id u32, share permille u16 (150–850), session name |
+| 31 | C → S | ScrollbackQuery: offset u32 (lines above live viewport), limit u16 (1–512), PaneTarget (0 + name_len u8 + session name, or 1 + pane_id u32) |
+| 32 | S → C | ScrollbackSlice: total_lines u32, actual offset u32, row_count u16 (0–512), then rows (len u16, UTF-8 SGR-formatted text; oldest-to-newest within slice) |
+| 33 | C → S | SearchQuery: flags u8 (bit 0 case-sensitive, bit 1 regex), max_matches u16 (1–1000), PaneTarget, query_len u16 (1–256), UTF-8 query |
+| 34 | S → C | SearchResults: total_scrollback u32, screen_rows u16, truncated u8 (0 or 1), hit_count u16 (0–1000), then hits (global line u32, col u16, len u16 >= 1, preview_len u8 <= 160, sanitized UTF-8 preview) |
+| 35 | S → C | TerminalMeta: title_len u8 (0–64), sanitized UTF-8 OSC 2 title, link_count u8 (0–64), then OSC 8 hyperlinks (row u16, start_col u16, end_col u16, uri_len u16 <= 512, validated URI) |
 
 Hello and Welcome are required on every connection. The client must advertise
 bit 0, the ANSI display format. A client can additionally advertise:
-- bit 1 (`HISTORY`) for scrollback retrieval,
+- bit 1 (`HISTORY`) for legacy plain scrollback retrieval (1–128 lines),
 - bit 2 (`SERVER_CONTROL`) for `Status` and `Shutdown`,
 - bit 3 (`MULTI_ATTACH`) for concurrent shared attachments to the same pane,
-- bit 4 (`MULTIPLEX`) for server-owned window and pane management (tags 21–30).
+- bit 4 (`MULTIPLEX`) for server-owned window and pane management (tags 21–30),
+- bit 5 (`SCROLLBACK`) for deep paginated styled scrollback and server-side search (tags 31–34),
+- bit 6 (`TERMINAL_META`) for out-of-band sanitized OSC 2 titles and OSC 8 hyperlinks (tag 35).
 
 Welcome advertises supported requested bits. Unknown bits are
 ignored. Error codes are 1 invalid request, 2 incompatible version or
@@ -92,6 +99,25 @@ up to 16 panes (capped globally at 64 panes per daemon). `SplitPane` and
 the targeted pane leader and prunes empty windows or sessions. `Kill(name)`
 terminates and reaps every pane across all windows of that session before
 acknowledging `Ok`.
+
+Deep scrollback and search requests (tags 31 and 33) use single-request
+connections and require bit 5 (`SCROLLBACK`). `ScrollbackQuery` fetches up to
+512 SGR-formatted rows at `offset` lines above the live viewport without taking
+an attachment or altering the live screen. `SearchQuery` searches all retained
+scrollback rows followed by the live viewport using case-insensitive substring,
+case-sensitive substring, or bounded linear-time regular expressions (invalid or
+overly complex regex patterns return `ErrorCode::Invalid`). Each `SearchHit`
+reports a global 0-based line coordinate (`0..total_scrollback` for scrollback,
+`total_scrollback..total_scrollback + screen_rows` for the live screen), cell
+column, cell width, and a control-free excerpt.
+
+Clients negotiating bit 6 (`TERMINAL_META`) during an attachment may receive
+out-of-band `TerminalMeta` frames (tag 35) after the initial `Snapshot` and
+whenever the pane's OSC 2 title or active OSC 8 hyperlink spans change.
+`TerminalMeta` does not advance the display sequence counter. Raw OSC payloads
+(including OSC 2, OSC 8, and OSC 52) are never injected into `Snapshot` or
+`Update` display streams, and OSC 8 URIs are restricted to `https://`,
+`http://`, `mailto:`, and `file://` without control characters.
 
 Requests are capped at 4097 bytes and responses at 4 MiB including the tag.
 The receiver checks the length and tag before allocating the body. The daemon
