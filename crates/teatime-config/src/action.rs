@@ -20,6 +20,14 @@ pub enum Direction {
 pub enum SplitDirection {
     Right,
     Down,
+    Auto,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TabMoveDirection {
+    Left,
+    Right,
 }
 
 /// Strongly typed, serializable action catalog shared across keybindings,
@@ -37,6 +45,10 @@ pub enum Action {
     PaneMoveToNewTab,
     #[serde(rename = "pane.focus_next")]
     PaneFocusNext,
+    #[serde(rename = "pane.focus_previous")]
+    PaneFocusPrevious,
+    #[serde(rename = "pane.resize")]
+    PaneResize { direction: Direction },
     #[serde(rename = "pane.zoom")]
     PaneZoom,
     #[serde(rename = "pane.close")]
@@ -74,6 +86,8 @@ pub enum Action {
     TabPrevious,
     #[serde(rename = "client.tab.next")]
     TabNext,
+    #[serde(rename = "client.tab.move")]
+    TabMove { direction: TabMoveDirection },
     #[serde(rename = "client.tab.new")]
     TabNew {
         #[serde(default)]
@@ -112,6 +126,8 @@ impl Action {
             Self::PaneMove { .. } => "pane.move",
             Self::PaneMoveToNewTab => "pane.move_to_new_tab",
             Self::PaneFocusNext => "pane.focus_next",
+            Self::PaneFocusPrevious => "pane.focus_previous",
+            Self::PaneResize { .. } => "pane.resize",
             Self::PaneZoom => "pane.zoom",
             Self::PaneClose { .. } => "pane.close",
             Self::PaneGoTo { .. } => "pane.go_to",
@@ -124,6 +140,7 @@ impl Action {
             Self::TabRename { .. } => "client.tab.rename",
             Self::TabPrevious => "client.tab.previous",
             Self::TabNext => "client.tab.next",
+            Self::TabMove { .. } => "client.tab.move",
             Self::TabNew { .. } => "client.tab.new",
             Self::FindOpen => "client.find.open",
             Self::ConfigReload => "client.config.reload",
@@ -215,5 +232,39 @@ mod tests {
             .validate()
             .is_err()
         );
+
+        let resize = Action::PaneResize {
+            direction: Direction::Right,
+        };
+        let resize_json = serde_json::to_string(&resize).unwrap();
+        assert!(resize_json.contains("\"action\":\"pane.resize\""));
+        assert_eq!(
+            serde_json::from_str::<Action>(&resize_json).unwrap(),
+            resize
+        );
+        assert_eq!(resize.name(), "pane.resize");
+
+        let auto_split = Action::PaneSplit {
+            direction: SplitDirection::Auto,
+            host: None,
+        };
+        let auto_json = serde_json::to_string(&auto_split).unwrap();
+        assert!(auto_json.contains("\"direction\":\"auto\""));
+        assert_eq!(
+            serde_json::from_str::<Action>(&auto_json).unwrap(),
+            auto_split
+        );
+
+        let tab_move = Action::TabMove {
+            direction: TabMoveDirection::Left,
+        };
+        let tab_move_json = serde_json::to_string(&tab_move).unwrap();
+        assert!(tab_move_json.contains("\"action\":\"client.tab.move\""));
+        assert_eq!(
+            serde_json::from_str::<Action>(&tab_move_json).unwrap(),
+            tab_move
+        );
+        assert_eq!(tab_move.name(), "client.tab.move");
+        assert_eq!(Action::PaneFocusPrevious.name(), "pane.focus_previous");
     }
 }

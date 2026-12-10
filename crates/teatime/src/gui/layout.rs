@@ -9,11 +9,12 @@ use serde_json::Value;
 use teatime_protocol::{MAX_SESSIONS, Name, invalid};
 
 use crate::{
-    action::Direction,
+    action::{Direction, TabMoveDirection},
     storage::{self, Paths},
 };
 
 pub const MAX_WINDOWS: usize = 6;
+pub const RESIZE_STEP: f32 = 0.05;
 const DESKTOP_VERSION: u8 = 2;
 
 fn default_true() -> bool {
@@ -255,6 +256,89 @@ impl Pane {
         }
         let pos = leaves.iter().position(|s| *s == current)?;
         Some(leaves[(pos + 1) % leaves.len()].clone())
+    }
+
+    pub fn focus_previous(&self, current: &Session) -> Option<Session> {
+        let mut leaves = Vec::new();
+        self.collect(&mut leaves);
+        if leaves.len() <= 1 {
+            return None;
+        }
+        let pos = leaves.iter().position(|s| *s == current)?;
+        Some(leaves[(pos + leaves.len() - 1) % leaves.len()].clone())
+    }
+
+    /// Chooses the split axis along the longer side of `current` given the container dimensions
+    /// (horizontal split into left/right panes when width >= height, vertical split otherwise).
+    pub fn auto_split_axis(&self, current: &Session, width: f32, height: f32) -> Axis {
+        let mut leaves = Vec::new();
+        self.rects(
+            Bounds {
+                x: 0.0,
+                y: 0.0,
+                w: width.max(1.0),
+                h: height.max(1.0),
+            },
+            &mut leaves,
+        );
+        if let Some((_, rect)) = leaves.iter().find(|(s, _)| s == current) {
+            if rect.w >= rect.h {
+                Axis::Horizontal
+            } else {
+                Axis::Vertical
+            }
+        } else if width >= height {
+            Axis::Horizontal
+        } else {
+            Axis::Vertical
+        }
+    }
+
+    /// Moves the nearest enclosing split divider matching `direction`'s axis by `step`
+    /// (Terminator-style: Right/Left moves the enclosing vertical divider; Down/Up moves
+    /// the enclosing horizontal divider), clamped to `[0.15, 0.85]`.
+    pub fn resize(&mut self, current: &Session, direction: Direction, step: f32) -> bool {
+        let step = step.abs();
+        let (target_axis, delta) = match direction {
+            Direction::Left => (Axis::Horizontal, -step),
+            Direction::Right => (Axis::Horizontal, step),
+            Direction::Up => (Axis::Vertical, -step),
+            Direction::Down => (Axis::Vertical, step),
+        };
+        self.resize_inner(current, target_axis, delta)
+            .unwrap_or(false)
+    }
+
+    fn resize_inner(&mut self, current: &Session, target_axis: Axis, delta: f32) -> Option<bool> {
+        match self {
+            Self::Terminal(_) => None,
+            Self::Split {
+                axis,
+                share,
+                first,
+                second,
+            } => {
+                if first.contains(current) {
+                    if let Some(changed) = first.resize_inner(current, target_axis, delta) {
+                        return Some(changed);
+                    }
+                } else if second.contains(current) {
+                    if let Some(changed) = second.resize_inner(current, target_axis, delta) {
+                        return Some(changed);
+                    }
+                } else {
+                    return None;
+                }
+                if *axis == target_axis {
+                    let updated = (*share + delta).clamp(0.15, 0.85);
+                    let changed = (updated - *share).abs() > f32::EPSILON;
+                    *share = updated;
+                    Some(changed)
+                } else {
+                    None
+                }
+            }
+        }
     }
 
     pub fn go_to(&self, one_based_index: usize) -> Option<Session> {
@@ -535,6 +619,25 @@ impl Window {
         }
     }
 
+    pub fn move_active_tab(&mut self, direction: TabMoveDirection) -> bool {
+        if self.tabs.len() <= 1 || self.active >= self.tabs.len() {
+            return false;
+        }
+        match direction {
+            TabMoveDirection::Left if self.active > 0 => {
+                self.tabs.swap(self.active, self.active - 1);
+                self.active -= 1;
+                true
+            }
+            TabMoveDirection::Right if self.active + 1 < self.tabs.len() => {
+                self.tabs.swap(self.active, self.active + 1);
+                self.active += 1;
+                true
+            }
+            _ => false,
+        }
+    }
+
     pub fn rename_active_tab(&mut self, title: Option<String>) {
         if let Some(tab) = self.tabs.get_mut(self.active) {
             tab.title = title.and_then(|t| {
@@ -757,7 +860,7 @@ mod tests {
             assert!((r.w - 1.0 / 3.0).abs() < 0.02, "unbalanced width: {}", r.w);
         }
 
-        // Directional navigation and focus_next/go_to.
+        // Directional navigation and focus_next/focus_previous/go_to.
         assert_eq!(
             win.tabs[0].root.neighbor(&a, Direction::Right),
             Some(b.clone())
@@ -772,6 +875,8 @@ mod tests {
         );
         assert_eq!(win.tabs[0].root.neighbor(&a, Direction::Left), None);
         assert_eq!(win.tabs[0].root.focus_next(&c), Some(a.clone()));
+        assert_eq!(win.tabs[0].root.focus_previous(&a), Some(c.clone()));
+        assert_eq!(win.tabs[0].root.focus_previous(&b), Some(a.clone()));
         assert_eq!(win.tabs[0].root.go_to(2), Some(b.clone()));
 
         // Move swaps panes directionally.
@@ -826,5 +931,89 @@ mod tests {
         assert_eq!(loaded.windows[0].tabs.len(), 1);
         assert_eq!(loaded.windows[0].tabs[0].root.first().name, "dev");
         assert!(loaded.windows[0].sidebar_visible);
+    }
+
+    #[test]
+    fn pane_resize_auto_split_and_tab_move() {
+        let mut win = Window::new(0);
+        let a = sess("a");
+        let b = sess("b");
+        let c = sess("c");
+        win.add(a.clone());
+
+        // Single pane cannot be resized.
+        assert!(!win.tabs[0].root.resize(&a, Direction::Right, RESIZE_STEP));
+
+        // Wide container -> auto split chooses Horizontal (left/right).
+        assert_eq!(
+            win.tabs[0].root.auto_split_axis(&a, 1060.0, 700.0),
+            Axis::Horizontal
+        );
+        // Tall container -> auto split chooses Vertical (top/bottom).
+        assert_eq!(
+            win.tabs[0].root.auto_split_axis(&a, 500.0, 800.0),
+            Axis::Vertical
+        );
+
+        // Split A | B horizontally, then check nested auto split:
+        // In a 1000x700 canvas, B is 500x700 (taller than wide) -> Vertical!
+        assert!(win.tabs[0].root.split(&a, b.clone(), Axis::Horizontal));
+        assert_eq!(
+            win.tabs[0].root.auto_split_axis(&b, 1000.0, 700.0),
+            Axis::Vertical
+        );
+        assert!(win.tabs[0].root.split(&b, c.clone(), Axis::Vertical));
+
+        // Focused on B inside A | (B / C):
+        // Down moves the inner horizontal divider (B / C); Left skips B / C and moves A | (B / C).
+        assert!(win.tabs[0].root.resize(&b, Direction::Down, RESIZE_STEP));
+        assert!(win.tabs[0].root.resize(&b, Direction::Left, RESIZE_STEP));
+        match &win.tabs[0].root {
+            Pane::Split {
+                axis: Axis::Horizontal,
+                share: outer_share,
+                second,
+                ..
+            } => {
+                assert!((*outer_share - 0.45).abs() < 1e-4);
+                match second.as_ref() {
+                    Pane::Split {
+                        axis: Axis::Vertical,
+                        share: inner_share,
+                        ..
+                    } => assert!((*inner_share - 0.55).abs() < 1e-4),
+                    other => panic!("expected inner vertical split, got {other:?}"),
+                }
+            }
+            other => panic!("expected outer horizontal split, got {other:?}"),
+        }
+
+        // Clamping at 0.15 / 0.85 preserves valid geometry invariants.
+        for _ in 0..20 {
+            win.tabs[0].root.resize(&b, Direction::Right, RESIZE_STEP);
+        }
+        assert!(!win.tabs[0].root.resize(&b, Direction::Right, RESIZE_STEP));
+        match &win.tabs[0].root {
+            Pane::Split { share, .. } => assert!((*share - 0.85).abs() < 1e-4),
+            _ => unreachable!(),
+        }
+
+        // Tab reordering left/right with boundary no-ops.
+        let t2 = sess("t2");
+        let t3 = sess("t3");
+        win.add(t2.clone());
+        win.add(t3.clone());
+        assert_eq!(win.active, 2);
+        assert!(!win.move_active_tab(TabMoveDirection::Right));
+        assert!(win.move_active_tab(TabMoveDirection::Left));
+        assert_eq!(win.active, 1);
+        assert_eq!(win.tabs[1].root.first(), &t3);
+        assert_eq!(win.tabs[2].root.first(), &t2);
+        assert!(win.move_active_tab(TabMoveDirection::Left));
+        assert_eq!(win.active, 0);
+        assert_eq!(win.tabs[0].root.first(), &t3);
+        assert!(!win.move_active_tab(TabMoveDirection::Left));
+        assert!(win.move_active_tab(TabMoveDirection::Right));
+        assert_eq!(win.active, 1);
     }
 }

@@ -363,24 +363,49 @@ fn migrate_v1_shortcuts(object: &mut serde_json::Map<String, Value>) -> io::Resu
     let shortcuts = shortcuts_value
         .as_object()
         .ok_or_else(|| invalid("invalid version 1 shortcuts object"))?;
-    let mappings: [(&str, &str, Action); 7] = [
-        ("settings", "Ctrl+,", Action::SettingsOpen),
-        ("new_tab", "Ctrl+Shift+T", Action::TabNew { host: None }),
-        ("new_window", "Ctrl+Shift+N", Action::WindowNew),
-        ("close_window", "Ctrl+Shift+W", Action::WindowClose),
-        ("copy", "Ctrl+Shift+C", Action::ClipboardCopy),
-        ("paste", "Ctrl+Shift+V", Action::ClipboardPaste),
-        ("fullscreen", "F11", Action::WindowFullscreen),
+    let mappings: [(&str, &str, &str, Action); 7] = [
+        ("settings", "Ctrl+,", "Ctrl+,", Action::SettingsOpen),
+        (
+            "new_tab",
+            "Ctrl+Shift+T",
+            "Ctrl+Shift+T",
+            Action::TabNew { host: None },
+        ),
+        (
+            "new_window",
+            "Ctrl+Shift+N",
+            "Ctrl+Shift+I",
+            Action::WindowNew,
+        ),
+        (
+            "close_window",
+            "Ctrl+Shift+W",
+            "Ctrl+Shift+Q",
+            Action::WindowClose,
+        ),
+        (
+            "copy",
+            "Ctrl+Shift+C",
+            "Ctrl+Shift+C",
+            Action::ClipboardCopy,
+        ),
+        (
+            "paste",
+            "Ctrl+Shift+V",
+            "Ctrl+Shift+V",
+            Action::ClipboardPaste,
+        ),
+        ("fullscreen", "F11", "F11", Action::WindowFullscreen),
     ];
     let mut migrated: Vec<BindingEntry> = Vec::new();
-    for (field, default_key, action) in mappings {
+    for (field, v1_default_key, current_default_key, action) in mappings {
         if let Some(value) = shortcuts.get(field) {
             let key = value
                 .as_str()
                 .ok_or_else(|| invalid("version 1 shortcut must be a string"))?;
-            if key != default_key {
+            if key != v1_default_key {
                 migrated.push(BindingEntry {
-                    keys: default_key.to_owned(),
+                    keys: current_default_key.to_owned(),
                     action: action.clone(),
                     enabled: false,
                 });
@@ -594,6 +619,7 @@ mod tests {
                 "version": 1,
                 "shortcuts": {
                     "new_tab": "Alt+T",
+                    "close_window": "Alt+Q",
                     "fullscreen": "F11"
                 }
             }),
@@ -608,6 +634,12 @@ mod tests {
                 .any(|b| b.keys == "Alt+T" && b.action == Action::TabNew { host: None })
         );
         assert!(active.iter().all(|b| b.keys != "Ctrl+Shift+T"));
+        assert!(
+            active
+                .iter()
+                .any(|b| b.keys == "Alt+Q" && b.action == Action::WindowClose)
+        );
+        assert!(active.iter().all(|b| b.keys != "Ctrl+Shift+Q"));
 
         // Saving v2 config lets active_bindings locate line numbers in config.json.
         migrated.save(&paths, &migrated).unwrap();

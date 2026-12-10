@@ -10,7 +10,7 @@ use teatime_unix::paths::absolute_env;
 use toml_edit::{Document, Item, TableLike, Value};
 
 use crate::{
-    action::{Action, Direction, SplitDirection},
+    action::{Action, Direction, SplitDirection, TabMoveDirection},
     config::{Config, Interface, Rgb, Theme},
     keybind::{BindingEntry, KeyStroke, parse_sequence},
     storage::read_bytes,
@@ -415,6 +415,19 @@ fn bind_tmux(config: &mut Config, words: &[&str], enabled: bool) -> Result<(), S
         ["select-pane" | "selectp", "-U"] => focus(Direction::Up),
         ["select-pane" | "selectp", "-R"] => focus(Direction::Right),
         ["select-pane" | "selectp", "-t", ":.+"] => Action::PaneFocusNext,
+        ["select-pane" | "selectp", "-t", ":.-"] => Action::PaneFocusPrevious,
+        ["resize-pane" | "resizep", "-L"] => Action::PaneResize {
+            direction: Direction::Left,
+        },
+        ["resize-pane" | "resizep", "-R"] => Action::PaneResize {
+            direction: Direction::Right,
+        },
+        ["resize-pane" | "resizep", "-U"] => Action::PaneResize {
+            direction: Direction::Up,
+        },
+        ["resize-pane" | "resizep", "-D"] => Action::PaneResize {
+            direction: Direction::Down,
+        },
         ["resize-pane" | "resizep", "-Z"] => Action::PaneZoom,
         ["kill-pane" | "killp"] => Action::PaneClose { kill: true },
         ["break-pane" | "breakp"] => Action::PaneMoveToNewTab,
@@ -448,17 +461,25 @@ fn ghostty_action(name: &str) -> Result<Action, String> {
     Ok(match name {
         "new_split:right" => split(SplitDirection::Right),
         "new_split:down" => split(SplitDirection::Down),
+        "new_split:auto" => split(SplitDirection::Auto),
         "goto_split:left" => focus(Direction::Left),
         "goto_split:right" => focus(Direction::Right),
         "goto_split:up" => focus(Direction::Up),
         "goto_split:down" => focus(Direction::Down),
         "goto_split:next" => Action::PaneFocusNext,
+        "goto_split:previous" => Action::PaneFocusPrevious,
         "toggle_split_zoom" => Action::PaneZoom,
         "equalize_splits" => Action::PaneBalance,
         "close_surface" => Action::PaneClose { kill: false },
         "new_tab" => new_tab(),
         "previous_tab" => Action::TabPrevious,
         "next_tab" => Action::TabNext,
+        "move_tab:-1" => Action::TabMove {
+            direction: TabMoveDirection::Left,
+        },
+        "move_tab:1" => Action::TabMove {
+            direction: TabMoveDirection::Right,
+        },
         "close_tab" | "close_tab:this" => Action::TabClose,
         "new_window" => Action::WindowNew,
         "close_window" => Action::WindowClose,
@@ -482,6 +503,7 @@ fn herd_action(name: &str) -> Result<Action, String> {
         "focus_pane_up" => focus(Direction::Up),
         "focus_pane_down" => focus(Direction::Down),
         "cycle_pane_next" => Action::PaneFocusNext,
+        "cycle_pane_prev" | "cycle_pane_previous" => Action::PaneFocusPrevious,
         "close_pane" => Action::PaneClose { kill: false },
         "zoom" | "fullscreen" => Action::PaneZoom,
         "new_tab" => new_tab(),

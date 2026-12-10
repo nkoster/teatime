@@ -16,7 +16,7 @@ use super::{
     },
 };
 use crate::{
-    action::{Action, Direction, SplitDirection},
+    action::{Action, Direction, SplitDirection, TabMoveDirection},
     config::{Config, Cursor, Icon, Interface, Remote, Scheme, Theme, Toolbar},
     keybind::BindingEntry,
     storage::Paths,
@@ -1690,6 +1690,13 @@ fn selectable_actions() -> Vec<(&'static str, Action)> {
             },
         ),
         (
+            "pane.split (auto)",
+            Action::PaneSplit {
+                direction: SplitDirection::Auto,
+                host: None,
+            },
+        ),
+        (
             "pane.focus (left)",
             Action::PaneFocus {
                 direction: Direction::Left,
@@ -1714,6 +1721,31 @@ fn selectable_actions() -> Vec<(&'static str, Action)> {
             },
         ),
         ("pane.focus_next", Action::PaneFocusNext),
+        ("pane.focus_previous", Action::PaneFocusPrevious),
+        (
+            "pane.resize (left)",
+            Action::PaneResize {
+                direction: Direction::Left,
+            },
+        ),
+        (
+            "pane.resize (right)",
+            Action::PaneResize {
+                direction: Direction::Right,
+            },
+        ),
+        (
+            "pane.resize (up)",
+            Action::PaneResize {
+                direction: Direction::Up,
+            },
+        ),
+        (
+            "pane.resize (down)",
+            Action::PaneResize {
+                direction: Direction::Down,
+            },
+        ),
         (
             "pane.move (left)",
             Action::PaneMove {
@@ -1748,6 +1780,18 @@ fn selectable_actions() -> Vec<(&'static str, Action)> {
         ("client.tab.rename", Action::TabRename { title: None }),
         ("client.tab.next", Action::TabNext),
         ("client.tab.previous", Action::TabPrevious),
+        (
+            "client.tab.move (left)",
+            Action::TabMove {
+                direction: TabMoveDirection::Left,
+            },
+        ),
+        (
+            "client.tab.move (right)",
+            Action::TabMove {
+                direction: TabMoveDirection::Right,
+            },
+        ),
         ("client.find.open", Action::FindOpen),
         ("client.sidebar.toggle", Action::SidebarToggle),
         ("client.config.reload", Action::ConfigReload),

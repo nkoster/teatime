@@ -32,11 +32,13 @@ use crate::{
     client::{Client, Target},
     config::{Config, Icon, Interface, Toolbar},
     control::{ClientMeta, ControlCommand, ControlServer, clients_dir},
-    keybind::{DispatchResult, KeyCode, KeyDispatcher, KeyStroke, ModMask, encode_key_spec},
+    keybind::{
+        BindingSource, DispatchResult, KeyCode, KeyDispatcher, KeyStroke, ModMask, encode_key_spec,
+    },
     socket_for,
     storage::Paths,
 };
-use layout::{Axis, Desktop, Geometry, Pane, Session, Window, new_session};
+use layout::{Axis, Desktop, Geometry, Pane, RESIZE_STEP, Session, Window, new_session};
 use settings::{Settings, dark, selected_theme};
 use terminal::{
     Connection, Presentation, SearchMatch, ServerSearchResults, Status, Terminal, egui_key_stroke,
@@ -147,6 +149,7 @@ pub fn run(
         inbox,
         terminals: BTreeMap::new(),
         focused: BTreeMap::new(),
+        canvas_sizes: BTreeMap::new(),
         serial: 0,
         chrome: Chrome::new(true),
         styled_dark: None,
@@ -210,24 +213,144 @@ fn build_dispatcher(config: &Config) -> KeyDispatcher {
     )
 }
 
+fn dispatch_egui_events(
+    dispatcher: &mut KeyDispatcher,
+    events: &mut Vec<Event>,
+    now: Instant,
+) -> (Option<Action>, bool) {
+    let mut matched: Option<Action> = None;
+    let mut swallow_text = false;
+    let mut request_repaint = false;
+    let mut remaining = Vec::with_capacity(events.len());
+    for event in std::mem::take(events) {
+        if matched.is_some() {
+            if swallow_text && matches!(event, Event::Text(_)) {
+                swallow_text = false;
+                continue;
+            }
+            swallow_text = false;
+            remaining.push(event);
+            continue;
+        }
+        match &event {
+            Event::Text(text) if dispatcher.is_prefix_active(now) && text.chars().count() == 1 => {
+                if let Some(ch) = text.chars().next()
+                    && !ch.is_control()
+                    && !ch.is_whitespace()
+                {
+                    let normalized = if ch.is_ascii_lowercase() {
+                        ch.to_ascii_uppercase()
+                    } else {
+                        ch
+                    };
+                    let stroke = KeyStroke {
+                        mods: ModMask::NONE,
+                        key: KeyCode::Char(normalized),
+                    };
+                    match dispatcher.handle(stroke, now) {
+                        DispatchResult::Action(action) => {
+                            matched = Some(action);
+                            continue;
+                        }
+                        DispatchResult::Cancelled => continue,
+                        DispatchResult::PendingPrefix(_) => {
+                            request_repaint = true;
+                            continue;
+                        }
+                        DispatchResult::Passthrough => {}
+                    }
+                }
+                remaining.push(event);
+            }
+            Event::Key {
+                key,
+                pressed: true,
+                modifiers,
+                ..
+            } => {
+                swallow_text = false;
+                let is_prefix = dispatcher.is_prefix_active(now);
+                // In prefix mode, let bare printable characters be matched via Event::Text
+                // so shifted punctuation like %, ", !, & works across keyboard layouts.
+                let defer_to_text = is_prefix
+                    && !modifiers.ctrl
+                    && !modifiers.mac_cmd
+                    && !modifiers.alt
+                    && matches!(
+                        egui_key_stroke(*key, *modifiers).map(|s| s.key),
+                        Some(KeyCode::Char(_))
+                    );
+                if defer_to_text {
+                    continue;
+                }
+                if let Some(stroke) = egui_key_stroke(*key, *modifiers) {
+                    match dispatcher.handle(stroke, now) {
+                        DispatchResult::Action(action) => {
+                            matched = Some(action);
+                            swallow_text = true;
+                            continue;
+                        }
+                        DispatchResult::PendingPrefix(_) => {
+                            swallow_text = true;
+                            request_repaint = true;
+                            continue;
+                        }
+                        DispatchResult::Cancelled => {
+                            swallow_text = true;
+                            continue;
+                        }
+                        DispatchResult::Passthrough => {}
+                    }
+                }
+                remaining.push(event);
+            }
+            Event::Text(_) if swallow_text => {
+                swallow_text = false;
+            }
+            _ => {
+                swallow_text = false;
+                remaining.push(event);
+            }
+        }
+    }
+    *events = remaining;
+    (matched, request_repaint)
+}
+
 fn action_hint_key(action: &Action) -> String {
     match action {
         Action::PaneSplit {
             direction,
             host: None,
         } => format!("pane.split:{direction:?}"),
+        Action::PaneFocus { direction } => format!("pane.focus:{direction:?}"),
+        Action::PaneMove { direction } => format!("pane.move:{direction:?}"),
+        Action::PaneResize { direction } => format!("pane.resize:{direction:?}"),
         Action::PaneClose { kill } => format!("pane.close:{kill}"),
+        Action::TabMove { direction } => format!("client.tab.move:{direction:?}"),
         other => other.name().to_owned(),
     }
 }
 
 fn build_shortcut_hints(config: &Config) -> BTreeMap<String, String> {
-    let mut hints = BTreeMap::new();
+    let mut ranked: BTreeMap<String, ((bool, bool), String)> = BTreeMap::new();
     for binding in config.active_bindings(None).unwrap_or_default() {
         let key = action_hint_key(&binding.action);
-        hints.entry(key).or_insert_with(|| binding.expanded_keys());
+        let is_user = matches!(binding.source, BindingSource::File { .. })
+            || config
+                .keybindings
+                .bindings
+                .iter()
+                .any(|entry| entry.enabled && entry.keys == binding.keys);
+        let rank = (is_user, binding.sequence.len() == 1);
+        match ranked.get(&key) {
+            Some((existing_rank, _)) if *existing_rank >= rank => {}
+            _ => {
+                ranked.insert(key, (rank, binding.expanded_keys()));
+            }
+        }
     }
-    hints
+    ranked.into_iter().map(|(k, (_, v))| (k, v)).collect()
 }
 
 fn hint_for<'a>(hints: &'a BTreeMap<String, String>, action: &Action) -> Option<&'a str> {
@@ -386,6 +509,7 @@ struct App {
     inbox: mpsc::Receiver<ResultEvent>,
     terminals: BTreeMap<Session, Terminal>,
     focused: BTreeMap<u64, Session>,
+    canvas_sizes: BTreeMap<u64, [f32; 2]>,
     serial: u64,
     chrome: Chrome,
     styled_dark: Option<bool>,
@@ -592,6 +716,8 @@ impl App {
             ChildView::Settings => {
                 let close_key = ctx.input_mut(|input| {
                     input.consume_key(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, Key::W)
+                        || input
+                            .consume_key(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, Key::Q)
                         || input.consume_key(egui::Modifiers::NONE, Key::Escape)
                 });
                 if closing || close_key {
@@ -1037,94 +1163,11 @@ impl App {
             ctx.request_repaint_after(Duration::from_millis(80));
         }
 
-        let mut matched: Option<Action> = None;
-        let mut swallow_text = false;
-        ctx.input_mut(|input| {
-            let mut remaining = Vec::with_capacity(input.events.len());
-            for event in std::mem::take(&mut input.events) {
-                if matched.is_some() {
-                    if swallow_text && matches!(event, Event::Text(_)) {
-                        continue;
-                    }
-                    remaining.push(event);
-                    continue;
-                }
-                match &event {
-                    Event::Text(text)
-                        if self.dispatcher.is_prefix_active(now) && text.chars().count() == 1 =>
-                    {
-                        if let Some(ch) = text.chars().next()
-                            && !ch.is_control()
-                            && !ch.is_whitespace()
-                        {
-                            let normalized = if ch.is_ascii_lowercase() {
-                                ch.to_ascii_uppercase()
-                            } else {
-                                ch
-                            };
-                            let stroke = KeyStroke {
-                                mods: ModMask::NONE,
-                                key: KeyCode::Char(normalized),
-                            };
-                            match self.dispatcher.handle(stroke, now) {
-                                DispatchResult::Action(action) => {
-                                    matched = Some(action);
-                                    continue;
-                                }
-                                DispatchResult::Cancelled => continue,
-                                DispatchResult::PendingPrefix(_) => continue,
-                                DispatchResult::Passthrough => {}
-                            }
-                        }
-                        remaining.push(event);
-                    }
-                    Event::Key {
-                        key,
-                        pressed: true,
-                        modifiers,
-                        ..
-                    } => {
-                        let is_prefix = self.dispatcher.is_prefix_active(now);
-                        // In prefix mode, let bare printable characters be matched via Event::Text
-                        // so shifted punctuation like %, ", !, & works across keyboard layouts.
-                        let defer_to_text = is_prefix
-                            && !modifiers.ctrl
-                            && !modifiers.mac_cmd
-                            && !modifiers.alt
-                            && matches!(
-                                egui_key_stroke(*key, *modifiers).map(|s| s.key),
-                                Some(KeyCode::Char(_))
-                            );
-                        if defer_to_text {
-                            continue;
-                        }
-                        if let Some(stroke) = egui_key_stroke(*key, *modifiers) {
-                            match self.dispatcher.handle(stroke, now) {
-                                DispatchResult::Action(action) => {
-                                    matched = Some(action);
-                                    swallow_text = true;
-                                    continue;
-                                }
-                                DispatchResult::PendingPrefix(_) => {
-                                    swallow_text = true;
-                                    ctx.request_repaint_after(Duration::from_millis(80));
-                                    continue;
-                                }
-                                DispatchResult::Cancelled => {
-                                    swallow_text = true;
-                                    continue;
-                                }
-                                DispatchResult::Passthrough => {}
-                            }
-                        }
-                        remaining.push(event);
-                    }
-                    Event::Text(_) if swallow_text => {}
-                    _ => remaining.push(event),
-                }
-            }
-            input.events = remaining;
-        });
+        let (matched, request_repaint) = ctx
+            .input_mut(|input| dispatch_egui_events(&mut self.dispatcher, &mut input.events, now));
+        if request_repaint {
+            ctx.request_repaint_after(Duration::from_millis(80));
+        }
         matched
     }
 
@@ -1310,6 +1353,10 @@ impl App {
             .frame(Frame::NONE)
             .show(ui, |ui| {
                 canvas_rect = ui.available_rect_before_wrap();
+                if canvas_rect.width() > 1.0 && canvas_rect.height() > 1.0 {
+                    self.canvas_sizes
+                        .insert(window_id, [canvas_rect.width(), canvas_rect.height()]);
+                }
                 let window = &mut self.desktop.windows[index];
                 if let Some(tab) = window.tabs.get_mut(window.active) {
                     let theme = selected_theme(ui.ctx(), &self.config);
@@ -1672,6 +1719,10 @@ impl App {
                 self.desktop.windows[index].previous_tab();
                 self.pane_overlay = None;
             }
+            Action::TabMove { direction } => {
+                self.desktop.windows[index].move_active_tab(direction);
+                self.pane_overlay = None;
+            }
             Action::TabClose => {
                 let removed = self.desktop.windows[index].close_active_tab();
                 for session in removed {
@@ -1735,15 +1786,23 @@ impl App {
                 if let Some(current) = self.active(index)
                     && self.room_for_pane()
                 {
-                    let axis = match direction {
-                        SplitDirection::Right => Axis::Horizontal,
-                        SplitDirection::Down => Axis::Vertical,
-                    };
-                    self.serial += 1;
-                    let target_host = host.or_else(|| current.host.clone());
-                    let session = new_session(target_host, self.serial);
+                    let canvas = self
+                        .canvas_sizes
+                        .get(&window_id)
+                        .copied()
+                        .unwrap_or(self.desktop.windows[index].geometry.size);
                     let window = &mut self.desktop.windows[index];
                     if let Some(tab) = window.tabs.get_mut(window.active) {
+                        let axis = match direction {
+                            SplitDirection::Right => Axis::Horizontal,
+                            SplitDirection::Down => Axis::Vertical,
+                            SplitDirection::Auto => {
+                                tab.root.auto_split_axis(&current, canvas[0], canvas[1])
+                            }
+                        };
+                        self.serial += 1;
+                        let target_host = host.or_else(|| current.host.clone());
+                        let session = new_session(target_host, self.serial);
                         tab.zoomed = None;
                         if tab.root.split(&current, session.clone(), axis) {
                             self.focused.insert(window.id, session.clone());
@@ -1772,6 +1831,25 @@ impl App {
                     && let Some(next) = tab.root.focus_next(&current)
                 {
                     self.focused.insert(window_id, next);
+                }
+            }
+            Action::PaneFocusPrevious => {
+                if let Some(current) = self.active(index)
+                    && let Some(tab) = self.desktop.windows[index]
+                        .tabs
+                        .get(self.desktop.windows[index].active)
+                    && tab.zoomed.is_none()
+                    && let Some(prev) = tab.root.focus_previous(&current)
+                {
+                    self.focused.insert(window_id, prev);
+                }
+            }
+            Action::PaneResize { direction } => {
+                if let Some(current) = self.active(index)
+                    && let Some(tab) = self.desktop.windows[index].active_tab_mut()
+                    && tab.zoomed.is_none()
+                {
+                    tab.root.resize(&current, direction, RESIZE_STEP);
                 }
             }
             Action::PaneBalance => {
@@ -2384,6 +2462,13 @@ fn view_menu_body(
                 "Split down",
                 Action::PaneSplit {
                     direction: SplitDirection::Down,
+                    host: None,
+                },
+            ),
+            (
+                "Split auto",
+                Action::PaneSplit {
+                    direction: SplitDirection::Auto,
                     host: None,
                 },
             ),
@@ -3349,6 +3434,14 @@ impl PaneView<'_> {
                                 self.context_action = Some(split_down);
                                 ui.close();
                             }
+                            let split_auto = Action::PaneSplit {
+                                direction: SplitDirection::Auto,
+                                host: None,
+                            };
+                            if menu_item(ui, chrome, "Split auto", hint_for(hints, &split_auto)) {
+                                self.context_action = Some(split_auto);
+                                ui.close();
+                            }
                             if !remotes.is_empty() {
                                 ui.menu_button("Split with remote", |ui| {
                                     for remote in remotes {
@@ -3550,7 +3643,7 @@ mod tests {
 
     #[test]
     fn shortcut_hints_resolve_active_bindings() {
-        let config = Config::default();
+        let mut config = Config::default();
         let hints = build_shortcut_hints(&config);
         assert_eq!(
             hint_for(&hints, &Action::ClipboardCopy),
@@ -3561,5 +3654,201 @@ mod tests {
             hint_for(&hints, &Action::SidebarToggle),
             Some("Ctrl+Shift+B")
         );
+        // Direct Terminator single-chord shortcuts take priority over Prefix chords.
+        assert_eq!(
+            hint_for(
+                &hints,
+                &Action::PaneSplit {
+                    direction: SplitDirection::Right,
+                    host: None,
+                }
+            ),
+            Some("Ctrl+Shift+E")
+        );
+        assert_eq!(
+            hint_for(
+                &hints,
+                &Action::PaneSplit {
+                    direction: SplitDirection::Down,
+                    host: None,
+                }
+            ),
+            Some("Ctrl+Shift+O")
+        );
+        assert_eq!(
+            hint_for(
+                &hints,
+                &Action::PaneSplit {
+                    direction: SplitDirection::Auto,
+                    host: None,
+                }
+            ),
+            Some("Ctrl+Shift+A")
+        );
+        assert_eq!(hint_for(&hints, &Action::PaneZoom), Some("Ctrl+Shift+X"));
+        assert_eq!(
+            hint_for(&hints, &Action::PaneClose { kill: false }),
+            Some("Ctrl+Shift+W")
+        );
+        assert_eq!(hint_for(&hints, &Action::WindowClose), Some("Ctrl+Shift+Q"));
+        assert_eq!(hint_for(&hints, &Action::WindowNew), Some("Ctrl+Shift+I"));
+        assert_eq!(
+            hint_for(&hints, &Action::TabRename { title: None }),
+            Some("Ctrl+Alt+A")
+        );
+        assert_eq!(hint_for(&hints, &Action::PaneBalance), Some("Ctrl+B E"));
+
+        // User custom binding overrides built-in menu hint.
+        config
+            .keybindings
+            .bindings
+            .push(crate::keybind::BindingEntry {
+                keys: "Alt+Z".into(),
+                action: Action::PaneZoom,
+                enabled: true,
+            });
+        let custom_hints = build_shortcut_hints(&config);
+        assert_eq!(hint_for(&custom_hints, &Action::PaneZoom), Some("Alt+Z"));
+    }
+
+    #[test]
+    fn gui_keyboard_interception_consumes_terminator_shortcuts_without_leaking() {
+        use crate::action::{Direction, TabMoveDirection};
+
+        let config = Config::default();
+        let mut dispatcher = build_dispatcher(&config);
+        let now = Instant::now();
+
+        let ctrl_shift = egui::Modifiers {
+            ctrl: true,
+            shift: true,
+            ..egui::Modifiers::NONE
+        };
+        let ctrl = egui::Modifiers {
+            ctrl: true,
+            ..egui::Modifiers::NONE
+        };
+        let alt = egui::Modifiers {
+            alt: true,
+            ..egui::Modifiers::NONE
+        };
+        let ctrl_alt = egui::Modifiers {
+            ctrl: true,
+            alt: true,
+            ..egui::Modifiers::NONE
+        };
+
+        let cases: &[(Key, egui::Modifiers, Option<&str>, Action)] = &[
+            (
+                Key::O,
+                ctrl_shift,
+                Some("O"),
+                Action::PaneSplit {
+                    direction: SplitDirection::Down,
+                    host: None,
+                },
+            ),
+            (
+                Key::E,
+                ctrl_shift,
+                Some("E"),
+                Action::PaneSplit {
+                    direction: SplitDirection::Right,
+                    host: None,
+                },
+            ),
+            (
+                Key::A,
+                ctrl_shift,
+                Some("A"),
+                Action::PaneSplit {
+                    direction: SplitDirection::Auto,
+                    host: None,
+                },
+            ),
+            (
+                Key::ArrowUp,
+                alt,
+                None,
+                Action::PaneFocus {
+                    direction: Direction::Up,
+                },
+            ),
+            (Key::Tab, ctrl, None, Action::PaneFocusNext),
+            (Key::Tab, ctrl_shift, None, Action::PaneFocusPrevious),
+            (
+                Key::ArrowRight,
+                ctrl_shift,
+                None,
+                Action::PaneResize {
+                    direction: Direction::Right,
+                },
+            ),
+            (Key::X, ctrl_shift, Some("X"), Action::PaneZoom),
+            (
+                Key::W,
+                ctrl_shift,
+                Some("W"),
+                Action::PaneClose { kill: false },
+            ),
+            (Key::Q, ctrl_shift, Some("Q"), Action::WindowClose),
+            (Key::I, ctrl_shift, Some("I"), Action::WindowNew),
+            (Key::PageDown, ctrl, None, Action::TabNext),
+            (Key::PageUp, ctrl, None, Action::TabPrevious),
+            (
+                Key::PageDown,
+                ctrl_shift,
+                None,
+                Action::TabMove {
+                    direction: TabMoveDirection::Right,
+                },
+            ),
+            (
+                Key::PageUp,
+                ctrl_shift,
+                None,
+                Action::TabMove {
+                    direction: TabMoveDirection::Left,
+                },
+            ),
+            (
+                Key::A,
+                ctrl_alt,
+                Some("a"),
+                Action::TabRename { title: None },
+            ),
+        ];
+
+        for (key, modifiers, text, expected) in cases {
+            let mut events = vec![Event::Key {
+                key: *key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: *modifiers,
+            }];
+            if let Some(ch) = text {
+                events.push(Event::Text((*ch).into()));
+            }
+            let (action, repaint) = dispatch_egui_events(&mut dispatcher, &mut events, now);
+            assert_eq!(action.as_ref(), Some(expected), "failed for {key:?}");
+            assert!(!repaint);
+            assert!(
+                events.is_empty(),
+                "bound stroke {key:?} leaked events to terminal: {events:?}"
+            );
+        }
+
+        // Unbound plain Tab passes through untouched to the terminal.
+        let mut plain_tab = vec![Event::Key {
+            key: Key::Tab,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }];
+        let (action, _) = dispatch_egui_events(&mut dispatcher, &mut plain_tab, now);
+        assert_eq!(action, None);
+        assert_eq!(plain_tab.len(), 1);
     }
 }

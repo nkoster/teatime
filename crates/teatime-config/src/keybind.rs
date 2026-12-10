@@ -4,7 +4,7 @@ use std::{fmt, io, path::PathBuf};
 use serde::{Deserialize, Serialize};
 use teatime_protocol::invalid;
 
-use crate::action::{Action, Direction, SplitDirection};
+use crate::action::{Action, Direction, SplitDirection, TabMoveDirection};
 
 pub const MAX_USER_BINDINGS: usize = 128;
 pub const DEFAULT_PREFIX: &str = "Ctrl+B";
@@ -374,19 +374,113 @@ impl ActiveBinding {
     }
 }
 
-/// Built-in default bindings covering desktop controls and all multiplexer actions.
+/// Built-in default bindings covering Terminator-compatible direct desktop shortcuts
+/// alongside tmux-style two-chord `Prefix` sequences.
 pub fn builtin_bindings(prefix: &str) -> Vec<BindingEntry> {
     let mut entries = vec![
+        // Direct Terminator-compatible window, tab, clipboard, and desktop shortcuts
         entry("Ctrl+,", Action::SettingsOpen),
         entry("Ctrl+Shift+T", Action::TabNew { host: None }),
-        entry("Ctrl+Shift+N", Action::WindowNew),
-        entry("Ctrl+Shift+W", Action::WindowClose),
+        entry("Ctrl+Shift+I", Action::WindowNew),
+        entry("Ctrl+Shift+Q", Action::WindowClose),
         entry("Ctrl+Shift+C", Action::ClipboardCopy),
         entry("Ctrl+Shift+V", Action::ClipboardPaste),
         entry("Ctrl+Shift+F", Action::FindOpen),
         entry("Ctrl+Shift+B", Action::SidebarToggle),
         entry("Ctrl+Shift+R", Action::ConfigReload),
         entry("F11", Action::WindowFullscreen),
+        // Terminator-compatible split screen and pane management
+        entry(
+            "Ctrl+Shift+O",
+            Action::PaneSplit {
+                direction: SplitDirection::Down,
+                host: None,
+            },
+        ),
+        entry(
+            "Ctrl+Shift+E",
+            Action::PaneSplit {
+                direction: SplitDirection::Right,
+                host: None,
+            },
+        ),
+        entry(
+            "Ctrl+Shift+A",
+            Action::PaneSplit {
+                direction: SplitDirection::Auto,
+                host: None,
+            },
+        ),
+        entry(
+            "Alt+Left",
+            Action::PaneFocus {
+                direction: Direction::Left,
+            },
+        ),
+        entry(
+            "Alt+Right",
+            Action::PaneFocus {
+                direction: Direction::Right,
+            },
+        ),
+        entry(
+            "Alt+Up",
+            Action::PaneFocus {
+                direction: Direction::Up,
+            },
+        ),
+        entry(
+            "Alt+Down",
+            Action::PaneFocus {
+                direction: Direction::Down,
+            },
+        ),
+        entry("Ctrl+Tab", Action::PaneFocusNext),
+        entry("Ctrl+Shift+Tab", Action::PaneFocusPrevious),
+        entry("Ctrl+Shift+N", Action::PaneFocusNext),
+        entry("Ctrl+Shift+P", Action::PaneFocusPrevious),
+        entry(
+            "Ctrl+Shift+Left",
+            Action::PaneResize {
+                direction: Direction::Left,
+            },
+        ),
+        entry(
+            "Ctrl+Shift+Right",
+            Action::PaneResize {
+                direction: Direction::Right,
+            },
+        ),
+        entry(
+            "Ctrl+Shift+Up",
+            Action::PaneResize {
+                direction: Direction::Up,
+            },
+        ),
+        entry(
+            "Ctrl+Shift+Down",
+            Action::PaneResize {
+                direction: Direction::Down,
+            },
+        ),
+        entry("Ctrl+Shift+X", Action::PaneZoom),
+        entry("Ctrl+Shift+W", Action::PaneClose { kill: false }),
+        // Terminator-compatible tab navigation and organization
+        entry("Ctrl+PageDown", Action::TabNext),
+        entry("Ctrl+PageUp", Action::TabPrevious),
+        entry(
+            "Ctrl+Shift+PageDown",
+            Action::TabMove {
+                direction: TabMoveDirection::Right,
+            },
+        ),
+        entry(
+            "Ctrl+Shift+PageUp",
+            Action::TabMove {
+                direction: TabMoveDirection::Left,
+            },
+        ),
+        entry("Ctrl+Alt+A", Action::TabRename { title: None }),
         // Prefix pass-through (e.g. Ctrl+B Ctrl+B sends Ctrl+B to the terminal).
         entry(
             "Prefix Prefix",
@@ -739,5 +833,129 @@ mod tests {
             }
         );
         assert!(active.iter().all(|b| b.keys != "F11"));
+    }
+
+    #[test]
+    fn builtin_terminator_defaults_are_unique_and_dispatch_directly() {
+        let cfg = KeybindingsConfig::default();
+        cfg.validate().unwrap();
+        let active = resolve_bindings(&cfg, None, &[]).unwrap();
+
+        let mut seen = std::collections::BTreeSet::new();
+        for binding in &active {
+            assert!(
+                seen.insert(binding.sequence.clone()),
+                "duplicate built-in keybinding sequence '{}'",
+                binding.keys
+            );
+        }
+
+        let mut dispatcher = KeyDispatcher::new(active, Duration::from_millis(1000));
+        let now = Instant::now();
+        let cases: &[(&str, Action)] = &[
+            (
+                "Ctrl+Shift+O",
+                Action::PaneSplit {
+                    direction: SplitDirection::Down,
+                    host: None,
+                },
+            ),
+            (
+                "Ctrl+Shift+E",
+                Action::PaneSplit {
+                    direction: SplitDirection::Right,
+                    host: None,
+                },
+            ),
+            (
+                "Ctrl+Shift+A",
+                Action::PaneSplit {
+                    direction: SplitDirection::Auto,
+                    host: None,
+                },
+            ),
+            (
+                "Alt+Up",
+                Action::PaneFocus {
+                    direction: Direction::Up,
+                },
+            ),
+            (
+                "Alt+Down",
+                Action::PaneFocus {
+                    direction: Direction::Down,
+                },
+            ),
+            (
+                "Alt+Left",
+                Action::PaneFocus {
+                    direction: Direction::Left,
+                },
+            ),
+            (
+                "Alt+Right",
+                Action::PaneFocus {
+                    direction: Direction::Right,
+                },
+            ),
+            ("Ctrl+Tab", Action::PaneFocusNext),
+            ("Ctrl+Shift+Tab", Action::PaneFocusPrevious),
+            ("Ctrl+Shift+N", Action::PaneFocusNext),
+            ("Ctrl+Shift+P", Action::PaneFocusPrevious),
+            (
+                "Ctrl+Shift+Up",
+                Action::PaneResize {
+                    direction: Direction::Up,
+                },
+            ),
+            (
+                "Ctrl+Shift+Down",
+                Action::PaneResize {
+                    direction: Direction::Down,
+                },
+            ),
+            (
+                "Ctrl+Shift+Left",
+                Action::PaneResize {
+                    direction: Direction::Left,
+                },
+            ),
+            (
+                "Ctrl+Shift+Right",
+                Action::PaneResize {
+                    direction: Direction::Right,
+                },
+            ),
+            ("Ctrl+Shift+X", Action::PaneZoom),
+            ("Ctrl+Shift+W", Action::PaneClose { kill: false }),
+            ("Ctrl+Shift+Q", Action::WindowClose),
+            ("Ctrl+Shift+I", Action::WindowNew),
+            ("Ctrl+Shift+T", Action::TabNew { host: None }),
+            ("Ctrl+PageDown", Action::TabNext),
+            ("Ctrl+PageUp", Action::TabPrevious),
+            (
+                "Ctrl+Shift+PageDown",
+                Action::TabMove {
+                    direction: TabMoveDirection::Right,
+                },
+            ),
+            (
+                "Ctrl+Shift+PageUp",
+                Action::TabMove {
+                    direction: TabMoveDirection::Left,
+                },
+            ),
+            ("Ctrl+Alt+A", Action::TabRename { title: None }),
+            ("F11", Action::WindowFullscreen),
+        ];
+
+        for (keys, expected) in cases {
+            let stroke = KeyStroke::parse(keys).unwrap();
+            assert_eq!(
+                dispatcher.handle(stroke, now),
+                DispatchResult::Action(expected.clone()),
+                "unexpected dispatch for {keys}"
+            );
+        }
     }
 }
