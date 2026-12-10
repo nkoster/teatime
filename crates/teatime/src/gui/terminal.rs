@@ -916,7 +916,8 @@ impl Terminal {
             )
         };
         let events = ui.input(|input| input.events.clone());
-        let tracking = screen.mouse_protocol_mode() != MouseProtocolMode::None;
+        let tracking = config.terminal.mouse_reporting
+            && screen.mouse_protocol_mode() != MouseProtocolMode::None;
         let shift = ui.input(|input| input.modifiers.shift);
         if (!tracking || shift)
             && let Some(pointer) = response.interact_pointer_pos()
