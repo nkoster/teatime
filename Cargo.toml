@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/teatime", "crates/teatimed", "crates/teatime-protocol", "crates/teatime-unix"]
+members = ["crates/teatime", "crates/teatime-config", "crates/teatimed", "crates/teatime-protocol", "crates/teatime-unix"]
 resolver = "3"
 
 [workspace.package]
