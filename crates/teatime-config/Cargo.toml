@@ -1,0 +1,15 @@
+[package]
+name = "teatime-config"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+libc.workspace = true
+mlua = { version = "0.11", default-features = false, features = ["lua54", "vendored"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+shlex = "2"
+teatime-protocol.workspace = true
+teatime-unix.workspace = true
+toml_edit = { version = "0.25", default-features = false, features = ["parse"] }
