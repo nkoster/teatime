@@ -34,19 +34,26 @@ kill and daemon shutdown bypass the command queue, signal the shell group and
 any confirmed foreground group, reap the leader and close the master.
 The portable cleanup limits are described in [ADR 0004](adr/0004-bounded-lifecycle.md).
 
-The daemon permits multiple named shells, with one active attachment per shell.
-The GUI arranges named sessions into windows, tabs and split panes. Its bounded
-presentation model consumes the same ANSI projection as the TTY. Scrollback
-requests retrieve history from the session owner independently of attach.
-The OpenSSH adapter relays the existing protocol through a remote Unix socket.
-See [ADR 0005](adr/0005-native-desktop.md) for the appearance and transport design.
+The daemon owns named sessions organized into windows and split pane trees,
+with one async task per PTY pane. Clients negotiating `MULTI_ATTACH` can attach
+concurrently to the same pane (up to 8 subscribers) under a deterministic
+minimum-viewport resize policy and independent per-client lag eviction.
+The GUI arranges local and remote views into desktop windows, tabs and splits,
+exposes a UID-verified client-control socket (`-C/--client`) for live `Action`
+dispatch while keeping `teatimed` presentation-free, and consumes the same ANSI
+projection as the TTY. Scrollback requests retrieve history from the session
+owner independently of attach. The OpenSSH adapter relays the existing protocol
+through a remote Unix socket. See [ADR 0005](adr/0005-native-desktop.md) and
+[ADR 0008](adr/0008-server-multiplexing-and-client-ipc.md).
 
 ## Operational limits
 
-The daemon admits up to 32 simultaneous connections and 16 sessions. Each
-session has 128 scrollback lines, a 16-command mailbox, up to 32 KiB of pending
-PTY input and four queued display messages per attachment, plus a possible
-message in flight. If a display queue fills, the daemon drops the connection
-and keeps processing the PTY. Handshake, writes and completion of started
-frames have deadlines. The benchmark measures terminal parsing and ANSI
-projection and excludes socket and UI costs.
+The daemon admits up to 64 simultaneous connections, 16 sessions, 64 total
+panes (up to 16 windows per session and 16 panes per window), and 8 concurrent
+shared attachments per pane. Each pane has 128 scrollback lines, a 16-command
+mailbox, up to 32 KiB of pending PTY input and sixteen queued display messages
+per attachment, plus a possible message in flight. If an attachment's display queue
+fills, the daemon evicts only that lagging connection and keeps processing the
+PTY and healthy peers. Handshake, writes and completion of started frames have
+deadlines. The benchmark measures terminal parsing and ANSI projection and
+excludes socket and UI costs.
