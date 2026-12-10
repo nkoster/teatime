@@ -25,6 +25,6 @@ tracing-subscriber = { version = "0.3", default-features = false, features = ["f
 ttf-parser = { version = "0.25", optional = true }
 vt100 = { version = "0.18.1", default-features = false, optional = true }
 
-[target.'cfg(target_os = "linux")'.dependencies]
+[target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dependencies]
 x11rb = { version = "0.13", default-features = false, optional = true }
 image = { version = "0.25", default-features = false, features = ["png"], optional = true }

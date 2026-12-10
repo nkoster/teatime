@@ -1,12 +1,13 @@
 //! Shared Unix transport and descriptor operations.
 
+pub mod paths;
+pub use paths::default_socket;
+
 use std::{
-    env,
     fs::File,
     io::{self, Read, Write},
     mem::MaybeUninit,
     os::fd::{AsRawFd, BorrowedFd},
-    path::PathBuf,
 };
 
 use teatime_protocol::Size;
@@ -22,19 +23,8 @@ pub fn is_terminal(fd: BorrowedFd<'_>) -> bool {
     unsafe { libc::isatty(fd.as_raw_fd()) == 1 }
 }
 
-pub fn default_socket() -> PathBuf {
-    if let Some(path) = env::var_os("TEATIME_SOCKET") {
-        return PathBuf::from(path);
-    }
-    let directory = env::var_os("XDG_RUNTIME_DIR")
-        .map(PathBuf::from)
-        .filter(|path| path.is_absolute())
-        .map(|path| path.join("teatime"))
-        .unwrap_or_else(|| PathBuf::from(format!("/tmp/teatime-{}", effective_uid())));
-    directory.join("control.sock")
-}
-
 pub fn verify_peer(stream: &UnixStream) -> io::Result<()> {
+    // Tokio uses the platform's credential API, including getpeereid on BSD and macOS.
     if stream.peer_cred()?.uid() != effective_uid() {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,

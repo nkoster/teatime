@@ -1,10 +1,15 @@
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::{
-    fs::{self, File, OpenOptions},
-    io::{self, Read, Seek, SeekFrom, Write},
-    os::unix::fs::{MetadataExt, OpenOptionsExt},
-    path::{Path, PathBuf},
+    fs,
+    io::Write,
     process::Command,
     sync::atomic::{AtomicU32, Ordering},
+};
+use std::{
+    fs::{File, OpenOptions},
+    io::{self, Read, Seek, SeekFrom},
+    os::unix::fs::{MetadataExt, OpenOptionsExt},
+    path::{Path, PathBuf},
     time::Duration,
 };
 
@@ -12,15 +17,18 @@ use serde::Serialize;
 use teatime_protocol::invalid;
 use tokio::signal::unix::{SignalKind, signal};
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use crate::storage::private_dir;
 
 const MAX_LOG_TAIL_BYTES: u64 = 2 * 1024 * 1024;
 const FOLLOW_CHUNK: usize = 64 * 1024;
 const FOLLOW_POLL: Duration = Duration::from_millis(150);
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 static TEMP_SERIAL: AtomicU32 = AtomicU32::new(0);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
+#[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
 pub enum ServiceState {
     Installed,
     Updated,
@@ -175,6 +183,7 @@ pub fn uninstall_service(config_home: &Path, disable: bool) -> io::Result<Servic
     platform::uninstall(config_home, disable)
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn write_atomic_text(path: &Path, content: &str, mode: u32) -> io::Result<ServiceState> {
     if let Ok(existing) = fs::read_to_string(path)
         && existing == content
@@ -335,8 +344,15 @@ mod platform {
 #[cfg(target_os = "macos")]
 mod platform {
     use super::*;
+    use teatime_unix::paths::user_home;
 
     const LABEL: &str = "io.teatime.server";
+
+    fn service_path() -> io::Result<PathBuf> {
+        Ok(user_home()?
+            .join("Library/LaunchAgents")
+            .join(format!("{LABEL}.plist")))
+    }
 
     pub fn install(
         _config_home: &Path,
@@ -344,14 +360,7 @@ mod platform {
         socket: Option<&Path>,
         enable: bool,
     ) -> io::Result<ServiceReport> {
-        let home = std::env::var_os("HOME")
-            .map(PathBuf::from)
-            .filter(|p| p.is_absolute())
-            .ok_or_else(|| io::Error::other("HOME is not set to an absolute path"))?;
-        let path = home
-            .join("Library")
-            .join("LaunchAgents")
-            .join(format!("{LABEL}.plist"));
+        let path = service_path()?;
         let content = render_plist(executable, socket)?;
         let state = write_atomic_text(&path, &content, 0o644)?;
         if enable {
@@ -365,14 +374,7 @@ mod platform {
     }
 
     pub fn uninstall(_config_home: &Path, disable: bool) -> io::Result<ServiceReport> {
-        let home = std::env::var_os("HOME")
-            .map(PathBuf::from)
-            .filter(|p| p.is_absolute())
-            .ok_or_else(|| io::Error::other("HOME is not set to an absolute path"))?;
-        let path = home
-            .join("Library")
-            .join("LaunchAgents")
-            .join(format!("{LABEL}.plist"));
+        let path = service_path()?;
         if disable && path.exists() {
             let _ = run_launchctl(&["unload", "-w", &path.to_string_lossy()]);
         }
@@ -482,6 +484,7 @@ mod platform {
 mod tests {
     use super::*;
     use crate::storage::tests::Temp;
+    use std::fs;
 
     #[test]
     fn tail_file_returns_requested_trailing_lines() {

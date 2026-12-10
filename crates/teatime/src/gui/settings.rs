@@ -947,7 +947,7 @@ impl Settings {
         chrome.card_frame().show(ui, |ui| {
             section_heading(ui, chrome, "Desktop & CLI integration");
             ui.horizontal_wrapped(|ui| {
-                #[cfg(target_os = "linux")]
+                #[cfg(any(target_os = "linux", target_os = "freebsd"))]
                 if ui
                     .add(
                         secondary_button(chrome, "Install desktop launcher")
@@ -960,7 +960,7 @@ impl Settings {
                         Err(err) => self.feedback = Some((err.to_string(), true)),
                     }
                 }
-                #[cfg(not(target_os = "linux"))]
+                #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
                 let _ = config;
                 if ui
                     .add(

@@ -86,7 +86,7 @@ pub fn run(
     };
     let fresh = desktop.is_none();
     let desktop = desktop.unwrap_or_default();
-    let transparency = desktop_transparency();
+    let transparency = integration::desktop_transparency();
     let geometry = if settings_only {
         Geometry {
             size: [800., 620.],
@@ -258,35 +258,10 @@ fn viewport(
         .with_fullscreen(config.window.fullscreen)
         .with_transparent(transparency)
         .with_icon(icon);
-    if let Some(position) = geometry
-        .position
-        .filter(|_| std::env::var_os("WAYLAND_DISPLAY").is_none())
-    {
+    if let Some(position) = geometry.position.filter(|_| !integration::is_wayland()) {
         builder = builder.with_position(position);
     }
     builder
-}
-
-fn desktop_transparency() -> bool {
-    if std::env::var_os("WAYLAND_DISPLAY").is_some() {
-        return true;
-    }
-    #[cfg(target_os = "linux")]
-    {
-        use x11rb::protocol::xproto::ConnectionExt as _;
-        if let Ok((connection, screen)) = x11rb::connect(None) {
-            let name = format!("_NET_WM_CM_S{screen}");
-            return connection
-                .intern_atom(true, name.as_bytes())
-                .ok()
-                .and_then(|cookie| cookie.reply().ok())
-                .filter(|reply| reply.atom != x11rb::NONE)
-                .and_then(|reply| connection.get_selection_owner(reply.atom).ok())
-                .and_then(|cookie| cookie.reply().ok())
-                .is_some_and(|reply| reply.owner != x11rb::NONE);
-        }
-    }
-    cfg!(target_os = "macos")
 }
 
 fn read_font(path: &Path, index: u32) -> io::Result<egui::FontData> {

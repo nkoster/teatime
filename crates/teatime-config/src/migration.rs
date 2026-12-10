@@ -1,11 +1,12 @@
 use std::{
-    env, fmt, io,
+    fmt, io,
     path::{Path, PathBuf},
     str::FromStr,
 };
 
 use serde::Serialize;
 use teatime_protocol::invalid;
+use teatime_unix::paths::absolute_env;
 use toml_edit::{Document, Item, TableLike, Value};
 
 use crate::{
@@ -67,12 +68,6 @@ impl Source {
         };
         paths.into_iter().flatten().find(|path| path.is_file())
     }
-}
-
-fn absolute_env(key: &str) -> Option<PathBuf> {
-    env::var_os(key)
-        .map(PathBuf::from)
-        .filter(|path| path.is_absolute())
 }
 
 #[derive(Serialize)]

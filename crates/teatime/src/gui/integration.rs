@@ -1,7 +1,10 @@
-use std::{env, fs, io, path::PathBuf, sync::Arc};
+use std::{env, fs, io, sync::Arc};
 
 use eframe::egui;
 use teatime_config::config::Icon;
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+use teatime_unix::paths::absolute_env;
+use teatime_unix::paths::user_home;
 
 const ORIGINAL: &[u8] = include_bytes!("../../../../packaging/linux/io.teatime.Terminal.png");
 
@@ -20,18 +23,35 @@ pub fn icon(variant: Icon) -> io::Result<Arc<egui::IconData>> {
     Ok(Arc::new(icon))
 }
 
-fn absolute_env(key: &str) -> Option<PathBuf> {
-    env::var_os(key)
-        .map(PathBuf::from)
-        .filter(|path| path.is_absolute())
+pub fn is_wayland() -> bool {
+    cfg!(any(target_os = "linux", target_os = "freebsd"))
+        && env::var_os("WAYLAND_DISPLAY").is_some()
 }
 
-fn home() -> io::Result<PathBuf> {
-    absolute_env("HOME").ok_or_else(|| io::Error::other("HOME has no absolute path"))
+pub fn desktop_transparency() -> bool {
+    if is_wayland() {
+        return true;
+    }
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    {
+        use x11rb::protocol::xproto::ConnectionExt as _;
+        if let Ok((connection, screen)) = x11rb::connect(None) {
+            let name = format!("_NET_WM_CM_S{screen}");
+            return connection
+                .intern_atom(true, name.as_bytes())
+                .ok()
+                .and_then(|cookie| cookie.reply().ok())
+                .filter(|reply| reply.atom != x11rb::NONE)
+                .and_then(|reply| connection.get_selection_owner(reply.atom).ok())
+                .and_then(|cookie| cookie.reply().ok())
+                .is_some_and(|reply| reply.owner != x11rb::NONE);
+        }
+    }
+    cfg!(target_os = "macos")
 }
 
 pub fn install_cli() -> io::Result<String> {
-    let directory = home()?.join(".local/bin");
+    let directory = user_home()?.join(".local/bin");
     fs::create_dir_all(&directory)?;
     let link = directory.join("teatime");
     let executable = env::current_exe()?;
@@ -57,7 +77,7 @@ pub fn install_cli() -> io::Result<String> {
     })
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
 pub fn install_desktop(variant: Icon) -> io::Result<String> {
     use image::{ExtendedColorType, ImageEncoder};
     use std::{io::Write, path::Path};
@@ -84,8 +104,8 @@ pub fn install_desktop(variant: Icon) -> io::Result<String> {
         Ok(())
     }
 
-    let data =
-        absolute_env("XDG_DATA_HOME").map_or_else(|| home().map(|p| p.join(".local/share")), Ok)?;
+    let data = absolute_env("XDG_DATA_HOME")
+        .map_or_else(|| user_home().map(|p| p.join(".local/share")), Ok)?;
     let launcher = data.join("applications/io.teatime.Terminal.desktop");
     let executable = env::current_exe()?;
     let executable = executable

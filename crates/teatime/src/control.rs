@@ -1,5 +1,5 @@
 use std::{
-    env, fs, io,
+    fs, io,
     os::unix::fs::{FileTypeExt, MetadataExt},
     path::{Path, PathBuf},
     time::Duration,
@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 #[cfg(feature = "gui")]
 use teatime_protocol::Name;
 use teatime_protocol::invalid;
-use teatime_unix::{effective_uid, verify_peer};
+use teatime_unix::{effective_uid, paths::runtime_dir, verify_peer};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     net::UnixStream,
@@ -79,12 +79,7 @@ pub struct ClientMeta {
 }
 
 pub fn clients_dir() -> PathBuf {
-    let base = env::var_os("XDG_RUNTIME_DIR")
-        .map(PathBuf::from)
-        .filter(|path| path.is_absolute())
-        .map(|path| path.join("teatime"))
-        .unwrap_or_else(|| PathBuf::from(format!("/tmp/teatime-{}", effective_uid())));
-    base.join("clients")
+    runtime_dir().join("clients")
 }
 
 #[cfg(feature = "gui")]
