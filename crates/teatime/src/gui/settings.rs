@@ -1,13 +1,20 @@
 use std::path::{Path, PathBuf};
 
 use eframe::egui::{
-    self, Align, Align2, Color32, FontId, Frame, Layout, Margin, RichText, Sense, Stroke, Ui, pos2,
-    vec2,
+    self, Align, Align2, Color32, CornerRadius, FontId, Frame, Layout, Margin, RichText, Sense,
+    Stroke, StrokeKind, Ui, pos2, vec2,
 };
 
 use teatime_config::migration::{Migration, Source};
 
-use super::{integration, terminal::rgb};
+use super::{
+    integration,
+    terminal::rgb,
+    theme::{
+        Chrome, RADIUS_LG, RADIUS_MD, RADIUS_SM, destructive_button, draw_hairline_right, mark,
+        primary_button, secondary_button, section_heading, setting_row,
+    },
+};
 use crate::{
     action::{Action, Direction, SplitDirection},
     config::{Config, Cursor, Icon, Interface, Remote, Scheme, Theme, Toolbar},
@@ -17,17 +24,12 @@ use crate::{
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Page {
-    Appearance,
+    General,
     Themes,
-    Fonts,
-    Cursor,
-    Windows,
+    Typography,
     Layout,
+    Behavior,
     Shortcuts,
-    Terminal,
-    Scrollback,
-    Clipboard,
-    Notifications,
     Remote,
     Server,
     Advanced,
@@ -36,23 +38,42 @@ enum Page {
 impl Page {
     fn title(self) -> &'static str {
         match self {
-            Self::Appearance => "Appearance",
+            Self::General => "General",
             Self::Themes => "Themes",
-            Self::Fonts => "Fonts and typography",
-            Self::Cursor => "Cursor appearance",
-            Self::Windows => "Window behavior",
-            Self::Layout => "Tabs and panes",
-            Self::Shortcuts => "Keyboard shortcuts",
-            Self::Terminal => "Terminal behavior",
-            Self::Scrollback => "Scrollback",
-            Self::Clipboard => "Clipboard",
-            Self::Notifications => "Notifications",
-            Self::Remote => "Remote hosts",
-            Self::Server => "Server configuration",
+            Self::Typography => "Typography & Cursor",
+            Self::Layout => "Layout & Window",
+            Self::Behavior => "Terminal & Scrollback",
+            Self::Shortcuts => "Shortcuts",
+            Self::Remote => "Remote Hosts",
+            Self::Server => "Server",
             Self::Advanced => "Advanced",
         }
     }
+
+    fn subtitle(self) -> &'static str {
+        match self {
+            Self::General => "Color scheme, surface style, and application icon.",
+            Self::Themes => "Terminal color palettes, live preview, and custom theme files.",
+            Self::Typography => "Monospace font rendering, spacing, and cursor appearance.",
+            Self::Layout => "Chrome placement, viewport padding, and window behavior.",
+            Self::Behavior => "Scrollback depth, clipboard, mouse reporting, and notices.",
+            Self::Shortcuts => "Prefix chord key and action keybindings.",
+            Self::Remote => "Saved SSH and Tailscale destinations for remote shells.",
+            Self::Server => "Local headless daemon startup and socket location.",
+            Self::Advanced => "Configuration files, live reload, and system integration.",
+        }
+    }
 }
+
+const NAV_GROUPS: &[(&str, &[Page])] = &[
+    (
+        "Appearance",
+        &[Page::General, Page::Themes, Page::Typography, Page::Layout],
+    ),
+    ("Terminal", &[Page::Behavior, Page::Shortcuts]),
+    ("Connections", &[Page::Remote, Page::Server]),
+    ("System", &[Page::Advanced]),
+];
 
 pub struct Settings {
     page: Page,
@@ -66,13 +87,13 @@ pub struct Settings {
     prefix: String,
     bind_keys: String,
     bind_action: usize,
-    feedback: Option<String>,
+    feedback: Option<(String, bool)>,
 }
 
 impl Settings {
     pub fn new(config: &Config) -> Self {
         Self {
-            page: Page::Appearance,
+            page: Page::General,
             theme_path: String::new(),
             theme_edit: None,
             theme_original: None,
@@ -92,163 +113,159 @@ impl Settings {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn show(
         &mut self,
         ui: &mut Ui,
         config: &mut Config,
         effective: &Config,
+        chrome: Chrome,
         has_lua: bool,
         paths: &Paths,
         persistence: Option<&str>,
     ) -> bool {
-        let sidebar_fill = ui.visuals().faint_bg_color;
-        egui::Panel::left("settings-nav")
-            .exact_size(218.0)
+        let nav_panel = egui::Panel::left("settings-nav")
+            .exact_size(224.0)
             .resizable(false)
             .frame(
                 Frame::new()
-                    .fill(sidebar_fill)
-                    .inner_margin(Margin::symmetric(14, 16)),
+                    .fill(chrome.surface)
+                    .inner_margin(Margin::symmetric(12, 16)),
             )
             .show(ui, |ui| {
-                ui.label(RichText::new("Teatime").size(21.).strong());
-                ui.add_space(12.);
+                ui.horizontal(|ui| {
+                    mark(ui, chrome, 24.0);
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new("Settings")
+                            .size(16.0)
+                            .strong()
+                            .color(chrome.text),
+                    );
+                });
+                ui.add_space(16.0);
                 egui::ScrollArea::vertical().show(ui, |ui| {
-                    for page in [
-                        Page::Appearance,
-                        Page::Themes,
-                        Page::Fonts,
-                        Page::Cursor,
-                        Page::Windows,
-                        Page::Layout,
-                        Page::Shortcuts,
-                        Page::Terminal,
-                        Page::Scrollback,
-                        Page::Clipboard,
-                        Page::Notifications,
-                        Page::Remote,
-                        Page::Server,
-                        Page::Advanced,
-                    ] {
-                        if ui
-                            .add(
-                                egui::Button::selectable(self.page == page, page.title())
-                                    .min_size(vec2(ui.available_width(), 28.)),
-                            )
-                            .clicked()
-                        {
-                            self.page = page;
-                            self.feedback = None;
+                    for (group_idx, (group_name, pages)) in NAV_GROUPS.iter().enumerate() {
+                        if group_idx > 0 {
+                            ui.add_space(12.0);
+                        }
+                        section_heading(ui, chrome, group_name);
+                        for &page in *pages {
+                            if nav_item(ui, chrome, self.page == page, page.title()) {
+                                self.page = page;
+                                self.feedback = None;
+                            }
                         }
                     }
                 });
             });
+        draw_hairline_right(ui, nav_panel.response.rect, chrome.edge);
+
         let mut reload = false;
-        egui::CentralPanel::default().frame(Frame::new().fill(ui.visuals().panel_fill).inner_margin(Margin::symmetric(26, 22)))
+        egui::CentralPanel::default()
+            .frame(
+                Frame::new()
+                    .fill(chrome.base)
+                    .inner_margin(Margin::symmetric(28, 22)),
+            )
             .show(ui, |ui| {
-                egui::ScrollArea::vertical().id_salt(self.page.title()).show(ui, |ui| {
-                    ui.label(RichText::new(self.page.title()).size(27.).strong());
-                    ui.add_space(14.);
-                    if has_lua {
-                        ui.label("Changes are saved to config.json. Settings declared in init.lua take precedence.");
-                    }
-                    match self.page {
-                        Page::Appearance => { appearance(ui, config, false); icon_picker(ui, config); }
-                        Page::Themes => self.themes(ui, config),
-                        Page::Fonts => {
-                            ui.label("Monospace font family or absolute font file path");
-                            ui.add(egui::TextEdit::singleline(&mut self.font)
-                                .hint_text("Use the built-in monospace font").desired_width(350.0));
-                            if ui.button("Apply font").clicked() {
-                                let path = PathBuf::from(self.font.trim());
-                                let mut next = config.clone();
-                                let font = self.font.trim();
-                                next.terminal.font_file = path.is_absolute().then(|| path.clone());
-                                next.terminal.font_family = (!font.is_empty() && !path.is_absolute()).then(|| font.to_owned());
-                                match next.validate().and_then(|()| {
-                                    next.terminal.font_file.as_deref()
-                                        .map_or(Ok(()), |path| super::read_font(path, 0).map(|_| ()))
-                                }) {
-                                    Ok(()) => { *config = next; self.feedback = None; }
-                                    Err(error) => self.feedback = Some(error.to_string()),
-                                }
+                egui::ScrollArea::vertical()
+                    .id_salt(self.page.title())
+                    .show(ui, |ui| {
+                        ui.set_max_width(680.0);
+                        ui.label(
+                            RichText::new(self.page.title())
+                                .size(22.0)
+                                .strong()
+                                .color(chrome.text),
+                        );
+                        ui.add_space(2.0);
+                        ui.label(
+                            RichText::new(self.page.subtitle())
+                                .size(13.0)
+                                .color(chrome.text_muted),
+                        );
+                        if has_lua {
+                            ui.add_space(10.0);
+                            Frame::new()
+                                .fill(chrome.accent_subtle)
+                                .stroke(Stroke::new(1.0, chrome.accent.gamma_multiply(0.4)))
+                                .corner_radius(CornerRadius::same(RADIUS_MD))
+                                .inner_margin(Margin::symmetric(12, 8))
+                                .show(ui, |ui| {
+                                    ui.label(
+                                        RichText::new(
+                                            "Changes save to config.json. Settings declared in init.lua take precedence.",
+                                        )
+                                        .size(12.0)
+                                        .color(chrome.text),
+                                    );
+                                });
+                        }
+                        ui.add_space(16.0);
+
+                        match self.page {
+                            Page::General => {
+                                chrome.card_frame().show(ui, |ui| {
+                                    appearance(ui, config, chrome, false);
+                                });
+                                ui.add_space(12.0);
+                                chrome.card_frame().show(ui, |ui| {
+                                    icon_picker(ui, config, chrome);
+                                });
                             }
-                            ui.add(egui::Slider::new(&mut config.terminal.font_size, 8.0..=36.0).text("Font size (pt)"));
-                            ui.add(egui::Slider::new(&mut config.terminal.line_height, 1.0..=1.8).text("Line height"));
-                            ui.add_space(18.);
-                            theme_preview(ui, selected_theme(ui.ctx(), config), config.terminal.font_size);
-                        }
-                        Page::Cursor => {
-                            choices(ui, &mut config.terminal.cursor, &[
-                                (Cursor::Block, "Block"), (Cursor::Beam, "Beam"), (Cursor::Underline, "Underline")]);
-                            ui.checkbox(&mut config.terminal.cursor_blink, "Blink while focused");
-                        }
-                        Page::Windows => {
-                            ui.checkbox(&mut config.window.decorations, "Show native window decorations");
-                            ui.checkbox(&mut config.window.fullscreen, "Start in fullscreen");
-                            ui.checkbox(&mut config.window.restore_layout, "Restore window geometry and layouts");
-                        }
-                        Page::Layout => {
-                            ui.label("Toolbar and tabs");
-                            toolbar(ui, &mut config.appearance.toolbar);
-                        }
-                        Page::Shortcuts => self.shortcuts_page(ui, config, effective, paths),
-                        Page::Terminal => {
-                            ui.checkbox(&mut config.terminal.confirm_multiline_paste, "Confirm multiline paste");
-                            ui.checkbox(&mut config.terminal.mouse_reporting, "Send mouse events to terminal applications");
-                            ui.label("Terminal capabilities are negotiated with the session server.");
-                        }
-                        Page::Scrollback => {
-                            ui.add(
-                                egui::Slider::new(
-                                    &mut config.terminal.scrollback_lines,
-                                    0..=teatime_protocol::MAX_SCROLLBACK_LINES,
-                                )
-                                .logarithmic(true)
-                                .text("Retained scrollback lines"),
-                            );
-                            ui.label("Scroll inline with the mouse wheel or Shift+PageUp/PageDown, or search across scrollback with Find.");
-                        }
-                        Page::Clipboard => {
-                            ui.checkbox(&mut config.terminal.copy_on_select, "Copy terminal text when selected");
-                            ui.checkbox(&mut config.terminal.confirm_multiline_paste, "Confirm multiline paste");
-                        }
-                        Page::Notifications => {
-                            ui.checkbox(&mut config.terminal.notify_on_exit, "Show a notice when a shell exits");
-                        }
-                        Page::Remote => self.remotes(ui, config),
-                        Page::Server => {
-                            ui.checkbox(&mut config.server.auto_start, "Start the local server automatically");
-                            ui.label("Unix socket for new connections");
-                            ui.add(egui::TextEdit::singleline(&mut self.socket).hint_text("Use the XDG runtime socket").desired_width(350.0));
-                            if ui.button("Apply socket").clicked() {
-                                let path = PathBuf::from(self.socket.trim());
-                                if self.socket.trim().is_empty() || path.is_absolute() {
-                                    config.server.socket = (!self.socket.trim().is_empty()).then_some(path);
-                                    self.feedback = Some("Socket updated for new views and reconnects.".into());
-                                } else {
-                                    self.feedback = Some("Enter an absolute socket path.".into());
-                                }
+                            Page::Themes => self.themes(ui, config, chrome),
+                            Page::Typography => self.typography(ui, config, chrome),
+                            Page::Layout => layout_page(ui, config, chrome),
+                            Page::Behavior => behavior_page(ui, config, chrome),
+                            Page::Shortcuts => self.shortcuts_page(ui, config, effective, chrome, paths),
+                            Page::Remote => self.remotes(ui, config, chrome),
+                            Page::Server => self.server_page(ui, config, chrome),
+                            Page::Advanced => {
+                                reload |= self.advanced_page(ui, config, chrome, paths);
                             }
                         }
-                        Page::Advanced => {
-                            ui.label("Configuration and desktop state");
-                            ui.monospace(paths.config_file().display().to_string());
-                            ui.monospace(paths.lua_file().display().to_string());
-                            ui.monospace(paths.desktop_file().display().to_string());
-                            if ui.button("Reload configuration from disk").clicked() { reload = true; }
+
+                        if let Some((message, is_error)) = &self.feedback {
+                            ui.add_space(14.0);
+                            ui.label(RichText::new(message).size(12.5).color(if *is_error {
+                                chrome.status_danger
+                            } else {
+                                chrome.status_ok
+                            }));
                         }
-                    }
-                    if let Some(message) = &self.feedback {
-                        ui.add_space(12.);
-                        ui.label(message);
-                    }
-                    if let Some(error) = persistence {
-                        ui.add_space(12.);
-                        ui.colored_label(ui.visuals().error_fg_color, error);
-                        if ui.button("Reload from disk").clicked() { reload = true; }
-                    }
-                });
+                        if let Some(error) = persistence {
+                            ui.add_space(14.0);
+                            Frame::new()
+                                .fill(chrome.danger_subtle)
+                                .stroke(Stroke::new(1.0, chrome.status_danger.gamma_multiply(0.5)))
+                                .corner_radius(CornerRadius::same(RADIUS_MD))
+                                .inner_margin(Margin::same(12))
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            RichText::new(error)
+                                                .size(12.5)
+                                                .color(chrome.status_danger),
+                                        );
+                                        ui.with_layout(
+                                            Layout::right_to_left(Align::Center),
+                                            |ui| {
+                                                if ui
+                                                    .add(secondary_button(
+                                                        chrome,
+                                                        "Reload from disk",
+                                                    ))
+                                                    .clicked()
+                                                {
+                                                    reload = true;
+                                                }
+                                            },
+                                        );
+                                    });
+                                });
+                        }
+                    });
             });
         reload
     }
@@ -272,282 +289,871 @@ impl Settings {
         }
     }
 
+    fn typography(&mut self, ui: &mut Ui, config: &mut Config, chrome: Chrome) {
+        chrome.card_frame().show(ui, |ui| {
+            section_heading(ui, chrome, "Font");
+            ui.label(
+                RichText::new("Monospace font family or absolute font file path")
+                    .size(12.5)
+                    .color(chrome.text_muted),
+            );
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.font)
+                        .hint_text("Built-in monospace font")
+                        .desired_width((ui.available_width() - 104.0).max(180.0)),
+                );
+                if ui
+                    .add(secondary_button(chrome, "Apply font").min_size(vec2(92.0, 28.0)))
+                    .clicked()
+                {
+                    let font = self.font.trim();
+                    let path = PathBuf::from(font);
+                    let mut next = config.clone();
+                    next.terminal.font_file = path.is_absolute().then(|| path.clone());
+                    next.terminal.font_family =
+                        (!font.is_empty() && !path.is_absolute()).then(|| font.to_owned());
+                    match next.validate().and_then(|()| {
+                        next.terminal
+                            .font_file
+                            .as_deref()
+                            .map_or(Ok(()), |path| super::read_font(path, 0).map(|_| ()))
+                    }) {
+                        Ok(()) => {
+                            *config = next;
+                            self.feedback = Some(("Font updated.".into(), false));
+                        }
+                        Err(error) => self.feedback = Some((error.to_string(), true)),
+                    }
+                }
+            });
+            ui.add_space(12.0);
+            setting_row(
+                ui,
+                chrome,
+                "Font size",
+                "Point size used in terminal panes",
+                |ui| {
+                    ui.add(
+                        egui::Slider::new(&mut config.terminal.font_size, 8.0..=36.0).suffix(" pt"),
+                    );
+                },
+            );
+            ui.add_space(8.0);
+            setting_row(
+                ui,
+                chrome,
+                "Line height",
+                "Vertical line spacing multiplier",
+                |ui| {
+                    ui.add(egui::Slider::new(
+                        &mut config.terminal.line_height,
+                        1.0..=1.8,
+                    ));
+                },
+            );
+        });
+
+        ui.add_space(12.0);
+        chrome.card_frame().show(ui, |ui| {
+            section_heading(ui, chrome, "Cursor");
+            setting_row(
+                ui,
+                chrome,
+                "Cursor shape",
+                "Displayed while a terminal pane has focus",
+                |ui| {
+                    segmented_choices(
+                        ui,
+                        chrome,
+                        &mut config.terminal.cursor,
+                        &[
+                            (Cursor::Block, "Block"),
+                            (Cursor::Beam, "Beam"),
+                            (Cursor::Underline, "Underline"),
+                        ],
+                    );
+                },
+            );
+            ui.add_space(8.0);
+            setting_row(
+                ui,
+                chrome,
+                "Blink cursor",
+                "Pulse cursor visibility while the window is active",
+                |ui| {
+                    ui.checkbox(&mut config.terminal.cursor_blink, "");
+                },
+            );
+        });
+
+        ui.add_space(12.0);
+        theme_preview(
+            ui,
+            selected_theme(ui.ctx(), config),
+            chrome,
+            config.terminal.font_size,
+        );
+    }
+
     fn shortcuts_page(
         &mut self,
         ui: &mut Ui,
         config: &mut Config,
         effective: &Config,
+        chrome: Chrome,
         paths: &Paths,
     ) {
-        ui.label("Configure a prefix key (e.g. Ctrl+B) and custom action bindings.");
-        ui.horizontal(|ui| {
-            ui.label("Prefix key");
-            ui.add(
-                egui::TextEdit::singleline(&mut self.prefix)
-                    .hint_text("Ctrl+B")
-                    .desired_width(120.),
+        chrome.card_frame().show(ui, |ui| {
+            section_heading(ui, chrome, "Prefix chord");
+            setting_row(
+                ui,
+                chrome,
+                "Prefix key",
+                "Leader key pressed before two-stroke bindings (e.g. Ctrl+B)",
+                |ui| {
+                    if ui
+                        .add(secondary_button(chrome, "Apply").min_size(vec2(68.0, 26.0)))
+                        .clicked()
+                    {
+                        let mut candidate = config.clone();
+                        candidate.keybindings.prefix = self.prefix.trim().to_owned();
+                        match candidate.validate() {
+                            Ok(()) => {
+                                *config = candidate;
+                                self.feedback = Some(("Prefix key updated.".into(), false));
+                            }
+                            Err(error) => self.feedback = Some((error.to_string(), true)),
+                        }
+                    }
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.prefix)
+                            .hint_text("Ctrl+B")
+                            .desired_width(110.0),
+                    );
+                },
             );
-            if ui.button("Apply prefix").clicked() {
-                let mut candidate = config.clone();
-                candidate.keybindings.prefix = self.prefix.trim().to_owned();
-                match candidate.validate() {
-                    Ok(()) => {
-                        *config = candidate;
-                        self.feedback = Some("Prefix key updated.".into());
-                    }
-                    Err(error) => self.feedback = Some(error.to_string()),
-                }
-            }
-        });
-        ui.add(
-            egui::Slider::new(&mut config.keybindings.prefix_timeout_ms, 200..=10_000)
-                .text("Prefix timeout (ms)"),
-        );
-
-        ui.add_space(10.);
-        ui.label(RichText::new("Add or override binding").strong());
-        let catalog = selectable_actions();
-        ui.horizontal_wrapped(|ui| {
-            ui.add(
-                egui::TextEdit::singleline(&mut self.bind_keys)
-                    .hint_text("e.g. Ctrl+Shift+D or Prefix V")
-                    .desired_width(180.),
+            ui.add_space(8.0);
+            setting_row(
+                ui,
+                chrome,
+                "Prefix timeout",
+                "How long to wait for the second key after pressing Prefix",
+                |ui| {
+                    ui.add(
+                        egui::Slider::new(&mut config.keybindings.prefix_timeout_ms, 200..=10_000)
+                            .suffix(" ms"),
+                    );
+                },
             );
-            let current_label = catalog[self.bind_action % catalog.len()].0;
-            egui::ComboBox::from_id_salt("binding-action")
-                .selected_text(current_label)
-                .show_ui(ui, |ui| {
-                    for (idx, (label, _)) in catalog.iter().enumerate() {
-                        ui.selectable_value(&mut self.bind_action, idx, *label);
-                    }
-                });
-            if ui.button("Add binding").clicked() {
-                let keys = self.bind_keys.trim().to_owned();
-                let action = catalog[self.bind_action % catalog.len()].1.clone();
-                let mut candidate = config.clone();
-                candidate.keybindings.bindings.retain(|b| b.keys != keys);
-                candidate.keybindings.bindings.push(BindingEntry {
-                    keys,
-                    action,
-                    enabled: true,
-                });
-                match candidate.validate() {
-                    Ok(()) => {
-                        *config = candidate;
-                        self.bind_keys.clear();
-                        self.feedback = Some("Binding saved.".into());
-                    }
-                    Err(error) => self.feedback = Some(error.to_string()),
-                }
-            }
         });
 
-        if !config.keybindings.bindings.is_empty() {
-            ui.add_space(10.);
-            ui.label(RichText::new("Custom bindings").strong());
-            let mut remove = None;
-            for (idx, binding) in config.keybindings.bindings.iter().enumerate() {
-                ui.horizontal(|ui| {
-                    ui.monospace(&binding.keys);
-                    ui.label(binding.action.name());
-                    if ui.small_button("Remove").clicked() {
-                        remove = Some(idx);
-                    }
-                });
-            }
-            if let Some(idx) = remove {
-                config.keybindings.bindings.remove(idx);
-            }
-        }
-
-        ui.add_space(12.);
-        ui.label(RichText::new("Active bindings").strong());
-        match effective.active_bindings(Some(paths)) {
-            Ok(active) => {
-                egui::Grid::new("active-bindings-grid")
-                    .striped(true)
-                    .spacing([14., 4.])
-                    .show(ui, |ui| {
-                        ui.strong("Keys");
-                        ui.strong("Action");
-                        ui.strong("Args");
-                        ui.strong("Source");
-                        ui.end_row();
-                        for binding in active {
-                            ui.monospace(binding.expanded_keys());
-                            ui.monospace(binding.action.name());
-                            ui.monospace(binding.action.args_display());
-                            ui.small(binding.source.to_string());
-                            ui.end_row();
+        ui.add_space(12.0);
+        chrome.card_frame().show(ui, |ui| {
+            section_heading(ui, chrome, "Add or override binding");
+            let catalog = selectable_actions();
+            ui.horizontal_wrapped(|ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.bind_keys)
+                        .hint_text("Ctrl+Shift+D or Prefix V")
+                        .desired_width(180.0),
+                );
+                let current_label = catalog[self.bind_action % catalog.len()].0;
+                egui::ComboBox::from_id_salt("binding-action")
+                    .selected_text(current_label)
+                    .show_ui(ui, |ui| {
+                        for (idx, (label, _)) in catalog.iter().enumerate() {
+                            ui.selectable_value(&mut self.bind_action, idx, *label);
                         }
                     });
+                if ui
+                    .add(primary_button(chrome, "Add").min_size(vec2(68.0, 28.0)))
+                    .clicked()
+                {
+                    let keys = self.bind_keys.trim().to_owned();
+                    let action = catalog[self.bind_action % catalog.len()].1.clone();
+                    let mut candidate = config.clone();
+                    candidate.keybindings.bindings.retain(|b| b.keys != keys);
+                    candidate.keybindings.bindings.push(BindingEntry {
+                        keys,
+                        action,
+                        enabled: true,
+                    });
+                    match candidate.validate() {
+                        Ok(()) => {
+                            *config = candidate;
+                            self.bind_keys.clear();
+                            self.feedback = Some(("Binding saved.".into(), false));
+                        }
+                        Err(error) => self.feedback = Some((error.to_string(), true)),
+                    }
+                }
+            });
+
+            if !config.keybindings.bindings.is_empty() {
+                ui.add_space(12.0);
+                section_heading(ui, chrome, "Custom overrides");
+                let mut remove = None;
+                for (idx, binding) in config.keybindings.bindings.iter().enumerate() {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(&binding.keys)
+                                .monospace()
+                                .size(12.0)
+                                .color(chrome.text),
+                        );
+                        ui.label(
+                            RichText::new(binding.action.name())
+                                .size(12.5)
+                                .color(chrome.text_muted),
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui
+                                .add(
+                                    destructive_button(chrome, "Remove").min_size(vec2(64.0, 24.0)),
+                                )
+                                .clicked()
+                            {
+                                remove = Some(idx);
+                            }
+                        });
+                    });
+                }
+                if let Some(idx) = remove {
+                    config.keybindings.bindings.remove(idx);
+                }
             }
-            Err(error) => {
-                ui.colored_label(ui.visuals().error_fg_color, error.to_string());
+        });
+
+        ui.add_space(12.0);
+        chrome.card_frame().show(ui, |ui| {
+            section_heading(ui, chrome, "Active bindings");
+            match effective.active_bindings(Some(paths)) {
+                Ok(active) => {
+                    egui::Grid::new("active-bindings-grid")
+                        .striped(true)
+                        .spacing([16.0, 6.0])
+                        .show(ui, |ui| {
+                            for col in ["Keys", "Action", "Args", "Source"] {
+                                ui.label(
+                                    RichText::new(col)
+                                        .size(11.5)
+                                        .strong()
+                                        .color(chrome.text_muted),
+                                );
+                            }
+                            ui.end_row();
+                            for binding in active {
+                                ui.label(
+                                    RichText::new(binding.expanded_keys())
+                                        .monospace()
+                                        .size(12.0)
+                                        .color(chrome.text),
+                                );
+                                ui.label(
+                                    RichText::new(binding.action.name())
+                                        .monospace()
+                                        .size(12.0)
+                                        .color(chrome.text_muted),
+                                );
+                                ui.label(
+                                    RichText::new(binding.action.args_display())
+                                        .monospace()
+                                        .size(11.5)
+                                        .color(chrome.text_faint),
+                                );
+                                ui.label(
+                                    RichText::new(binding.source.to_string())
+                                        .size(11.5)
+                                        .color(chrome.text_faint),
+                                );
+                                ui.end_row();
+                            }
+                        });
+                }
+                Err(error) => {
+                    ui.label(
+                        RichText::new(error.to_string())
+                            .size(12.5)
+                            .color(chrome.status_danger),
+                    );
+                }
             }
-        }
+        });
     }
 
-    fn themes(&mut self, ui: &mut Ui, config: &mut Config) {
-        theme_selectors(ui, config);
-        ui.add_space(12.);
+    fn themes(&mut self, ui: &mut Ui, config: &mut Config, chrome: Chrome) {
+        chrome.card_frame().show(ui, |ui| {
+            theme_selectors(ui, config, chrome);
+        });
+        ui.add_space(12.0);
         let current = selected_theme(ui.ctx(), config).clone();
-        theme_preview(ui, &current, config.terminal.font_size);
-        ui.add_space(10.);
+        theme_preview(ui, &current, chrome, config.terminal.font_size);
+        ui.add_space(10.0);
+
         let name = current.name.clone();
         let is_custom = config.custom_themes.iter().any(|theme| theme.name == name);
         ui.horizontal(|ui| {
-            if ui.button("Duplicate theme").clicked() {
+            if ui
+                .add(secondary_button(chrome, "Duplicate theme").min_size(vec2(124.0, 28.0)))
+                .clicked()
+            {
                 let mut draft = current.clone();
                 draft.name = format!("{} copy", draft.name);
                 self.theme_original = None;
                 self.theme_edit = Some(draft);
             }
-            if is_custom && ui.button("Edit custom theme").clicked() {
+            if is_custom
+                && ui
+                    .add(secondary_button(chrome, "Edit theme").min_size(vec2(96.0, 28.0)))
+                    .clicked()
+            {
                 self.theme_original = Some(name.clone());
                 self.theme_edit = Some(current.clone());
             }
-            if is_custom && ui.button("Remove custom theme").clicked() {
+            if is_custom
+                && ui
+                    .add(destructive_button(chrome, "Remove theme").min_size(vec2(114.0, 28.0)))
+                    .clicked()
+            {
                 config.custom_themes.retain(|theme| theme.name != name);
                 if config.appearance.light_theme == name {
-                    config.appearance.light_theme = "Porcelain".into();
+                    config.appearance.light_theme = "Paper".into();
                 }
                 if config.appearance.dark_theme == name {
-                    config.appearance.dark_theme = "Juniper".into();
+                    config.appearance.dark_theme = "Obsidian".into();
                 }
             }
         });
+
         if let Some(draft) = &mut self.theme_edit {
-            ui.separator();
-            ui.label("Theme editor");
-            ui.text_edit_singleline(&mut draft.name);
-            ui.horizontal_wrapped(|ui| {
-                for (title, color) in [
-                    ("Text", &mut draft.foreground),
-                    ("Background", &mut draft.background),
-                    ("Cursor", &mut draft.cursor),
-                    ("Selection", &mut draft.selection),
-                ] {
-                    ui.color_edit_button_srgb(&mut color.0).on_hover_text(title);
-                    ui.label(title);
-                }
-            });
-            ui.horizontal_wrapped(|ui| {
-                for (index, color) in draft.palette.iter_mut().enumerate() {
-                    ui.color_edit_button_srgb(&mut color.0)
-                        .on_hover_text(format!("ANSI {index}"));
-                }
-            });
-            theme_preview(ui, draft, config.terminal.font_size);
+            ui.add_space(12.0);
             let mut abort = false;
-            ui.horizontal(|ui| {
-                if ui.button("Save custom theme").clicked() {
-                    let mut candidate = config.clone();
-                    if let Some(original) = &self.theme_original {
-                        candidate
-                            .custom_themes
-                            .retain(|theme| &theme.name != original);
-                        if &candidate.appearance.light_theme == original {
-                            candidate.appearance.light_theme = draft.name.clone();
+            chrome.card_frame().show(ui, |ui| {
+                section_heading(ui, chrome, "Custom theme editor");
+                ui.add(
+                    egui::TextEdit::singleline(&mut draft.name)
+                        .hint_text("Theme name")
+                        .desired_width(240.0),
+                );
+                ui.add_space(8.0);
+                ui.horizontal_wrapped(|ui| {
+                    for (title, color) in [
+                        ("Text", &mut draft.foreground),
+                        ("Background", &mut draft.background),
+                        ("Cursor", &mut draft.cursor),
+                        ("Selection", &mut draft.selection),
+                    ] {
+                        ui.color_edit_button_srgb(&mut color.0).on_hover_text(title);
+                        ui.label(RichText::new(title).size(12.5).color(chrome.text_muted));
+                        ui.add_space(6.0);
+                    }
+                });
+                ui.add_space(8.0);
+                ui.label(
+                    RichText::new("ANSI palette (0–15)")
+                        .size(12.0)
+                        .color(chrome.text_muted),
+                );
+                ui.horizontal_wrapped(|ui| {
+                    for (index, color) in draft.palette.iter_mut().enumerate() {
+                        ui.color_edit_button_srgb(&mut color.0)
+                            .on_hover_text(format!("ANSI {index}"));
+                    }
+                });
+                ui.add_space(10.0);
+                theme_preview(ui, draft, chrome, config.terminal.font_size);
+                ui.add_space(10.0);
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui
+                        .add(primary_button(chrome, "Save theme").min_size(vec2(96.0, 28.0)))
+                        .clicked()
+                    {
+                        let mut candidate = config.clone();
+                        if let Some(original) = &self.theme_original {
+                            candidate
+                                .custom_themes
+                                .retain(|theme| &theme.name != original);
+                            if &candidate.appearance.light_theme == original {
+                                candidate.appearance.light_theme = draft.name.clone();
+                            }
+                            if &candidate.appearance.dark_theme == original {
+                                candidate.appearance.dark_theme = draft.name.clone();
+                            }
                         }
-                        if &candidate.appearance.dark_theme == original {
-                            candidate.appearance.dark_theme = draft.name.clone();
+                        candidate.custom_themes.push(draft.clone());
+                        match candidate.validate() {
+                            Ok(()) => {
+                                *config = candidate;
+                                abort = true;
+                                self.feedback = Some(("Theme saved.".into(), false));
+                            }
+                            Err(error) => self.feedback = Some((error.to_string(), true)),
                         }
                     }
-                    candidate.custom_themes.push(draft.clone());
-                    match candidate.validate() {
-                        Ok(()) => {
-                            *config = candidate;
-                            abort = true;
-                            self.feedback = Some("Theme saved.".into());
-                        }
-                        Err(error) => self.feedback = Some(error.to_string()),
+                    if ui
+                        .add(secondary_button(chrome, "Cancel").min_size(vec2(76.0, 28.0)))
+                        .clicked()
+                    {
+                        abort = true;
                     }
-                }
-                abort |= ui.button("Cancel").clicked();
+                });
             });
             if abort {
                 self.theme_edit = None;
             }
         }
-        ui.separator();
-        ui.label("Theme file");
-        ui.add(
-            egui::TextEdit::singleline(&mut self.theme_path)
-                .hint_text("/path/to/theme.json")
-                .desired_width(350.0),
-        );
-        ui.horizontal(|ui| {
-            if ui.button("Import").clicked() {
-                match Theme::import(Path::new(&self.theme_path)).and_then(|theme| {
-                    let mut candidate = config.clone();
-                    candidate.custom_themes.push(theme);
-                    candidate.validate()?;
-                    *config = candidate;
-                    Ok(())
-                }) {
-                    Ok(()) => self.feedback = Some("Theme imported.".into()),
-                    Err(error) => self.feedback = Some(error.to_string()),
-                }
-            }
-            let path = Path::new(&self.theme_path);
-            let export = ui.add_enabled(
-                !path.exists() && !self.theme_path.trim().is_empty(),
-                egui::Button::new("Export selected theme"),
+
+        ui.add_space(12.0);
+        chrome.card_frame().show(ui, |ui| {
+            section_heading(ui, chrome, "Import & export");
+            ui.add(
+                egui::TextEdit::singleline(&mut self.theme_path)
+                    .hint_text("/path/to/theme.json")
+                    .desired_width(ui.available_width()),
             );
-            if export.clicked() {
-                self.feedback = Some(match selected_theme(ui.ctx(), config).export(path) {
-                    Ok(()) => "Theme exported.".into(),
-                    Err(error) => error.to_string(),
-                });
-            }
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if ui
+                    .add(secondary_button(chrome, "Import theme").min_size(vec2(106.0, 28.0)))
+                    .clicked()
+                {
+                    match Theme::import(Path::new(&self.theme_path)).and_then(|theme| {
+                        let mut candidate = config.clone();
+                        candidate.custom_themes.push(theme);
+                        candidate.validate()?;
+                        *config = candidate;
+                        Ok(())
+                    }) {
+                        Ok(()) => self.feedback = Some(("Theme imported.".into(), false)),
+                        Err(error) => self.feedback = Some((error.to_string(), true)),
+                    }
+                }
+                let path = Path::new(&self.theme_path);
+                let can_export = !path.exists() && !self.theme_path.trim().is_empty();
+                if ui
+                    .add_enabled(
+                        can_export,
+                        secondary_button(chrome, "Export selected").min_size(vec2(118.0, 28.0)),
+                    )
+                    .clicked()
+                {
+                    self.feedback = Some(match selected_theme(ui.ctx(), config).export(path) {
+                        Ok(()) => ("Theme exported.".into(), false),
+                        Err(error) => (error.to_string(), true),
+                    });
+                }
+            });
         });
     }
 
-    fn remotes(&mut self, ui: &mut Ui, config: &mut Config) {
-        ui.label("Use an OpenSSH host alias or user@host. The remote host needs Teatime on PATH.");
-        let mut remove = None;
-        for (index, remote) in config.remote_hosts.iter().enumerate() {
-            ui.horizontal(|ui| {
-                ui.label(&remote.label);
-                ui.monospace(&remote.host);
-                if ui.small_button("Remove").clicked() {
-                    remove = Some(index);
-                }
-            });
-        }
-        if let Some(index) = remove {
-            config.remote_hosts.remove(index);
-        }
-        ui.horizontal(|ui| {
-            ui.add(
-                egui::TextEdit::singleline(&mut self.remote_label)
-                    .hint_text("Label")
-                    .desired_width(130.),
+    fn remotes(&mut self, ui: &mut Ui, config: &mut Config, chrome: Chrome) {
+        chrome.card_frame().show(ui, |ui| {
+            section_heading(ui, chrome, "Configured hosts");
+            ui.label(
+                RichText::new(
+                    "Use an OpenSSH alias, user@host, ssh://host, or tailscale://node. The remote host needs Teatime on PATH.",
+                )
+                .size(12.5)
+                .color(chrome.text_muted),
             );
-            ui.add(
-                egui::TextEdit::singleline(&mut self.remote_host)
-                    .hint_text("user@host")
-                    .desired_width(180.),
-            );
-            if ui.button("Add host").clicked() {
-                let mut candidate = config.clone();
-                candidate.remote_hosts.push(Remote {
-                    label: self.remote_label.trim().into(),
-                    host: self.remote_host.trim().into(),
-                });
-                match candidate.validate() {
-                    Ok(()) => {
-                        *config = candidate;
-                        self.remote_label.clear();
-                        self.remote_host.clear();
-                        self.feedback = None;
-                    }
-                    Err(error) => self.feedback = Some(error.to_string()),
+            ui.add_space(10.0);
+            let mut remove = None;
+            if config.remote_hosts.is_empty() {
+                ui.label(
+                    RichText::new("No remote hosts configured yet.")
+                        .size(12.5)
+                        .color(chrome.text_faint),
+                );
+            } else {
+                for (index, remote) in config.remote_hosts.iter().enumerate() {
+                    Frame::new()
+                        .fill(chrome.base)
+                        .stroke(Stroke::new(1.0, chrome.edge))
+                        .corner_radius(CornerRadius::same(RADIUS_MD))
+                        .inner_margin(Margin::symmetric(12, 8))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new(&remote.label)
+                                        .size(13.0)
+                                        .strong()
+                                        .color(chrome.text),
+                                );
+                                ui.label(
+                                    RichText::new(&remote.host)
+                                        .monospace()
+                                        .size(12.0)
+                                        .color(chrome.text_muted),
+                                );
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if ui
+                                        .add(
+                                            destructive_button(chrome, "Remove")
+                                                .min_size(vec2(66.0, 24.0)),
+                                        )
+                                        .clicked()
+                                    {
+                                        remove = Some(index);
+                                    }
+                                });
+                            });
+                        });
+                    ui.add_space(4.0);
                 }
             }
+            if let Some(index) = remove {
+                config.remote_hosts.remove(index);
+            }
+        });
+
+        ui.add_space(12.0);
+        chrome.card_frame().show(ui, |ui| {
+            section_heading(ui, chrome, "Add remote host");
+            ui.horizontal_wrapped(|ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.remote_label)
+                        .hint_text("Label (e.g. Prod)")
+                        .desired_width(150.0),
+                );
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.remote_host)
+                        .hint_text("user@host or tailscale://node")
+                        .desired_width(240.0),
+                );
+                if ui
+                    .add(primary_button(chrome, "Add host").min_size(vec2(88.0, 28.0)))
+                    .clicked()
+                {
+                    let mut candidate = config.clone();
+                    candidate.remote_hosts.push(Remote {
+                        label: self.remote_label.trim().into(),
+                        host: self.remote_host.trim().into(),
+                    });
+                    match candidate.validate() {
+                        Ok(()) => {
+                            *config = candidate;
+                            self.remote_label.clear();
+                            self.remote_host.clear();
+                            self.feedback = Some(("Remote host added.".into(), false));
+                        }
+                        Err(error) => self.feedback = Some((error.to_string(), true)),
+                    }
+                }
+            });
         });
     }
+
+    fn server_page(&mut self, ui: &mut Ui, config: &mut Config, chrome: Chrome) {
+        chrome.card_frame().show(ui, |ui| {
+            section_heading(ui, chrome, "Local daemon");
+            setting_row(
+                ui,
+                chrome,
+                "Auto-start local server",
+                "Launch teatimed on demand when opening terminals",
+                |ui| {
+                    ui.checkbox(&mut config.server.auto_start, "");
+                },
+            );
+            ui.add_space(12.0);
+            ui.label(
+                RichText::new("Custom Unix socket path")
+                    .size(13.0)
+                    .color(chrome.text),
+            );
+            ui.label(
+                RichText::new("Leave empty to use the default XDG runtime socket.")
+                    .size(12.0)
+                    .color(chrome.text_muted),
+            );
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.socket)
+                        .hint_text("$XDG_RUNTIME_DIR/teatime/control.sock")
+                        .desired_width((ui.available_width() - 108.0).max(180.0)),
+                );
+                if ui
+                    .add(secondary_button(chrome, "Apply socket").min_size(vec2(98.0, 28.0)))
+                    .clicked()
+                {
+                    let trimmed = self.socket.trim();
+                    let path = PathBuf::from(trimmed);
+                    if trimmed.is_empty() || path.is_absolute() {
+                        config.server.socket = (!trimmed.is_empty()).then_some(path);
+                        self.feedback =
+                            Some(("Socket updated for new views and reconnects.".into(), false));
+                    } else {
+                        self.feedback = Some(("Enter an absolute socket path.".into(), true));
+                    }
+                }
+            });
+        });
+    }
+
+    fn advanced_page(
+        &mut self,
+        ui: &mut Ui,
+        config: &Config,
+        chrome: Chrome,
+        paths: &Paths,
+    ) -> bool {
+        let mut reload = false;
+        chrome.card_frame().show(ui, |ui| {
+            section_heading(ui, chrome, "Files & state");
+            for (label, path) in [
+                ("Preferences (JSON)", paths.config_file()),
+                ("Lua overrides", paths.lua_file()),
+                ("Desktop layout state", paths.desktop_file()),
+            ] {
+                let text = path.display().to_string();
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        ui.label(RichText::new(label).size(12.5).color(chrome.text_muted));
+                        ui.label(
+                            RichText::new(&text)
+                                .monospace()
+                                .size(11.5)
+                                .color(chrome.text),
+                        );
+                    });
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui
+                            .add(secondary_button(chrome, "Copy").min_size(vec2(56.0, 24.0)))
+                            .clicked()
+                        {
+                            ui.ctx().copy_text(text.clone());
+                            self.feedback = Some(("Path copied to clipboard.".into(), false));
+                        }
+                    });
+                });
+                ui.add_space(6.0);
+            }
+            ui.add_space(6.0);
+            if ui
+                .add(
+                    secondary_button(chrome, "Reload configuration from disk")
+                        .min_size(vec2(210.0, 30.0)),
+                )
+                .clicked()
+            {
+                reload = true;
+            }
+        });
+
+        ui.add_space(12.0);
+        chrome.card_frame().show(ui, |ui| {
+            section_heading(ui, chrome, "Desktop & CLI integration");
+            ui.horizontal_wrapped(|ui| {
+                #[cfg(target_os = "linux")]
+                if ui
+                    .add(
+                        secondary_button(chrome, "Install desktop launcher")
+                            .min_size(vec2(170.0, 28.0)),
+                    )
+                    .clicked()
+                {
+                    match integration::install_desktop(config.appearance.icon) {
+                        Ok(msg) => self.feedback = Some((msg, false)),
+                        Err(err) => self.feedback = Some((err.to_string(), true)),
+                    }
+                }
+                #[cfg(not(target_os = "linux"))]
+                let _ = config;
+                if ui
+                    .add(
+                        secondary_button(chrome, "Add CLI to ~/.local/bin")
+                            .min_size(vec2(170.0, 28.0)),
+                    )
+                    .clicked()
+                {
+                    match integration::install_cli() {
+                        Ok(msg) => self.feedback = Some((msg, false)),
+                        Err(err) => self.feedback = Some((err.to_string(), true)),
+                    }
+                }
+            });
+        });
+        reload
+    }
+}
+
+fn nav_item(ui: &mut Ui, chrome: Chrome, selected: bool, label: &str) -> bool {
+    let desired = vec2(ui.available_width(), 28.0);
+    let (rect, response) = ui.allocate_exact_size(desired, Sense::click());
+    if selected {
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(RADIUS_SM), chrome.surface_raised);
+        ui.painter().vline(
+            rect.left() + 1.0,
+            (rect.top() + 5.0)..=(rect.bottom() - 5.0),
+            Stroke::new(2.0, chrome.accent),
+        );
+    } else if response.hovered() {
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(RADIUS_SM), chrome.surface_hover);
+    }
+    ui.painter().text(
+        pos2(rect.left() + 10.0, rect.center().y),
+        Align2::LEFT_CENTER,
+        label,
+        FontId::proportional(13.0),
+        if selected {
+            chrome.text
+        } else {
+            chrome.text_muted
+        },
+    );
+    response
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .clicked()
+}
+
+fn layout_page(ui: &mut Ui, config: &mut Config, chrome: Chrome) {
+    chrome.card_frame().show(ui, |ui| {
+        section_heading(ui, chrome, "Tab bar & canvas");
+        ui.label(
+            RichText::new("Chrome bar placement")
+                .size(13.5)
+                .color(chrome.text),
+        );
+        ui.label(
+            RichText::new("Move the tab strip without disturbing open split panes.")
+                .size(12.0)
+                .color(chrome.text_muted),
+        );
+        ui.add_space(8.0);
+        toolbar_picker(ui, chrome, &mut config.appearance.toolbar);
+        ui.add_space(12.0);
+        setting_row(
+            ui,
+            chrome,
+            "Auto-hide single-tab bar",
+            "Hide the tab strip when only one tab is open and the sidebar is closed",
+            |ui| {
+                ui.checkbox(&mut config.appearance.auto_hide_tab_bar, "");
+            },
+        );
+        ui.add_space(8.0);
+        setting_row(
+            ui,
+            chrome,
+            "Terminal padding",
+            "Inner canvas margin around the terminal grid (0 = edge-to-edge)",
+            |ui| {
+                ui.add(egui::Slider::new(&mut config.appearance.padding, 0..=24).suffix(" px"));
+            },
+        );
+    });
+
+    ui.add_space(12.0);
+    chrome.card_frame().show(ui, |ui| {
+        section_heading(ui, chrome, "Window");
+        setting_row(
+            ui,
+            chrome,
+            "Native window decorations",
+            "Display OS title bar and window frame",
+            |ui| {
+                ui.checkbox(&mut config.window.decorations, "");
+            },
+        );
+        ui.add_space(8.0);
+        setting_row(
+            ui,
+            chrome,
+            "Start in fullscreen",
+            "Open new sessions directly in fullscreen mode",
+            |ui| {
+                ui.checkbox(&mut config.window.fullscreen, "");
+            },
+        );
+        ui.add_space(8.0);
+        setting_row(
+            ui,
+            chrome,
+            "Restore layouts on launch",
+            "Reopen previous window geometry, tabs, and split panes",
+            |ui| {
+                ui.checkbox(&mut config.window.restore_layout, "");
+            },
+        );
+    });
+}
+
+fn behavior_page(ui: &mut Ui, config: &mut Config, chrome: Chrome) {
+    chrome.card_frame().show(ui, |ui| {
+        section_heading(ui, chrome, "Scrollback");
+        setting_row(
+            ui,
+            chrome,
+            "Retained scrollback lines",
+            "Server-owned scrollback history per session (applies to new daemons)",
+            |ui| {
+                ui.add(
+                    egui::Slider::new(
+                        &mut config.terminal.scrollback_lines,
+                        0..=teatime_protocol::MAX_SCROLLBACK_LINES,
+                    )
+                    .logarithmic(true),
+                );
+            },
+        );
+        ui.add_space(4.0);
+        ui.label(
+            RichText::new(
+                "Scroll inline with the mouse wheel or Shift+PageUp/PageDown, or search history with Find.",
+            )
+            .size(12.0)
+            .color(chrome.text_faint),
+        );
+    });
+
+    ui.add_space(12.0);
+    chrome.card_frame().show(ui, |ui| {
+        section_heading(ui, chrome, "Interaction & clipboard");
+        setting_row(
+            ui,
+            chrome,
+            "Mouse reporting",
+            "Forward mouse clicks and wheel events to terminal applications",
+            |ui| {
+                ui.checkbox(&mut config.terminal.mouse_reporting, "");
+            },
+        );
+        ui.add_space(8.0);
+        setting_row(
+            ui,
+            chrome,
+            "Copy on select",
+            "Automatically copy selected terminal text to the clipboard",
+            |ui| {
+                ui.checkbox(&mut config.terminal.copy_on_select, "");
+            },
+        );
+        ui.add_space(8.0);
+        setting_row(
+            ui,
+            chrome,
+            "Confirm multiline paste",
+            "Ask before sending multi-line clipboard text to the shell",
+            |ui| {
+                ui.checkbox(&mut config.terminal.confirm_multiline_paste, "");
+            },
+        );
+        ui.add_space(8.0);
+        setting_row(
+            ui,
+            chrome,
+            "Notify on shell exit",
+            "Display a status pill when the active shell process terminates",
+            |ui| {
+                ui.checkbox(&mut config.terminal.notify_on_exit, "");
+            },
+        );
+    });
 }
 
 fn font_label(config: &Config) -> String {
@@ -580,55 +1186,104 @@ impl Default for Onboarding {
 }
 
 impl Onboarding {
-    pub fn show(&mut self, ui: &mut Ui, config: &mut Config, error: Option<&str>) -> bool {
+    pub fn show(
+        &mut self,
+        ui: &mut Ui,
+        config: &mut Config,
+        chrome: Chrome,
+        error: Option<&str>,
+    ) -> bool {
         let mut finish = false;
         egui::CentralPanel::default()
-            .frame(Frame::new().inner_margin(Margin::symmetric(40, 30)))
+            .frame(
+                Frame::new()
+                    .fill(chrome.base)
+                    .inner_margin(Margin::symmetric(36, 28)),
+            )
             .show(ui, |ui| {
                 egui::ScrollArea::vertical().show(ui, |ui| {
-                    ui.set_max_width(920.);
+                    ui.set_max_width(880.0);
                     ui.horizontal(|ui| {
-                        mark(ui, 30.);
-                        ui.label(RichText::new("Teatime").size(20.).strong());
+                        mark(ui, chrome, 30.0);
+                        ui.add_space(6.0);
+                        ui.label(
+                            RichText::new("Teatime")
+                                .size(18.0)
+                                .strong()
+                                .color(chrome.text),
+                        );
                     });
-                    ui.add_space(17.);
-                    ui.label(RichText::new("Make Teatime yours").size(34.).strong());
+                    ui.add_space(16.0);
                     ui.label(
-                        "Choose how your terminal looks. You can change these settings anytime.",
+                        RichText::new("Make Teatime yours")
+                            .size(28.0)
+                            .strong()
+                            .color(chrome.text),
                     );
-                    ui.add_space(20.);
-                    if ui.available_width() >= 710. {
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(
+                            "Choose your appearance and terminal theme. Everything can be adjusted anytime in Settings.",
+                        )
+                        .size(13.5)
+                        .color(chrome.text_muted),
+                    );
+                    ui.add_space(20.0);
+
+                    if ui.available_width() >= 700.0 {
                         ui.columns(2, |columns| {
-                            appearance(&mut columns[0], config, true);
-                            columns[1].label(RichText::new("Terminal preview").strong());
-                            columns[1].add_space(6.);
-                            let theme = selected_theme(columns[1].ctx(), config);
-                            theme_preview(&mut columns[1], theme, 15.);
-                            columns[1].add_space(12.);
-                            theme_selectors(&mut columns[1], config);
+                            chrome.card_frame().show(&mut columns[0], |ui| {
+                                appearance(ui, config, chrome, true);
+                                ui.add_space(12.0);
+                                icon_picker(ui, config, chrome);
+                            });
+                            chrome.card_frame().show(&mut columns[1], |ui| {
+                                section_heading(ui, chrome, "Terminal preview");
+                                let theme = selected_theme(ui.ctx(), config).clone();
+                                theme_preview(ui, &theme, chrome, 14.5);
+                                ui.add_space(14.0);
+                                theme_selectors(ui, config, chrome);
+                            });
                         });
                     } else {
-                        appearance(ui, config, true);
-                        ui.add_space(14.);
-                        theme_preview(ui, selected_theme(ui.ctx(), config), 15.);
-                        theme_selectors(ui, config);
+                        chrome.card_frame().show(ui, |ui| {
+                            appearance(ui, config, chrome, true);
+                            ui.add_space(12.0);
+                            icon_picker(ui, config, chrome);
+                        });
+                        ui.add_space(12.0);
+                        chrome.card_frame().show(ui, |ui| {
+                            section_heading(ui, chrome, "Terminal preview");
+                            let theme = selected_theme(ui.ctx(), config).clone();
+                            theme_preview(ui, &theme, chrome, 14.5);
+                            ui.add_space(14.0);
+                            theme_selectors(ui, config, chrome);
+                        });
                     }
-                    ui.add_space(12.);
-                    icon_picker(ui, config);
-                    self.import(ui, config);
-                    self.integration(ui, config.appearance.icon);
+
+                    ui.add_space(12.0);
+                    self.import(ui, config, chrome);
+                    self.integration(ui, chrome, config.appearance.icon);
+
                     if let Some(error) = error {
-                        ui.add_space(8.);
-                        ui.colored_label(ui.visuals().error_fg_color, error);
+                        ui.add_space(10.0);
+                        ui.label(
+                            RichText::new(error)
+                                .size(12.5)
+                                .color(chrome.status_danger),
+                        );
                     }
-                    ui.add_space(14.);
-                    ui.separator();
+                    ui.add_space(18.0);
+                    let (sep, _) =
+                        ui.allocate_exact_size(vec2(ui.available_width(), 1.0), Sense::hover());
+                    ui.painter()
+                        .hline(sep.x_range(), sep.center().y, chrome.hairline());
+                    ui.add_space(14.0);
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         finish = ui
                             .add(
-                                egui::Button::new(RichText::new("Open terminal").strong())
-                                    .fill(ui.visuals().selection.bg_fill)
-                                    .min_size(vec2(154., 36.)),
+                                primary_button(chrome, "Open terminal")
+                                    .min_size(vec2(148.0, 36.0)),
                             )
                             .clicked();
                     });
@@ -637,83 +1292,118 @@ impl Onboarding {
         finish
     }
 
-    fn import(&mut self, ui: &mut Ui, config: &mut Config) {
+    fn import(&mut self, ui: &mut Ui, config: &mut Config, chrome: Chrome) {
         if self.imports.is_empty() {
             return;
         }
-        ui.collapsing("Import existing configuration", |ui| {
-            for (source, path) in &self.imports {
-                if ui
-                    .button(format!("Preview {source} import"))
-                    .on_hover_text(path.display().to_string())
-                    .clicked()
-                {
-                    match Migration::read(*source, path, config) {
-                        Ok(report) => {
-                            self.preview = Some(report);
-                            self.feedback = None;
-                        }
-                        Err(error) => {
-                            self.preview = None;
-                            self.feedback = Some(error.to_string());
+        chrome.card_frame().show(ui, |ui| {
+            ui.collapsing("Import existing configuration", |ui| {
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    for (source, path) in &self.imports {
+                        if ui
+                            .add(secondary_button(chrome, &format!("Preview {source}")))
+                            .on_hover_text(path.display().to_string())
+                            .clicked()
+                        {
+                            match Migration::read(*source, path, config) {
+                                Ok(report) => {
+                                    self.preview = Some(report);
+                                    self.feedback = None;
+                                }
+                                Err(error) => {
+                                    self.preview = None;
+                                    self.feedback = Some(error.to_string());
+                                }
+                            }
                         }
                     }
-                }
-            }
-            if let Some(report) = &self.preview {
-                egui::ScrollArea::vertical()
-                    .id_salt("import-preview")
-                    .max_height(150.)
-                    .show(ui, |ui| {
-                        for entry in &report.entries {
-                            let status = entry.reason.as_deref().unwrap_or("Ready to import");
-                            ui.label(format!("{} · {} · {status}", entry.line, entry.directive));
-                        }
+                });
+                if let Some(report) = &self.preview {
+                    ui.add_space(8.0);
+                    chrome.input_frame().show(ui, |ui| {
+                        egui::ScrollArea::vertical()
+                            .id_salt("import-preview")
+                            .max_height(140.0)
+                            .show(ui, |ui| {
+                                for entry in &report.entries {
+                                    let status =
+                                        entry.reason.as_deref().unwrap_or("Ready to import");
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "{} · {} · {status}",
+                                            entry.line, entry.directive
+                                        ))
+                                        .monospace()
+                                        .size(11.5)
+                                        .color(chrome.text_muted),
+                                    );
+                                }
+                            });
                     });
-                if ui.button("Use compatible settings").clicked()
-                    && let Some(report) = self.preview.take()
-                {
-                    // Rebase on any edits made while the preview was open.
-                    match Migration::read(report.source, &report.path, config) {
-                        Ok(latest) => {
-                            *config = latest.config;
-                            self.feedback = Some(
-                                "Imported settings will be saved when you open the terminal."
-                                    .into(),
-                            );
+                    ui.add_space(8.0);
+                    if ui
+                        .add(primary_button(chrome, "Use compatible settings"))
+                        .clicked()
+                        && let Some(report) = self.preview.take()
+                    {
+                        match Migration::read(report.source, &report.path, config) {
+                            Ok(latest) => {
+                                *config = latest.config;
+                                self.feedback = Some(
+                                    "Imported settings will be saved when you open the terminal."
+                                        .into(),
+                                );
+                            }
+                            Err(error) => self.feedback = Some(error.to_string()),
                         }
-                        Err(error) => self.feedback = Some(error.to_string()),
                     }
                 }
-            }
+            });
         });
+        ui.add_space(8.0);
     }
 
-    fn integration(&mut self, ui: &mut Ui, variant: Icon) {
-        ui.collapsing("Desktop and command-line integration", |ui| {
-            #[cfg(target_os = "linux")]
-            if ui.button("Install desktop launcher").clicked() {
-                self.feedback = Some(
-                    integration::install_desktop(variant).unwrap_or_else(|error| error.to_string()),
-                );
-            }
-            #[cfg(not(target_os = "linux"))]
-            let _ = variant;
-            if ui.button("Add CLI to ~/.local/bin").clicked() {
-                self.feedback =
-                    Some(integration::install_cli().unwrap_or_else(|error| error.to_string()));
+    fn integration(&mut self, ui: &mut Ui, chrome: Chrome, variant: Icon) {
+        chrome.card_frame().show(ui, |ui| {
+            ui.collapsing("Desktop and command-line integration", |ui| {
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    #[cfg(target_os = "linux")]
+                    if ui
+                        .add(secondary_button(chrome, "Install desktop launcher"))
+                        .clicked()
+                    {
+                        self.feedback = Some(
+                            integration::install_desktop(variant)
+                                .unwrap_or_else(|error| error.to_string()),
+                        );
+                    }
+                    #[cfg(not(target_os = "linux"))]
+                    let _ = variant;
+                    if ui
+                        .add(secondary_button(chrome, "Add CLI to ~/.local/bin"))
+                        .clicked()
+                    {
+                        self.feedback = Some(
+                            integration::install_cli().unwrap_or_else(|error| error.to_string()),
+                        );
+                    }
+                });
+            });
+            if let Some(message) = &self.feedback {
+                ui.add_space(6.0);
+                ui.label(RichText::new(message).size(12.0).color(chrome.text_muted));
             }
         });
-        if let Some(message) = &self.feedback {
-            ui.label(message);
-        }
     }
 }
 
-fn icon_picker(ui: &mut Ui, config: &mut Config) {
-    ui.label(RichText::new("Application icon").strong());
-    choices(
+fn icon_picker(ui: &mut Ui, config: &mut Config, chrome: Chrome) {
+    section_heading(ui, chrome, "Application icon");
+    segmented_choices(
         ui,
+        chrome,
         &mut config.appearance.icon,
         &[
             (Icon::Classic, "Classic"),
@@ -723,10 +1413,11 @@ fn icon_picker(ui: &mut Ui, config: &mut Config) {
     );
 }
 
-fn appearance(ui: &mut Ui, config: &mut Config, include_toolbar: bool) {
-    ui.label(RichText::new("Application color scheme").strong());
-    choices(
+fn appearance(ui: &mut Ui, config: &mut Config, chrome: Chrome, include_toolbar: bool) {
+    section_heading(ui, chrome, "Color scheme");
+    segmented_choices(
         ui,
+        chrome,
         &mut config.appearance.scheme,
         &[
             (Scheme::Automatic, "Automatic"),
@@ -734,84 +1425,152 @@ fn appearance(ui: &mut Ui, config: &mut Config, include_toolbar: bool) {
             (Scheme::Dark, "Dark"),
         ],
     );
-    ui.add_space(10.);
-    ui.label(RichText::new("Interface style").strong());
-    choices(
+    ui.add_space(12.0);
+    section_heading(ui, chrome, "Interface surface");
+    segmented_choices(
         ui,
+        chrome,
         &mut config.appearance.interface,
         &[(Interface::Classic, "Classic"), (Interface::Glass, "Glass")],
     );
     if config.appearance.interface == Interface::Glass {
-        ui.add(egui::Slider::new(&mut config.appearance.opacity, 0.55..=1.0).text("Opacity"));
-        ui.label("Blur follows compositor support.");
+        ui.add_space(8.0);
+        setting_row(
+            ui,
+            chrome,
+            "Opacity",
+            "Background blur follows compositor support",
+            |ui| {
+                ui.add(egui::Slider::new(
+                    &mut config.appearance.opacity,
+                    0.55..=1.0,
+                ));
+            },
+        );
     }
     if include_toolbar {
-        ui.add_space(10.);
-        ui.label(RichText::new("Toolbar and tabs").strong());
-        toolbar(ui, &mut config.appearance.toolbar);
+        ui.add_space(12.0);
+        section_heading(ui, chrome, "Chrome bar placement");
+        toolbar_picker(ui, chrome, &mut config.appearance.toolbar);
     }
 }
 
-fn choices<T: Copy + PartialEq>(ui: &mut Ui, value: &mut T, choices: &[(T, &str)]) {
-    ui.horizontal_wrapped(|ui| {
-        for (candidate, label) in choices {
-            if ui
-                .add(
-                    egui::Button::selectable(*value == *candidate, *label).min_size(vec2(76., 31.)),
-                )
-                .clicked()
-            {
-                *value = *candidate;
-            }
-        }
-    });
+fn segmented_choices<T: Copy + PartialEq>(
+    ui: &mut Ui,
+    chrome: Chrome,
+    value: &mut T,
+    choices: &[(T, &str)],
+) {
+    Frame::new()
+        .fill(chrome.base)
+        .stroke(Stroke::new(1.0, chrome.edge))
+        .corner_radius(CornerRadius::same(RADIUS_MD))
+        .inner_margin(Margin::same(3))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 3.0;
+                for (candidate, label) in choices {
+                    let active = *value == *candidate;
+                    let response = ui.add(
+                        egui::Button::new(RichText::new(*label).size(12.5).color(if active {
+                            chrome.text
+                        } else {
+                            chrome.text_muted
+                        }))
+                        .fill(if active {
+                            chrome.surface_raised
+                        } else {
+                            Color32::TRANSPARENT
+                        })
+                        .stroke(if active {
+                            Stroke::new(1.0, chrome.edge_strong)
+                        } else {
+                            Stroke::NONE
+                        })
+                        .corner_radius(CornerRadius::same(RADIUS_SM))
+                        .min_size(vec2(72.0, 26.0)),
+                    );
+                    if response.clicked() {
+                        *value = *candidate;
+                    }
+                }
+            });
+        });
 }
 
-fn toolbar(ui: &mut Ui, value: &mut Toolbar) {
+fn toolbar_picker(ui: &mut Ui, chrome: Chrome, value: &mut Toolbar) {
     ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 10.0;
         for (position, label) in [
             (Toolbar::Above, "Above"),
             (Toolbar::Below, "Below"),
             (Toolbar::Left, "Left"),
             (Toolbar::Right, "Right"),
         ] {
+            let selected = *value == position;
             ui.vertical(|ui| {
-                let (rect, response) = ui.allocate_exact_size(vec2(62., 42.), Sense::click());
-                let visuals = ui.style().interact(&response);
-                ui.painter().rect_filled(rect, 5, visuals.bg_fill);
-                if *value == position {
-                    ui.painter().rect_stroke(
-                        rect,
-                        5,
-                        ui.visuals().selection.stroke,
-                        egui::StrokeKind::Inside,
-                    );
-                }
-                let body = rect.shrink(8.);
+                let (rect, response) = ui.allocate_exact_size(vec2(64.0, 44.0), Sense::click());
+                ui.painter().rect_filled(
+                    rect,
+                    CornerRadius::same(RADIUS_MD),
+                    if selected {
+                        chrome.surface_raised
+                    } else if response.hovered() {
+                        chrome.surface_hover
+                    } else {
+                        chrome.base
+                    },
+                );
+                ui.painter().rect_stroke(
+                    rect,
+                    CornerRadius::same(RADIUS_MD),
+                    Stroke::new(
+                        if selected { 1.5 } else { 1.0 },
+                        if selected { chrome.accent } else { chrome.edge },
+                    ),
+                    StrokeKind::Inside,
+                );
+                let body = rect.shrink(7.0);
                 ui.painter()
-                    .rect_filled(body, 3, ui.visuals().extreme_bg_color);
+                    .rect_filled(body, CornerRadius::same(3), chrome.surface);
                 let mut strip = body;
                 match position {
-                    Toolbar::Above => strip.max.y = strip.min.y + 5.,
-                    Toolbar::Below => strip.min.y = strip.max.y - 5.,
-                    Toolbar::Left => strip.max.x = strip.min.x + 7.,
-                    Toolbar::Right => strip.min.x = strip.max.x - 7.,
+                    Toolbar::Above => strip.max.y = strip.min.y + 5.0,
+                    Toolbar::Below => strip.min.y = strip.max.y - 5.0,
+                    Toolbar::Left => strip.max.x = strip.min.x + 8.0,
+                    Toolbar::Right => strip.min.x = strip.max.x - 8.0,
                 }
-                ui.painter()
-                    .rect_filled(strip, 2, ui.visuals().selection.bg_fill);
-                if response.on_hover_text(label).clicked() {
+                ui.painter().rect_filled(
+                    strip,
+                    CornerRadius::same(2),
+                    if selected {
+                        chrome.accent
+                    } else {
+                        chrome.text_faint
+                    },
+                );
+                if response
+                    .on_hover_text(label)
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .clicked()
+                {
                     *value = position;
                 }
-                ui.small(label);
+                ui.label(RichText::new(label).size(11.5).color(if selected {
+                    chrome.text
+                } else {
+                    chrome.text_muted
+                }));
             });
         }
     });
 }
 
-fn theme_selectors(ui: &mut Ui, config: &mut Config) {
-    ui.label(RichText::new("Terminal color scheme").strong());
-    choices(
+fn theme_selectors(ui: &mut Ui, config: &mut Config, chrome: Chrome) {
+    section_heading(ui, chrome, "Terminal color scheme");
+    segmented_choices(
         ui,
+        chrome,
         &mut config.appearance.terminal_scheme,
         &[
             (Scheme::Automatic, "Automatic"),
@@ -819,6 +1578,7 @@ fn theme_selectors(ui: &mut Ui, config: &mut Config) {
             (Scheme::Dark, "Dark"),
         ],
     );
+    ui.add_space(12.0);
     let names = config
         .themes()
         .map(|theme| theme.name.clone())
@@ -828,13 +1588,18 @@ fn theme_selectors(ui: &mut Ui, config: &mut Config) {
             ("Light theme", &mut config.appearance.light_theme),
             ("Dark theme", &mut config.appearance.dark_theme),
         ] {
-            egui::ComboBox::from_id_salt(label)
-                .selected_text(format!("{label} · {selected}"))
-                .show_ui(ui, |ui| {
-                    for name in &names {
-                        ui.selectable_value(selected, name.clone(), name);
-                    }
-                });
+            ui.vertical(|ui| {
+                ui.label(RichText::new(label).size(12.0).color(chrome.text_muted));
+                egui::ComboBox::from_id_salt(label)
+                    .selected_text(selected.as_str())
+                    .width(154.0)
+                    .show_ui(ui, |ui| {
+                        for name in &names {
+                            ui.selectable_value(selected, name.clone(), name);
+                        }
+                    });
+            });
+            ui.add_space(8.0);
         }
     });
 }
@@ -859,55 +1624,53 @@ pub fn selected_theme<'a>(ctx: &egui::Context, config: &'a Config) -> &'a Theme 
         .unwrap_or_else(|| crate::config::fallback_theme(dark))
 }
 
-fn theme_preview(ui: &mut Ui, theme: &Theme, font: f32) {
+fn theme_preview(ui: &mut Ui, theme: &Theme, chrome: Chrome, font: f32) {
     Frame::new()
         .fill(rgb(theme.background))
-        .stroke(Stroke::new(1.0_f32, rgb(theme.palette[8])))
-        .corner_radius(10)
-        .inner_margin(Margin::same(15))
+        .stroke(Stroke::new(1.0, chrome.edge_strong))
+        .corner_radius(CornerRadius::same(RADIUS_LG))
+        .inner_margin(Margin::same(16))
         .show(ui, |ui| {
-            ui.set_min_width((ui.available_width()).max(220.0));
-            ui.label(
-                RichText::new(&theme.name)
-                    .color(rgb(theme.foreground))
-                    .strong(),
-            );
-            ui.add_space(9.);
+            ui.set_min_width(ui.available_width().max(220.0));
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(&theme.name)
+                        .size(12.5)
+                        .color(rgb(theme.foreground))
+                        .strong(),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 3.0;
+                    for color in theme.palette.iter().take(8).rev() {
+                        let (rect, _) = ui.allocate_exact_size(vec2(9.0, 9.0), Sense::hover());
+                        ui.painter()
+                            .rect_filled(rect, CornerRadius::same(2), rgb(*color));
+                    }
+                });
+            });
+            ui.add_space(10.0);
             for (text, color) in [
-                ("~/work  $ cargo test", theme.palette[6]),
-                ("ok  ·  25 tests passed", theme.palette[2]),
+                ("~/work  $ cargo test --workspace", theme.palette[6]),
+                ("test result: ok. 142 passed; 0 failed", theme.palette[2]),
                 ("~/work  $ ▋", theme.cursor),
             ] {
                 ui.label(
                     RichText::new(text)
                         .monospace()
-                        .size(font.min(21.))
+                        .size(font.min(18.0))
                         .color(rgb(color)),
                 );
             }
-            ui.add_space(8.);
+            ui.add_space(10.0);
             ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing.x = 4.;
+                ui.spacing_mut().item_spacing.x = 4.0;
                 for color in theme.palette {
-                    let (rect, _) = ui.allocate_exact_size(vec2(11., 11.), Sense::hover());
-                    ui.painter().rect_filled(rect, 3, rgb(color));
+                    let (rect, _) = ui.allocate_exact_size(vec2(12.0, 10.0), Sense::hover());
+                    ui.painter()
+                        .rect_filled(rect, CornerRadius::same(2), rgb(color));
                 }
             });
         });
-}
-
-pub fn mark(ui: &mut Ui, size: f32) -> egui::Response {
-    let (rect, response) = ui.allocate_exact_size(vec2(size, size), Sense::drag());
-    let mint = Color32::from_rgb(156, 222, 192);
-    ui.painter().rect_filled(rect, 7, mint);
-    ui.painter().text(
-        pos2(rect.center().x, rect.center().y - 1.),
-        Align2::CENTER_CENTER,
-        "›_",
-        FontId::monospace(size * 0.65),
-        Color32::from_rgb(16, 33, 27),
-    );
-    response
 }
 
 fn selectable_actions() -> Vec<(&'static str, Action)> {

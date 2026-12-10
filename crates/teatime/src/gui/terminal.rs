@@ -18,7 +18,10 @@ use tokio::{
 };
 use vt100::{Color, MouseProtocolEncoding, MouseProtocolMode, Screen};
 
-use super::layout::Session;
+use super::{
+    layout::Session,
+    theme::{self, Chrome, RADIUS_MD},
+};
 use crate::{
     client::{
         self, AttachTarget, Client, IO_TIMEOUT, Reconnect, Snapshot, Target, require_response,
@@ -608,23 +611,27 @@ impl Terminal {
             self.selection = None;
         }
         let theme = style.theme;
+        let chrome = style.chrome;
         let painter = ui.painter().with_clip_rect(region);
         painter.rect_filled(
             region,
-            5,
+            0,
             with_opacity(rgb(theme.background), style.opacity),
         );
         let Some(screen) = &display.screen else {
+            let label = match &display.status {
+                Status::Connecting => "Connecting to Teatime…",
+                Status::Reconnecting => "Reconnecting to Teatime…",
+                Status::Exited(_) => "Shell exited",
+                Status::Failed(_) => "Terminal unavailable",
+                Status::Attached => "Loading terminal…",
+            };
             painter.text(
                 region.center(),
                 egui::Align2::CENTER_CENTER,
-                match display.status {
-                    Status::Connecting => "Connecting to Teatime…",
-                    Status::Reconnecting => "Reconnecting to Teatime…",
-                    _ => "Terminal unavailable",
-                },
-                FontId::proportional(14.0),
-                rgb(theme.foreground),
+                label,
+                FontId::proportional(13.5),
+                rgb(theme.foreground).gamma_multiply(0.7),
             );
             return response;
         };
@@ -638,7 +645,8 @@ impl Terminal {
         let height =
             (style.config.terminal.font_size * style.config.terminal.line_height).max(font.size);
         let cell = vec2(width, height);
-        let grid = region.shrink(12.0);
+        let pad = f32::from(style.config.appearance.padding);
+        let grid = region.shrink(pad);
         let desired = Size::new(
             (grid.height() / height)
                 .floor()
@@ -835,40 +843,66 @@ impl Terminal {
         if matches!(display.status, Status::Reconnecting) {
             let badge = painter.layout_no_wrap(
                 "Reconnecting…".into(),
-                FontId::proportional(14.0),
-                rgb(theme.foreground),
+                FontId::proportional(12.0),
+                chrome.text,
             );
-            let rect = Rect::from_min_size(
-                region.left_bottom() + vec2(12., -badge.size().y - 16.),
-                badge.size(),
+            let pill_size = badge.size() + vec2(26.0, 10.0);
+            let pill_rect = Rect::from_min_size(
+                region.left_bottom() + vec2(10.0, -pill_size.y - 10.0),
+                pill_size,
             );
-            painter.rect_filled(rect.expand(6.), 5, rgb(theme.background));
-            painter.galley(rect.min, badge, rgb(theme.foreground));
+            painter.rect_filled(pill_rect, RADIUS_MD, chrome.surface_raised);
+            painter.rect_stroke(
+                pill_rect,
+                RADIUS_MD,
+                Stroke::new(1.0, chrome.edge_strong),
+                egui::StrokeKind::Inside,
+            );
+            painter.circle_filled(
+                pos2(pill_rect.left() + 10.0, pill_rect.center().y),
+                3.5,
+                chrome.status_warn,
+            );
+            painter.galley(
+                pos2(
+                    pill_rect.left() + 19.0,
+                    pill_rect.center().y - badge.size().y * 0.5,
+                ),
+                badge,
+                chrome.text,
+            );
         }
 
         if scroll_offset > 0 {
             let pill_text = if cache.total_lines > 0 {
-                format!("↑ {scroll_offset}/{} · Live", cache.total_lines)
+                format!("↑ {scroll_offset}/{}  ·  Live", cache.total_lines)
             } else {
-                format!("↑ {scroll_offset} · Live")
+                format!("↑ {scroll_offset}  ·  Live")
             };
-            let pill_pos = region.right_top() + vec2(-10.0, 10.0);
-            let galley = painter.layout_no_wrap(
-                pill_text,
-                FontId::proportional(11.5),
-                rgb(theme.background),
-            );
-            let pill_size = galley.size() + vec2(14.0, 6.0);
+            let top_offset = if style.find_open { 56.0 } else { 10.0 };
+            let pill_pos = region.right_top() + vec2(-10.0, top_offset);
+            let galley = painter.layout_no_wrap(pill_text, FontId::proportional(11.5), chrome.text);
+            let pill_size = galley.size() + vec2(18.0, 8.0);
             let pill_rect =
                 Rect::from_min_size(pos2(pill_pos.x - pill_size.x, pill_pos.y), pill_size);
-            painter.rect_filled(pill_rect, 6, rgb(theme.cursor));
+            painter.rect_filled(pill_rect, RADIUS_MD, chrome.surface_raised);
+            painter.rect_stroke(
+                pill_rect,
+                RADIUS_MD,
+                Stroke::new(1.0, chrome.accent),
+                egui::StrokeKind::Inside,
+            );
             painter.galley(
-                pill_rect.min + vec2(7.0, 3.0),
+                pos2(
+                    pill_rect.left() + 9.0,
+                    pill_rect.center().y - galley.size().y * 0.5,
+                ),
                 galley,
-                rgb(theme.background),
+                chrome.text,
             );
             if ui
                 .interact(pill_rect, response.id.with("jump-live"), Sense::click())
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
                 .clicked()
             {
                 self.scroll_offset = 0;
@@ -876,45 +910,110 @@ impl Terminal {
         }
 
         if let Some(number) = style.pane_number {
-            let badge = Rect::from_center_size(region.center(), vec2(52., 52.));
-            painter.rect_filled(badge, 10, rgb(theme.cursor));
+            let badge = Rect::from_center_size(region.center(), vec2(48.0, 48.0));
+            painter.rect_filled(badge, 10, chrome.surface_raised);
+            painter.rect_stroke(
+                badge,
+                10,
+                Stroke::new(2.0, chrome.accent),
+                egui::StrokeKind::Inside,
+            );
             painter.text(
                 badge.center(),
                 egui::Align2::CENTER_CENTER,
                 number.to_string(),
-                FontId::monospace(26.0),
-                rgb(theme.background),
+                FontId::monospace(22.0),
+                chrome.text,
             );
         }
         if let Some(message) = self.input_notice {
-            painter.text(
-                region.right_bottom() - vec2(12., 10.),
-                egui::Align2::RIGHT_BOTTOM,
-                message,
-                FontId::proportional(12.),
-                rgb(theme.palette[3]),
+            let galley =
+                painter.layout_no_wrap(message.into(), FontId::proportional(11.5), chrome.text);
+            let pill_size = galley.size() + vec2(16.0, 8.0);
+            let pill_rect = Rect::from_min_size(
+                region.right_bottom() - vec2(pill_size.x + 10.0, pill_size.y + 10.0),
+                pill_size,
+            );
+            painter.rect_filled(pill_rect, RADIUS_MD, chrome.surface_raised);
+            painter.rect_stroke(
+                pill_rect,
+                RADIUS_MD,
+                Stroke::new(1.0, chrome.status_warn),
+                egui::StrokeKind::Inside,
+            );
+            painter.galley(
+                pos2(
+                    pill_rect.left() + 8.0,
+                    pill_rect.center().y - galley.size().y * 0.5,
+                ),
+                galley,
+                chrome.text,
             );
         }
-        if self.paste.is_some() && style.active {
-            egui::Window::new("Paste multiple lines?")
-                .id(response.id.with("paste"))
-                .collapsible(false)
-                .resizable(false)
-                .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
-                .show(ui.ctx(), |ui| {
-                    ui.label("The shell may execute pasted commands.");
-                    ui.horizontal(|ui| {
-                        if ui.button("Cancel").clicked() {
-                            self.paste = None;
-                        }
-                        if ui.button("Paste").clicked()
-                            && let Some(paste) = self.paste.take()
-                        {
-                            self.finish_paste(screen, paste);
-                            response.request_focus();
+        if let Some(paste_preview) = self
+            .paste
+            .as_ref()
+            .filter(|_| style.active)
+            .map(|p| p.text.clone())
+        {
+            let line_count = paste_preview.lines().count().max(1);
+            let subtitle = format!(
+                "{line_count} lines ready to paste. The shell may execute pasted commands immediately."
+            );
+            let snippet: String = paste_preview.lines().take(4).collect::<Vec<_>>().join("\n");
+            let mut confirm = ui.ctx().input(|i| i.key_pressed(Key::Enter));
+            let mut cancel = false;
+            let outcome = theme::modal_shell(
+                ui.ctx(),
+                "multiline-paste",
+                chrome,
+                "Paste multiple lines?",
+                Some(&subtitle),
+                420.0,
+                |ui| {
+                    chrome.input_frame().show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.label(
+                            egui::RichText::new(&snippet)
+                                .monospace()
+                                .size(12.0)
+                                .color(chrome.text_muted),
+                        );
+                        if line_count > 4 {
+                            ui.label(
+                                egui::RichText::new(format!("… and {} more lines", line_count - 4))
+                                    .size(11.5)
+                                    .color(chrome.text_faint),
+                            );
                         }
                     });
-                });
+                    ui.add_space(16.0);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .add(theme::primary_button(chrome, "Paste").min_size(vec2(82.0, 30.0)))
+                            .clicked()
+                        {
+                            confirm = true;
+                        }
+                        if ui
+                            .add(
+                                theme::secondary_button(chrome, "Cancel")
+                                    .min_size(vec2(82.0, 30.0)),
+                            )
+                            .clicked()
+                        {
+                            cancel = true;
+                        }
+                    });
+                },
+            );
+            if outcome.dismissed || cancel {
+                self.paste = None;
+                response.request_focus();
+            } else if confirm && let Some(paste) = self.paste.take() {
+                self.finish_paste(screen, paste);
+                response.request_focus();
+            }
         }
         response
     }
@@ -1200,9 +1299,11 @@ impl Drop for Terminal {
 pub struct Presentation<'a> {
     pub config: &'a Config,
     pub theme: &'a Theme,
+    pub chrome: Chrome,
     pub opacity: f32,
     pub active: bool,
     pub accept_input: bool,
+    pub find_open: bool,
     pub pane_number: Option<usize>,
     pub search: Option<(&'a [SearchMatch], usize)>,
     pub search_total_scrollback: Option<u32>,

@@ -2,6 +2,7 @@ mod integration;
 mod layout;
 mod settings;
 mod terminal;
+mod theme;
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -17,8 +18,9 @@ use std::{
 };
 
 use eframe::egui::{
-    self, Align, Align2, Color32, Event, Frame, Key, Layout, Margin, Rect, RichText, Sense, Stroke,
-    Ui, ViewportBuilder, ViewportCommand, ViewportId, pos2,
+    self, Align, Align2, Color32, CornerRadius, Event, FontId, Frame, Key, Layout, Margin, Order,
+    Rect, RichText, Sense, Stroke, StrokeKind, Ui, ViewportBuilder, ViewportCommand, ViewportId,
+    pos2, vec2,
 };
 use teatime_protocol::{MAX_SESSIONS, Message, Name, SessionInfo};
 use tokio::{runtime::Runtime, sync::mpsc};
@@ -35,72 +37,21 @@ use crate::{
     storage::Paths,
 };
 use layout::{Axis, Desktop, Geometry, Pane, Session, Window, new_session};
-use settings::{Settings, dark, mark, selected_theme};
+use settings::{Settings, dark, selected_theme};
 use terminal::{
     Connection, Presentation, SearchMatch, ServerSearchResults, Status, Terminal, egui_key_stroke,
     with_opacity,
+};
+use theme::{
+    CHROME_HEIGHT, Chrome, RADIUS_MD, RADIUS_SM, SIDEBAR_WIDTH, VERTICAL_CHROME_WIDTH,
+    destructive_button, draw_hairline_bottom, draw_hairline_left, draw_hairline_right,
+    draw_hairline_top, mark, menu_divider, menu_item, menu_item_destructive, modal_shell,
+    primary_button, secondary_button, status_dot,
 };
 
 const APP_ID: &str = "io.teatime.Terminal";
 const PERSIST_DELAY: Duration = Duration::from_millis(450);
 const PREFERENCES_POLL: Duration = Duration::from_millis(500);
-
-#[derive(Clone, Copy)]
-struct Chrome {
-    base: Color32,
-    surface: Color32,
-    edge: Color32,
-    mint: Color32,
-    text: Color32,
-}
-
-impl Chrome {
-    fn new(dark: bool) -> Self {
-        let gray = Color32::from_rgb;
-        if dark {
-            Self {
-                base: gray(16, 23, 24),
-                surface: gray(24, 34, 35),
-                edge: gray(44, 60, 59),
-                mint: gray(164, 221, 193),
-                text: gray(216, 232, 224),
-            }
-        } else {
-            Self {
-                base: gray(235, 239, 230),
-                surface: gray(249, 250, 244),
-                edge: gray(200, 213, 203),
-                mint: gray(46, 106, 85),
-                text: gray(34, 55, 45),
-            }
-        }
-    }
-
-    fn visuals(self, dark: bool) -> egui::Visuals {
-        let mut visuals = if dark {
-            egui::Visuals::dark()
-        } else {
-            egui::Visuals::light()
-        };
-        visuals.panel_fill = self.base;
-        visuals.window_fill = self.surface;
-        visuals.faint_bg_color = self.surface;
-        visuals.extreme_bg_color = self.base;
-        visuals.widgets.inactive.bg_fill = self.surface;
-        visuals.widgets.inactive.weak_bg_fill = self.surface;
-        visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, self.edge);
-        visuals.widgets.hovered.bg_fill = self.edge;
-        visuals.widgets.hovered.weak_bg_fill = self.edge;
-        visuals.override_text_color = Some(self.text);
-        visuals.selection.bg_fill = if dark {
-            Color32::from_rgb(44, 83, 68)
-        } else {
-            Color32::from_rgb(193, 223, 208)
-        };
-        visuals.selection.stroke = Stroke::new(1.0_f32, self.mint);
-        visuals
-    }
-}
 
 pub fn run(
     socket: Option<PathBuf>,
@@ -164,6 +115,7 @@ pub fn run(
     let (control_tx, control_rx) = mpsc::channel(16);
     let settings = Settings::new(&preferences);
     let dispatcher = build_dispatcher(&config);
+    let shortcut_hints = build_shortcut_hints(&config);
     let label = client_label.or_else(|| std::env::var("TEATIME_CLIENT_LABEL").ok());
     let client_id: Name = format!("gui-{}", std::process::id()).parse()?;
     let control_socket = clients_dir().join(format!("{client_id}.sock"));
@@ -216,6 +168,7 @@ pub fn run(
         job: 0,
         notice: None,
         dispatcher,
+        shortcut_hints,
         pane_overlay: None,
         find: None,
         control_rx,
@@ -255,6 +208,37 @@ fn build_dispatcher(config: &Config) -> KeyDispatcher {
         active,
         Duration::from_millis(config.keybindings.prefix_timeout_ms),
     )
+}
+
+fn action_hint_key(action: &Action) -> String {
+    match action {
+        Action::PaneSplit {
+            direction,
+            host: None,
+        } => format!("pane.split:{direction:?}"),
+        Action::PaneClose { kill } => format!("pane.close:{kill}"),
+        other => other.name().to_owned(),
+    }
+}
+
+fn build_shortcut_hints(config: &Config) -> BTreeMap<String, String> {
+    let mut hints = BTreeMap::new();
+    for binding in config.active_bindings(None).unwrap_or_default() {
+        let key = action_hint_key(&binding.action);
+        hints.entry(key).or_insert_with(|| binding.expanded_keys());
+    }
+    hints
+}
+
+fn hint_for<'a>(hints: &'a BTreeMap<String, String>, action: &Action) -> Option<&'a str> {
+    hints.get(&action_hint_key(action)).map(String::as_str)
+}
+
+fn should_show_chrome(window: &Window, config: &Config) -> bool {
+    if !config.appearance.auto_hide_tab_bar {
+        return true;
+    }
+    window.tabs.len() > 1 || window.sidebar_visible
 }
 
 fn viewport(
@@ -448,6 +432,7 @@ struct App {
     job: u64,
     notice: Option<(String, Instant)>,
     dispatcher: KeyDispatcher,
+    shortcut_hints: BTreeMap<String, String>,
     pane_overlay: Option<u64>,
     find: Option<FindState>,
     control_rx: mpsc::Receiver<ControlCommand>,
@@ -530,9 +515,12 @@ impl App {
         }
         if !self.preferences.onboarding_complete && !self.initialized {
             let before = self.preferences.clone();
-            let finish =
-                self.onboarding
-                    .show(ui, &mut self.preferences, self.config_error.as_deref());
+            let finish = self.onboarding.show(
+                ui,
+                &mut self.preferences,
+                self.chrome,
+                self.config_error.as_deref(),
+            );
             if finish {
                 self.preferences.onboarding_complete = true;
             }
@@ -720,12 +708,7 @@ impl App {
         }
         self.styled_dark = Some(dark);
         self.chrome = Chrome::new(dark);
-        ctx.set_theme(if dark {
-            egui::Theme::Dark
-        } else {
-            egui::Theme::Light
-        });
-        ctx.set_visuals(self.chrome.visuals(dark));
+        self.chrome.apply(ctx);
     }
 
     fn apply_font(&mut self, ctx: &egui::Context) {
@@ -808,6 +791,7 @@ impl App {
     fn update_config(&mut self, ctx: &egui::Context, config: Config) {
         if self.config.keybindings != config.keybindings {
             self.dispatcher = build_dispatcher(&config);
+            self.shortcut_hints = build_shortcut_hints(&config);
         }
         self.config = config;
         self.repaint_terminals(ctx);
@@ -898,6 +882,7 @@ impl App {
             ui,
             &mut self.preferences,
             &self.config,
+            self.chrome,
             !self.layer.is_empty(),
             &self.paths,
             self.config_error.as_deref(),
@@ -1182,20 +1167,43 @@ impl App {
 
         let window = &mut self.desktop.windows[index];
         update_geometry(window, &ctx);
-        let toolbar_action = toolbar(
-            ui,
-            window,
-            &self.config,
-            &self.terminals,
-            self.chrome,
-            opacity,
-            active.as_ref(),
-            status.as_ref(),
-            pending_prefix,
-        );
+        let chrome_visible = should_show_chrome(window, &self.config);
+        let mut toolbar_action = None;
+        let mut close_tab_index = None;
+        if chrome_visible {
+            match chrome_bar(
+                ui,
+                window,
+                &self.config,
+                &self.terminals,
+                &self.shortcut_hints,
+                self.chrome,
+                opacity,
+            ) {
+                Some(ChromeIntent::Action(act)) => toolbar_action = Some(act),
+                Some(ChromeIntent::CloseTab(tab_idx)) => close_tab_index = Some(tab_idx),
+                None => {}
+            }
+        }
+        if let Some(tab_idx) = close_tab_index
+            && tab_idx < window.tabs.len()
+        {
+            let tab = window.tabs.remove(tab_idx);
+            if window.active >= window.tabs.len() {
+                window.active = window.tabs.len().saturating_sub(1);
+            } else if tab_idx < window.active {
+                window.active = window.active.saturating_sub(1);
+            }
+            let mut leaves = Vec::new();
+            tab.root.collect(&mut leaves);
+            for session in leaves {
+                self.terminals.remove(session);
+            }
+        }
 
         let mut sidebar_action = None;
-        if window.sidebar_visible {
+        if self.desktop.windows[index].sidebar_visible {
+            let window = &mut self.desktop.windows[index];
             let intent = sidebar(
                 ui,
                 window,
@@ -1321,58 +1329,202 @@ impl App {
             && self.popup.is_none()
             && !self.find.as_ref().is_some_and(|f| f.window_id == window_id);
 
+        // Edge-to-edge terminal canvas: zero wasted outer margin.
+        let mut canvas_rect = ui.available_rect_before_wrap();
         egui::CentralPanel::default()
-            .frame(Frame::new().inner_margin(Margin::same(9)))
+            .frame(Frame::NONE)
             .show(ui, |ui| {
-                if let Some(find) = &mut self.find
-                    && find.window_id == window_id
-                {
+                canvas_rect = ui.available_rect_before_wrap();
+                let window = &mut self.desktop.windows[index];
+                if let Some(tab) = window.tabs.get_mut(window.active) {
+                    let theme = selected_theme(ui.ctx(), &self.config);
+                    let mut leaves = Vec::new();
+                    tab.root.collect(&mut leaves);
+                    let pane_numbers: BTreeMap<Session, usize> = if overlay_active {
+                        leaves
+                            .iter()
+                            .enumerate()
+                            .map(|(i, s)| ((*s).clone(), i + 1))
+                            .collect()
+                    } else {
+                        BTreeMap::new()
+                    };
+                    let zoomed = tab.zoomed.clone();
+                    let is_split = zoomed.is_none() && leaves.len() > 1;
+                    let find_open = self.find.as_ref().is_some_and(|f| f.window_id == window_id);
+                    let mut view = PaneView {
+                        config: &self.config,
+                        theme,
+                        opacity,
+                        active: active.as_ref(),
+                        focused: None,
+                        context_action: None,
+                        terminals: &mut self.terminals,
+                        shortcut_hints: &self.shortcut_hints,
+                        chrome: self.chrome,
+                        accept_input,
+                        find_open,
+                        pane_numbers: &pane_numbers,
+                        search: (!search_matches.is_empty())
+                            .then_some((search_matches.as_slice(), active_search_idx)),
+                        search_total_scrollback,
+                        zoomed: zoomed.is_some(),
+                        is_split,
+                    };
+                    if let Some(zoomed_session) = zoomed {
+                        let mut zoomed_pane = Pane::Terminal(zoomed_session);
+                        view.show(ui, &mut zoomed_pane, canvas_rect);
+                    } else {
+                        view.show(ui, &mut tab.root, canvas_rect);
+                    }
+                    if let Some(session) = view.focused {
+                        self.focused.insert(window_id, session);
+                        if overlay_active {
+                            self.pane_overlay = None;
+                        }
+                    }
+                    if let Some(ctx_action) = view.context_action {
+                        pane_action = Some(ctx_action);
+                    }
+                } else {
+                    ui.painter().rect_filled(
+                        canvas_rect,
+                        0,
+                        with_opacity(self.chrome.base, opacity),
+                    );
+                    ui.centered_and_justified(|ui| {
+                        ui.vertical_centered(|ui| {
+                            ui.add_space((canvas_rect.height() * 0.36).max(20.0));
+                            ui.label(
+                                RichText::new("No open terminal")
+                                    .size(16.0)
+                                    .color(self.chrome.text_muted),
+                            );
+                            ui.add_space(10.0);
+                            if ui
+                                .add(
+                                    primary_button(self.chrome, "New terminal")
+                                        .min_size(vec2(132.0, 32.0)),
+                                )
+                                .clicked()
+                            {
+                                pane_action = Some(Action::TabNew { host: None });
+                            }
+                        });
+                    });
+                }
+            });
+
+        // Floating Find overlay — never shifts layout or resizes the PTY grid.
+        if let Some(find) = &mut self.find
+            && find.window_id == window_id
+        {
+            let find_width = 430.0_f32.min((canvas_rect.width() - 24.0).max(260.0));
+            let find_pos = pos2(
+                (canvas_rect.right() - find_width - 12.0).max(canvas_rect.left() + 8.0),
+                canvas_rect.top() + 10.0,
+            );
+            let chrome = self.chrome;
+            egui::Area::new(egui::Id::unique(("floating-find", window_id)))
+                .order(Order::Foreground)
+                .fixed_pos(find_pos)
+                .show(&ctx, |ui| {
                     Frame::new()
-                        .fill(self.chrome.surface)
-                        .stroke(Stroke::new(1.0_f32, self.chrome.edge))
-                        .corner_radius(6)
-                        .inner_margin(Margin::symmetric(10, 6))
+                        .fill(chrome.surface_raised)
+                        .stroke(Stroke::new(1.0, chrome.edge_strong))
+                        .corner_radius(CornerRadius::same(RADIUS_MD))
+                        .inner_margin(Margin::symmetric(8, 6))
                         .show(ui, |ui| {
+                            ui.set_min_width(find_width);
                             ui.horizontal(|ui| {
-                                ui.label(RichText::new("Find:").strong());
+                                ui.spacing_mut().item_spacing.x = 5.0;
                                 let edit = ui.add(
                                     egui::TextEdit::singleline(&mut find.query)
-                                        .hint_text("Search scrollback & screen…")
-                                        .desired_width(240.),
+                                        .hint_text("Find in scrollback & screen…")
+                                        .desired_width((find_width - 210.0).max(110.0)),
                                 );
                                 if find.focus {
                                     edit.request_focus();
                                     find.focus = false;
                                 }
-                                if ui
-                                    .add(egui::Button::selectable(find.case_sensitive, "Aa"))
-                                    .on_hover_text("Case sensitive")
-                                    .clicked()
-                                {
+                                let toggle_btn =
+                                    |ui: &mut Ui, active: bool, label: &str, tip: &str| {
+                                        ui.add(
+                                            egui::Button::new(
+                                                RichText::new(label).monospace().size(11.5).color(
+                                                    if active {
+                                                        chrome.accent
+                                                    } else {
+                                                        chrome.text_muted
+                                                    },
+                                                ),
+                                            )
+                                            .fill(if active {
+                                                chrome.accent_subtle
+                                            } else {
+                                                Color32::TRANSPARENT
+                                            })
+                                            .stroke(if active {
+                                                Stroke::new(1.0, chrome.accent)
+                                            } else {
+                                                Stroke::NONE
+                                            })
+                                            .corner_radius(CornerRadius::same(RADIUS_SM))
+                                            .min_size(vec2(26.0, 22.0)),
+                                        )
+                                        .on_hover_text(tip)
+                                        .clicked()
+                                    };
+                                if toggle_btn(ui, find.case_sensitive, "Aa", "Case sensitive") {
                                     find.case_sensitive = !find.case_sensitive;
                                 }
-                                if ui
-                                    .add(egui::Button::selectable(find.regex, ".*"))
-                                    .on_hover_text("Regular expression")
-                                    .clicked()
-                                {
+                                if toggle_btn(ui, find.regex, ".*", "Regular expression") {
                                     find.regex = !find.regex;
                                 }
                                 let count = search_matches.len();
                                 if let Some(err) = &find.error {
-                                    ui.colored_label(ui.visuals().error_fg_color, err);
+                                    ui.label(
+                                        RichText::new(err).size(11.5).color(chrome.status_danger),
+                                    );
                                 } else if count > 0 {
                                     let suffix = if search_truncated { "+" } else { "" };
-                                    ui.monospace(format!("{}/{count}{suffix}", find.current + 1));
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "{}/{count}{suffix}",
+                                            find.current + 1
+                                        ))
+                                        .monospace()
+                                        .size(11.5)
+                                        .color(chrome.text_muted),
+                                    );
                                 } else if !find.query.is_empty() {
-                                    ui.label("0 matches");
+                                    ui.label(
+                                        RichText::new("0/0")
+                                            .monospace()
+                                            .size(11.5)
+                                            .color(chrome.text_faint),
+                                    );
                                 }
-                                if ui.small_button("Prev").clicked() && count > 0 {
+                                let nav_btn = |ui: &mut Ui, label: &str, tip: &str| {
+                                    ui.add(
+                                        egui::Button::new(
+                                            RichText::new(label)
+                                                .size(12.0)
+                                                .color(chrome.text_muted),
+                                        )
+                                        .fill(Color32::TRANSPARENT)
+                                        .stroke(Stroke::NONE)
+                                        .min_size(vec2(22.0, 22.0)),
+                                    )
+                                    .on_hover_text(tip)
+                                    .clicked()
+                                };
+                                if nav_btn(ui, "↑", "Previous match (Shift+Enter)") && count > 0 {
                                     find.current = (find.current + count - 1) % count;
                                     active_search_idx = find.current;
                                     jump_to_match = true;
                                 }
-                                if ui.small_button("Next").clicked() && count > 0 {
+                                if nav_btn(ui, "↓", "Next match (Enter)") && count > 0 {
                                     find.current = (find.current + 1) % count;
                                     active_search_idx = find.current;
                                     jump_to_match = true;
@@ -1390,80 +1542,50 @@ impl App {
                                     jump_to_match = true;
                                     edit.request_focus();
                                 }
-                                if ui.small_button("Close").clicked()
+                                if nav_btn(ui, "×", "Close (Esc)")
                                     || ui.input(|i| i.key_pressed(Key::Escape))
                                 {
                                     close_find = true;
                                 }
                             });
                         });
-                    ui.add_space(6.);
-                }
+                });
+        }
 
-                if jump_to_match
-                    && let Some(total_sb) = search_total_scrollback
-                    && let Some(hit) = search_matches.get(active_search_idx)
-                    && let Some(session) = active.as_ref()
-                    && let Some(terminal) = self.terminals.get_mut(session)
-                {
-                    terminal.scroll_to_line(hit.line, total_sb);
-                }
+        if jump_to_match
+            && let Some(total_sb) = search_total_scrollback
+            && let Some(hit) = search_matches.get(active_search_idx)
+            && let Some(session) = active.as_ref()
+            && let Some(terminal) = self.terminals.get_mut(session)
+        {
+            terminal.scroll_to_line(hit.line, total_sb);
+        }
 
-                let window = &mut self.desktop.windows[index];
-                if let Some(tab) = window.tabs.get_mut(window.active) {
-                    let theme = selected_theme(ui.ctx(), &self.config);
-                    let mut leaves = Vec::new();
-                    tab.root.collect(&mut leaves);
-                    let pane_numbers: BTreeMap<Session, usize> = if overlay_active {
-                        leaves
-                            .iter()
-                            .enumerate()
-                            .map(|(i, s)| ((*s).clone(), i + 1))
-                            .collect()
-                    } else {
-                        BTreeMap::new()
-                    };
-                    let zoomed = tab.zoomed.clone();
-                    let rect = ui.available_rect_before_wrap();
-                    let mut view = PaneView {
-                        config: &self.config,
-                        theme,
-                        opacity,
-                        active: active.as_ref(),
-                        focused: None,
-                        context_action: None,
-                        terminals: &mut self.terminals,
-                        chrome: self.chrome,
-                        accept_input,
-                        pane_numbers: &pane_numbers,
-                        search: (!search_matches.is_empty())
-                            .then_some((search_matches.as_slice(), active_search_idx)),
-                        search_total_scrollback,
-                        zoomed: zoomed.is_some(),
-                    };
-                    if let Some(zoomed_session) = zoomed {
-                        let mut zoomed_pane = Pane::Terminal(zoomed_session);
-                        view.show(ui, &mut zoomed_pane, rect);
-                    } else {
-                        view.show(ui, &mut tab.root, rect);
-                    }
-                    if let Some(session) = view.focused {
-                        self.focused.insert(window_id, session);
-                        if overlay_active {
-                            self.pane_overlay = None;
-                        }
-                    }
-                    if let Some(ctx_action) = view.context_action {
-                        pane_action = Some(ctx_action);
-                    }
-                } else {
-                    ui.centered_and_justified(|ui| {
-                        if ui.button("Open a terminal").clicked() {
-                            pane_action = Some(Action::TabNew { host: None });
-                        }
-                    });
-                }
-            });
+        // Minimal corner trigger when auto-hide single-tab bar is active.
+        if !chrome_visible {
+            let corner_action = hidden_chrome_trigger(
+                &ctx,
+                window_id,
+                canvas_rect,
+                &self.config,
+                &self.shortcut_hints,
+                self.chrome,
+            );
+            action = action.or(corner_action);
+        }
+
+        // Floating prefix chord & connection/exit pills — never shift layout or resize PTY.
+        let pill_action = floating_status_pills(
+            &ctx,
+            window_id,
+            canvas_rect,
+            self.chrome,
+            pending_prefix,
+            status.as_ref(),
+            active.as_ref(),
+            self.config.terminal.notify_on_exit,
+        );
+        action = action.or(pill_action);
 
         if close_find {
             self.find = None;
@@ -1476,25 +1598,52 @@ impl App {
     }
 
     fn status_overlay(&self, ctx: &egui::Context) {
-        let notice = self
+        let (notice, is_error) = if let Some((message, _)) = self
             .notice
             .as_ref()
             .filter(|(_, since)| since.elapsed() < Duration::from_secs(5))
-            .map(|(message, _)| message.as_str())
-            .or(self.config_error.as_deref())
-            .or(self.desktop_error.as_deref());
+        {
+            (Some(message.as_str()), false)
+        } else if let Some(err) = self
+            .config_error
+            .as_deref()
+            .or(self.desktop_error.as_deref())
+        {
+            (Some(err), true)
+        } else {
+            (None, false)
+        };
         if let Some(notice) = notice {
+            let chrome = self.chrome;
             egui::Area::new(egui::Id::unique("notice"))
-                .anchor(Align2::RIGHT_BOTTOM, [-18., -17.])
-                .order(egui::Order::Foreground)
+                .anchor(Align2::RIGHT_BOTTOM, [-14.0, -14.0])
+                .order(Order::Foreground)
                 .show(ctx, |ui| {
                     Frame::new()
-                        .fill(self.chrome.surface)
-                        .stroke(Stroke::new(1.0_f32, self.chrome.edge))
-                        .corner_radius(7)
-                        .inner_margin(Margin::same(10))
+                        .fill(chrome.surface_raised)
+                        .stroke(Stroke::new(
+                            1.0,
+                            if is_error {
+                                chrome.status_danger.gamma_multiply(0.65)
+                            } else {
+                                chrome.edge_strong
+                            },
+                        ))
+                        .corner_radius(CornerRadius::same(RADIUS_MD))
+                        .inner_margin(Margin::symmetric(12, 8))
                         .show(ui, |ui| {
-                            ui.label(notice);
+                            ui.horizontal(|ui| {
+                                status_dot(
+                                    ui,
+                                    if is_error {
+                                        chrome.status_danger
+                                    } else {
+                                        chrome.accent
+                                    },
+                                    7.0,
+                                );
+                                ui.label(RichText::new(notice).size(12.5).color(chrome.text));
+                            });
                         });
                 });
             ctx.request_repaint_after(Duration::from_secs(5));
@@ -1884,11 +2033,11 @@ impl App {
     }
 
     fn show_popup(&mut self, ctx: &egui::Context) {
-        let mut open = true;
         let mut cancel_popup = false;
         let mut chosen = None;
         let mut end = None;
         let mut rename = None;
+        let chrome = self.chrome;
         match &mut self.popup {
             Some(Popup::Sessions {
                 window,
@@ -1896,103 +2045,246 @@ impl App {
                 entries,
                 error,
             }) => {
-                egui::Window::new("Attach to a session")
-                    .open(&mut open)
-                    .collapsible(false)
-                    .show(ctx, |ui| {
-                        egui::ScrollArea::vertical().max_height(380.).show(
+                let subtitle = host
+                    .as_deref()
+                    .map(|h| format!("Server · {h}"))
+                    .unwrap_or_else(|| "Local server sessions".to_owned());
+                let outcome = modal_shell(
+                    ctx,
+                    "attach-session",
+                    chrome,
+                    "Attach to a session",
+                    Some(&subtitle),
+                    440.0,
+                    |ui| {
+                        egui::ScrollArea::vertical().max_height(320.0).show(
                             ui,
                             |ui| match entries {
                                 Some(entries) if entries.is_empty() => {
-                                    ui.label("The server has no sessions.");
+                                    ui.add_space(12.0);
+                                    ui.label(
+                                        RichText::new("No active sessions on this server.")
+                                            .color(chrome.text_muted),
+                                    );
+                                    ui.add_space(12.0);
                                 }
                                 Some(entries) => {
                                     for session in entries {
-                                        if ui
-                                            .button(format!(
-                                                "{}    ·    PID {}",
-                                                session.name, session.pid
-                                            ))
+                                        let candidate = Session {
+                                            name: session.name.to_string(),
+                                            host: host.clone(),
+                                        };
+                                        let already_open = self.terminals.contains_key(&candidate);
+                                        let desired = vec2(ui.available_width(), 36.0);
+                                        let (rect, response) =
+                                            ui.allocate_exact_size(desired, Sense::click());
+                                        if response.hovered() {
+                                            ui.painter().rect_filled(
+                                                rect,
+                                                CornerRadius::same(RADIUS_MD),
+                                                chrome.surface_hover,
+                                            );
+                                        }
+                                        ui.painter().circle_filled(
+                                            pos2(rect.left() + 12.0, rect.center().y),
+                                            3.5,
+                                            if already_open {
+                                                chrome.status_ok
+                                            } else {
+                                                chrome.text_faint
+                                            },
+                                        );
+                                        ui.painter().text(
+                                            pos2(rect.left() + 24.0, rect.center().y),
+                                            Align2::LEFT_CENTER,
+                                            &candidate.name,
+                                            FontId::proportional(13.5),
+                                            chrome.text,
+                                        );
+                                        let meta = if already_open {
+                                            format!("PID {}  ·  Open", session.pid)
+                                        } else {
+                                            format!("PID {}", session.pid)
+                                        };
+                                        ui.painter().text(
+                                            pos2(rect.right() - 10.0, rect.center().y),
+                                            Align2::RIGHT_CENTER,
+                                            meta,
+                                            FontId::monospace(11.5),
+                                            chrome.text_muted,
+                                        );
+                                        if response
+                                            .on_hover_cursor(egui::CursorIcon::PointingHand)
                                             .clicked()
                                         {
-                                            chosen = Some((
-                                                *window,
-                                                Session {
-                                                    name: session.name.to_string(),
-                                                    host: host.clone(),
-                                                },
-                                            ));
+                                            chosen = Some((*window, candidate));
                                         }
                                     }
                                 }
                                 None => {
-                                    ui.label(error.as_deref().unwrap_or("Loading sessions…"));
+                                    ui.add_space(12.0);
+                                    let msg = error.as_deref().unwrap_or("Loading sessions…");
+                                    let color = if error.is_some() {
+                                        chrome.status_danger
+                                    } else {
+                                        chrome.text_muted
+                                    };
+                                    ui.label(RichText::new(msg).color(color));
+                                    ui.add_space(12.0);
                                 }
                             },
                         );
-                    });
+                        ui.add_space(14.0);
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui
+                                .add(secondary_button(chrome, "Cancel").min_size(vec2(82.0, 30.0)))
+                                .clicked()
+                            {
+                                cancel_popup = true;
+                            }
+                        });
+                    },
+                );
+                cancel_popup |= outcome.dismissed;
             }
             Some(Popup::History { text, headline }) => {
-                egui::Window::new("Terminal history")
-                    .open(&mut open)
-                    .default_size([670., 430.])
-                    .show(ctx, |ui| {
-                        ui.label(headline.as_str());
-                        let contents = text.as_deref().unwrap_or("Reading retained output…");
-                        if ui.button("Copy history").clicked() {
-                            ctx.copy_text(contents.into());
-                        }
-                        egui::ScrollArea::both().show(ui, |ui| {
-                            ui.monospace(contents);
+                let contents = text.as_deref().unwrap_or("Reading retained output…");
+                let subtitle = format!("Session · {headline}");
+                let mut copy_clicked = false;
+                let outcome = modal_shell(
+                    ctx,
+                    "terminal-history",
+                    chrome,
+                    "Terminal history",
+                    Some(&subtitle),
+                    680.0,
+                    |ui| {
+                        chrome.input_frame().show(ui, |ui| {
+                            egui::ScrollArea::both().max_height(380.0).show(ui, |ui| {
+                                ui.set_min_width(ui.available_width());
+                                ui.label(
+                                    RichText::new(contents)
+                                        .monospace()
+                                        .size(12.0)
+                                        .color(chrome.text),
+                                );
+                            });
                         });
-                    });
+                        ui.add_space(14.0);
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui
+                                .add(
+                                    primary_button(chrome, "Copy history")
+                                        .min_size(vec2(110.0, 30.0)),
+                                )
+                                .clicked()
+                            {
+                                copy_clicked = true;
+                            }
+                            if ui
+                                .add(secondary_button(chrome, "Close").min_size(vec2(82.0, 30.0)))
+                                .clicked()
+                            {
+                                cancel_popup = true;
+                            }
+                        });
+                    },
+                );
+                if copy_clicked {
+                    ctx.copy_text(contents.into());
+                }
+                cancel_popup |= outcome.dismissed;
             }
             Some(Popup::End { session, window }) => {
-                egui::Window::new("End terminal session?")
-                    .open(&mut open)
-                    .collapsible(false)
-                    .resizable(false)
-                    .show(ctx, |ui| {
-                        ui.label(format!("This stops the shell in {}.", session.name));
-                        if ui.button("End session").clicked() {
-                            end = Some((session.clone(), *window));
-                        }
-                    });
+                let subtitle = format!(
+                    "This terminates the running shell process in \"{}\".",
+                    session.name
+                );
+                let submitted = ctx.input(|i| i.key_pressed(Key::Enter));
+                let outcome = modal_shell(
+                    ctx,
+                    "end-session",
+                    chrome,
+                    "End terminal session?",
+                    Some(&subtitle),
+                    400.0,
+                    |ui| {
+                        ui.label(
+                            RichText::new(
+                                "To keep the shell running in the background, use Detach pane instead.",
+                            )
+                            .size(12.5)
+                            .color(chrome.text_muted),
+                        );
+                        ui.add_space(16.0);
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui
+                                .add(
+                                    destructive_button(chrome, "End session")
+                                        .min_size(vec2(108.0, 30.0)),
+                                )
+                                .clicked()
+                                || submitted
+                            {
+                                end = Some((session.clone(), *window));
+                            }
+                            if ui
+                                .add(secondary_button(chrome, "Cancel").min_size(vec2(82.0, 30.0)))
+                                .clicked()
+                            {
+                                cancel_popup = true;
+                            }
+                        });
+                    },
+                );
+                cancel_popup |= outcome.dismissed;
             }
             Some(Popup::RenameTab {
                 window,
                 draft,
                 focus,
             }) => {
-                egui::Window::new("Rename tab")
-                    .open(&mut open)
-                    .collapsible(false)
-                    .resizable(false)
-                    .show(ctx, |ui| {
+                let submitted = ctx.input(|i| i.key_pressed(Key::Enter));
+                let outcome = modal_shell(
+                    ctx,
+                    "rename-tab",
+                    chrome,
+                    "Rename tab",
+                    Some("Leave empty to restore the automatic session title."),
+                    380.0,
+                    |ui| {
                         let edit = ui.add(
                             egui::TextEdit::singleline(draft)
-                                .hint_text("Leave empty to use default name")
-                                .desired_width(240.),
+                                .hint_text("Tab title…")
+                                .desired_width(ui.available_width()),
                         );
                         if *focus {
                             edit.request_focus();
                             *focus = false;
                         }
-                        let submitted = ui.input(|i| i.key_pressed(Key::Enter));
-                        let cancelled = ui.input(|i| i.key_pressed(Key::Escape));
-                        ui.horizontal(|ui| {
-                            if ui.button("Save").clicked() || submitted {
+                        ui.add_space(16.0);
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui
+                                .add(primary_button(chrome, "Save").min_size(vec2(82.0, 30.0)))
+                                .clicked()
+                                || submitted
+                            {
                                 rename = Some((*window, draft.clone()));
                             }
-                            if ui.button("Cancel").clicked() || cancelled {
+                            if ui
+                                .add(secondary_button(chrome, "Cancel").min_size(vec2(82.0, 30.0)))
+                                .clicked()
+                            {
                                 cancel_popup = true;
                             }
                         });
-                    });
+                    },
+                );
+                cancel_popup |= outcome.dismissed;
             }
             None => {}
         }
-        if !open || cancel_popup || chosen.is_some() || end.is_some() || rename.is_some() {
+        if cancel_popup || chosen.is_some() || end.is_some() || rename.is_some() {
             self.popup = None;
         }
         if let Some((window_idx, title)) = rename
@@ -2056,216 +2348,669 @@ fn update_geometry(window: &mut Window, ctx: &egui::Context) {
     });
 }
 
+enum ChromeIntent {
+    Action(Action),
+    CloseTab(usize),
+}
+
+fn sessions_menu_body(ui: &mut Ui, config: &Config, chrome: Chrome, action: &mut Option<Action>) {
+    if menu_item(ui, chrome, "Attach local session…", None) {
+        *action = Some(Action::SessionsPick { host: None });
+        ui.close();
+    }
+    if !config.remote_hosts.is_empty() {
+        menu_divider(ui, chrome);
+        for host in &config.remote_hosts {
+            ui.menu_button(&host.label, |ui| {
+                if menu_item(ui, chrome, "New remote shell", None) {
+                    *action = Some(Action::TabNew {
+                        host: Some(host.host.clone()),
+                    });
+                    ui.close();
+                }
+                if menu_item(ui, chrome, "Split right (remote)", None) {
+                    *action = Some(Action::PaneSplit {
+                        direction: SplitDirection::Right,
+                        host: Some(host.host.clone()),
+                    });
+                    ui.close();
+                }
+                if menu_item(ui, chrome, "Attach remote session…", None) {
+                    *action = Some(Action::SessionsPick {
+                        host: Some(host.host.clone()),
+                    });
+                    ui.close();
+                }
+            });
+        }
+    }
+}
+
+fn view_menu_body(
+    ui: &mut Ui,
+    hints: &BTreeMap<String, String>,
+    chrome: Chrome,
+    action: &mut Option<Action>,
+) {
+    let groups: &[&[(&str, Action)]] = &[
+        &[
+            ("New window", Action::WindowNew),
+            ("Fullscreen", Action::WindowFullscreen),
+        ],
+        &[
+            (
+                "Split right",
+                Action::PaneSplit {
+                    direction: SplitDirection::Right,
+                    host: None,
+                },
+            ),
+            (
+                "Split down",
+                Action::PaneSplit {
+                    direction: SplitDirection::Down,
+                    host: None,
+                },
+            ),
+            ("Balance panes", Action::PaneBalance),
+            ("Zoom pane", Action::PaneZoom),
+            ("Go to pane…", Action::PaneGoTo { index: None }),
+            ("Move pane to new tab", Action::PaneMoveToNewTab),
+        ],
+        &[
+            ("Find…", Action::FindOpen),
+            ("History", Action::PaneHistory),
+            ("Reconnect", Action::PaneReconnect),
+        ],
+        &[
+            ("Rename tab…", Action::TabRename { title: None }),
+            ("Close tab", Action::TabClose),
+            ("Detach pane", Action::PaneClose { kill: false }),
+        ],
+        &[("Reload config", Action::ConfigReload)],
+    ];
+    for (idx, group) in groups.iter().enumerate() {
+        if idx > 0 {
+            menu_divider(ui, chrome);
+        }
+        for (label, command) in *group {
+            if menu_item(ui, chrome, label, hint_for(hints, command)) {
+                *action = Some(command.clone());
+                ui.close();
+            }
+        }
+    }
+    menu_divider(ui, chrome);
+    let end_cmd = Action::PaneClose { kill: true };
+    if menu_item_destructive(ui, chrome, "End session…", hint_for(hints, &end_cmd)) {
+        *action = Some(end_cmd);
+        ui.close();
+    }
+    if menu_item(
+        ui,
+        chrome,
+        "Close window",
+        hint_for(hints, &Action::WindowClose),
+    ) {
+        *action = Some(Action::WindowClose);
+        ui.close();
+    }
+}
+
+fn tab_row_title(
+    tab: &layout::Tab,
+    index: usize,
+    terminals: &BTreeMap<Session, Terminal>,
+) -> String {
+    if tab.title.is_none()
+        && let Some(osc) = terminals.get(tab.root.first()).and_then(Terminal::title)
+    {
+        let prefix = if tab.zoomed.is_some() { "[Z] " } else { "" };
+        return format!("{prefix}{osc}");
+    }
+    tab.display_title(index)
+}
+
+fn tab_status_color(
+    tab: &layout::Tab,
+    terminals: &BTreeMap<Session, Terminal>,
+    chrome: Chrome,
+) -> Option<Color32> {
+    match terminals.get(tab.root.first()).map(Terminal::status) {
+        Some(Status::Attached) => None,
+        Some(Status::Connecting | Status::Reconnecting) => Some(chrome.status_warn),
+        Some(Status::Exited(_)) => Some(chrome.text_faint),
+        Some(Status::Failed(_)) => Some(chrome.status_danger),
+        None => None,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
-fn toolbar(
+fn draw_tab_item(
+    ui: &mut Ui,
+    index: usize,
+    tab: &layout::Tab,
+    is_active: bool,
+    vertical: bool,
+    position: Toolbar,
+    terminals: &BTreeMap<Session, Terminal>,
+    hints: &BTreeMap<String, String>,
+    chrome: Chrome,
+    intent: &mut Option<ChromeIntent>,
+) {
+    let title = tab_row_title(tab, index, terminals);
+    let dot_color = tab_status_color(tab, terminals, chrome);
+    let text_color = if is_active {
+        chrome.text
+    } else {
+        chrome.text_muted
+    };
+    let galley = ui
+        .painter()
+        .layout_no_wrap(title, FontId::proportional(12.5), text_color);
+    let dot_space = if dot_color.is_some() { 13.0 } else { 0.0 };
+    let desired = if vertical {
+        vec2(ui.available_width().max(110.0), 28.0)
+    } else {
+        let w = (galley.size().x + dot_space + 38.0).clamp(76.0, 210.0);
+        vec2(w, CHROME_HEIGHT - 8.0)
+    };
+    let (rect, response) = ui.allocate_exact_size(desired, Sense::click());
+    let hovered = response.hovered() || ui.rect_contains_pointer(rect);
+
+    // Subtle tab background and crisp active indicator.
+    if is_active {
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(RADIUS_SM), chrome.surface_raised);
+        let indicator = Stroke::new(2.0, chrome.accent);
+        match position {
+            Toolbar::Above => {
+                ui.painter().hline(
+                    (rect.left() + 6.0)..=(rect.right() - 6.0),
+                    rect.bottom() - 1.0,
+                    indicator,
+                );
+            }
+            Toolbar::Below => {
+                ui.painter().hline(
+                    (rect.left() + 6.0)..=(rect.right() - 6.0),
+                    rect.top() + 1.0,
+                    indicator,
+                );
+            }
+            Toolbar::Left => {
+                ui.painter().vline(
+                    rect.left() + 1.0,
+                    (rect.top() + 5.0)..=(rect.bottom() - 5.0),
+                    indicator,
+                );
+            }
+            Toolbar::Right => {
+                ui.painter().vline(
+                    rect.right() - 1.0,
+                    (rect.top() + 5.0)..=(rect.bottom() - 5.0),
+                    indicator,
+                );
+            }
+        }
+    } else if hovered {
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(RADIUS_SM), chrome.surface_hover);
+    }
+
+    let mut content_x = rect.left() + 9.0;
+    if let Some(color) = dot_color {
+        ui.painter()
+            .circle_filled(pos2(content_x + 3.0, rect.center().y), 3.0, color);
+        content_x += 12.0;
+    }
+
+    let close_rect =
+        Rect::from_center_size(pos2(rect.right() - 12.0, rect.center().y), vec2(16.0, 16.0));
+    let show_close = is_active || hovered;
+    let text_right = if show_close {
+        close_rect.left() - 4.0
+    } else {
+        rect.right() - 8.0
+    };
+    let text_clip = Rect::from_min_max(
+        pos2(content_x, rect.top()),
+        pos2(text_right.max(content_x), rect.bottom()),
+    );
+    ui.painter().with_clip_rect(text_clip).galley(
+        pos2(content_x, rect.center().y - galley.size().y * 0.5),
+        galley,
+        text_color,
+    );
+
+    let mut closed_via_x = false;
+    if show_close {
+        let close_resp = ui.interact(
+            close_rect,
+            ui.scope_id().with(("tab-close", index)),
+            Sense::click(),
+        );
+        if close_resp.hovered() {
+            ui.painter().rect_filled(
+                close_rect,
+                CornerRadius::same(RADIUS_SM),
+                chrome.surface_hover,
+            );
+        }
+        ui.painter().text(
+            close_rect.center(),
+            Align2::CENTER_CENTER,
+            "×",
+            FontId::proportional(13.0),
+            if close_resp.hovered() {
+                chrome.text
+            } else {
+                chrome.text_faint
+            },
+        );
+        if close_resp.on_hover_text("Close tab").clicked() {
+            *intent = Some(ChromeIntent::CloseTab(index));
+            closed_via_x = true;
+        }
+    }
+
+    let response = response.on_hover_text(&tab.root.first().name);
+    if !closed_via_x {
+        if response.middle_clicked() {
+            *intent = Some(ChromeIntent::CloseTab(index));
+        } else if response.clicked() || response.secondary_clicked() {
+            *intent = Some(ChromeIntent::Action(Action::TabGoto { index: index + 1 }));
+        }
+    }
+    response.context_menu(|ui| {
+        let rename_cmd = Action::TabRename { title: None };
+        if menu_item(ui, chrome, "Rename tab…", hint_for(hints, &rename_cmd)) {
+            *intent = Some(ChromeIntent::Action(rename_cmd));
+            ui.close();
+        }
+        let new_cmd = Action::TabNew { host: None };
+        if menu_item(ui, chrome, "New tab", hint_for(hints, &new_cmd)) {
+            *intent = Some(ChromeIntent::Action(new_cmd));
+            ui.close();
+        }
+        menu_divider(ui, chrome);
+        if menu_item(ui, chrome, "Close tab", hint_for(hints, &Action::TabClose)) {
+            *intent = Some(ChromeIntent::CloseTab(index));
+            ui.close();
+        }
+    });
+}
+
+/// Ultra-compact single-row chrome bar (tabs first, quiet edge-aligned icon triggers)
+/// supporting Above, Below, Left, and Right placements cleanly.
+#[allow(clippy::too_many_arguments)]
+fn chrome_bar(
     ui: &mut Ui,
     window: &Window,
     config: &Config,
     terminals: &BTreeMap<Session, Terminal>,
+    hints: &BTreeMap<String, String>,
     chrome: Chrome,
     opacity: f32,
-    active: Option<&Session>,
-    status: Option<&Status>,
-    pending_prefix: Option<KeyStroke>,
-) -> Option<Action> {
+) -> Option<ChromeIntent> {
     let id = egui::Id::unique(("terminal-toolbar", window.id));
     let position = config.appearance.toolbar;
     let vertical = matches!(position, Toolbar::Left | Toolbar::Right);
     let panel = match position {
-        Toolbar::Above => egui::Panel::top(id),
-        Toolbar::Below => egui::Panel::bottom(id),
-        Toolbar::Left => egui::Panel::left(id).exact_size(176.),
-        Toolbar::Right => egui::Panel::right(id).exact_size(176.),
+        Toolbar::Above => egui::Panel::top(id).exact_size(CHROME_HEIGHT),
+        Toolbar::Below => egui::Panel::bottom(id).exact_size(CHROME_HEIGHT),
+        Toolbar::Left => egui::Panel::left(id).exact_size(VERTICAL_CHROME_WIDTH),
+        Toolbar::Right => egui::Panel::right(id).exact_size(VERTICAL_CHROME_WIDTH),
     };
-    let mut action = None;
-    panel
+    let mut intent = None;
+    let panel_response = panel
         .resizable(false)
         .frame(
             Frame::new()
                 .fill(with_opacity(chrome.surface, opacity))
-                .stroke(Stroke::new(1.0_f32, chrome.edge))
-                .inner_margin(Margin::symmetric(10, 7)),
+                .inner_margin(if vertical {
+                    Margin::symmetric(6, 6)
+                } else {
+                    Margin::symmetric(6, 4)
+                }),
         )
         .show(ui, |ui| {
-            let caption = |ui: &mut Ui| {
-                let response = mark(ui, 24.);
-                if response.drag_started() && !config.window.decorations {
-                    ui.ctx().send_viewport_cmd(ViewportCommand::StartDrag);
-                }
-                ui.label(RichText::new("Teatime").strong());
-            };
-            let buttons = |ui: &mut Ui, action: &mut Option<Action>| {
-                if ui
-                    .add(egui::Button::selectable(window.sidebar_visible, "Sidebar"))
-                    .on_hover_text("Toggle host/session sidebar")
-                    .clicked()
-                {
-                    *action = Some(Action::SidebarToggle);
-                }
-                if ui
-                    .button("+ Tab")
-                    .on_hover_text("Open a local terminal tab")
-                    .clicked()
-                {
-                    *action = Some(Action::TabNew { host: None });
-                }
-                ui.menu_button("Sessions", |ui| {
-                    if ui.button("Attach local session").clicked() {
-                        *action = Some(Action::SessionsPick { host: None });
-                        ui.close();
-                    }
-                    for host in &config.remote_hosts {
-                        ui.menu_button(&host.label, |ui| {
-                            if ui.button("New remote shell").clicked() {
-                                *action = Some(Action::TabNew {
-                                    host: Some(host.host.clone()),
-                                });
-                                ui.close();
-                            }
-                            if ui.button("Split right (remote)").clicked() {
-                                *action = Some(Action::PaneSplit {
-                                    direction: SplitDirection::Right,
-                                    host: Some(host.host.clone()),
-                                });
-                                ui.close();
-                            }
-                            if ui.button("Attach remote session").clicked() {
-                                *action = Some(Action::SessionsPick {
-                                    host: Some(host.host.clone()),
-                                });
-                                ui.close();
-                            }
-                        });
-                    }
-                });
-                ui.menu_button("View", |ui| {
-                    for (label, command) in [
-                        ("New window", Action::WindowNew),
-                        (
-                            "Split right",
-                            Action::PaneSplit {
-                                direction: SplitDirection::Right,
-                                host: None,
-                            },
-                        ),
-                        (
-                            "Split down",
-                            Action::PaneSplit {
-                                direction: SplitDirection::Down,
-                                host: None,
-                            },
-                        ),
-                        ("Balance panes", Action::PaneBalance),
-                        ("Zoom pane", Action::PaneZoom),
-                        ("Go to pane…", Action::PaneGoTo { index: None }),
-                        ("Move pane to new tab", Action::PaneMoveToNewTab),
-                        ("Find…", Action::FindOpen),
-                        ("History", Action::PaneHistory),
-                        ("Reconnect", Action::PaneReconnect),
-                        ("Detach pane", Action::PaneClose { kill: false }),
-                        ("End session…", Action::PaneClose { kill: true }),
-                        ("Rename tab…", Action::TabRename { title: None }),
-                        ("Close tab", Action::TabClose),
-                        ("Reload config", Action::ConfigReload),
-                        ("Fullscreen", Action::WindowFullscreen),
-                        ("Close window", Action::WindowClose),
-                    ] {
-                        if ui.button(label).clicked() {
-                            *action = Some(command);
-                            ui.close();
-                        }
-                    }
-                });
-                if ui.button("Settings").clicked() {
-                    *action = Some(Action::SettingsOpen);
-                }
-            };
-            if vertical {
-                ui.horizontal(caption);
-                ui.add_space(8.);
-                ui.horizontal_wrapped(|ui| buttons(ui, &mut action));
-            } else {
-                ui.horizontal(|ui| {
-                    caption(ui);
-                    ui.separator();
-                    buttons(ui, &mut action);
-                    if let Some(prefix) = pending_prefix {
-                        ui.separator();
-                        ui.label(
-                            RichText::new(format!("PREFIX · {prefix}"))
-                                .small()
-                                .strong()
-                                .color(chrome.mint),
-                        );
-                    }
-                });
-            }
-            let tabs = |ui: &mut Ui, action: &mut Option<Action>| {
-                for (index, tab) in window.tabs.iter().enumerate() {
-                    let dynamic_title = if tab.title.is_none() {
-                        terminals
-                            .get(tab.root.first())
-                            .and_then(Terminal::title)
-                            .map(|osc| {
-                                let prefix = if tab.zoomed.is_some() { "[Z] " } else { "" };
-                                format!("{prefix}{osc}")
-                            })
+            let quiet_icon = |ui: &mut Ui, label: &str, active: bool, tip: &str| {
+                ui.add(
+                    egui::Button::new(RichText::new(label).size(13.0).color(if active {
+                        chrome.accent
                     } else {
-                        None
-                    };
-                    let title = dynamic_title.unwrap_or_else(|| tab.display_title(index));
-                    let response = ui
-                        .add(egui::Button::selectable(index == window.active, title))
-                        .on_hover_text(&tab.root.first().name);
-                    if response.clicked() || response.secondary_clicked() {
-                        *action = Some(Action::TabGoto { index: index + 1 });
+                        chrome.text_muted
+                    }))
+                    .fill(if active {
+                        chrome.accent_subtle
+                    } else {
+                        Color32::TRANSPARENT
+                    })
+                    .stroke(Stroke::NONE)
+                    .corner_radius(CornerRadius::same(RADIUS_SM))
+                    .min_size(vec2(24.0, 22.0)),
+                )
+                .on_hover_text(tip)
+            };
+
+            if vertical {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 3.0;
+                    if !config.window.decorations {
+                        let resp = mark(ui, chrome, 20.0);
+                        if resp.drag_started() {
+                            ui.ctx().send_viewport_cmd(ViewportCommand::StartDrag);
+                        }
                     }
-                    response.context_menu(|ui| {
-                        if ui.button("Rename tab…").clicked() {
-                            *action = Some(Action::TabRename { title: None });
-                            ui.close();
-                        }
-                        if ui.button("New tab").clicked() {
-                            *action = Some(Action::TabNew { host: None });
-                            ui.close();
-                        }
-                        if ui.button("Close tab").clicked() {
-                            *action = Some(Action::TabClose);
-                            ui.close();
+                    let sb_tip = hint_for(hints, &Action::SidebarToggle)
+                        .map(|h| format!("Toggle sidebar ({h})"))
+                        .unwrap_or_else(|| "Toggle sidebar".to_owned());
+                    if quiet_icon(ui, "◧", window.sidebar_visible, &sb_tip).clicked() {
+                        intent = Some(ChromeIntent::Action(Action::SidebarToggle));
+                    }
+                    let new_tip = hint_for(hints, &Action::TabNew { host: None })
+                        .map(|h| format!("New tab ({h})"))
+                        .unwrap_or_else(|| "New tab".to_owned());
+                    if quiet_icon(ui, "+", false, &new_tip).clicked() {
+                        intent = Some(ChromeIntent::Action(Action::TabNew { host: None }));
+                    }
+                    let mut menu_action = None;
+                    ui.menu_button(
+                        RichText::new("S▾").size(11.5).color(chrome.text_muted),
+                        |ui| sessions_menu_body(ui, config, chrome, &mut menu_action),
+                    );
+                    ui.menu_button(
+                        RichText::new("V▾").size(11.5).color(chrome.text_muted),
+                        |ui| view_menu_body(ui, hints, chrome, &mut menu_action),
+                    );
+                    if let Some(act) = menu_action {
+                        intent = Some(ChromeIntent::Action(act));
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let settings_tip = hint_for(hints, &Action::SettingsOpen)
+                            .map(|h| format!("Settings ({h})"))
+                            .unwrap_or_else(|| "Settings".to_owned());
+                        if quiet_icon(ui, "⚙", false, &settings_tip).clicked() {
+                            intent = Some(ChromeIntent::Action(Action::SettingsOpen));
                         }
                     });
-                }
-            };
-            if !window.tabs.is_empty() {
-                if vertical {
-                    ui.separator();
-                    egui::ScrollArea::vertical()
-                        .max_height(290.)
-                        .show(ui, |ui| tabs(ui, &mut action));
-                } else {
-                    egui::ScrollArea::horizontal()
-                        .max_height(33.)
+                });
+                ui.add_space(4.0);
+                let (sep, _) =
+                    ui.allocate_exact_size(vec2(ui.available_width(), 1.0), Sense::hover());
+                ui.painter()
+                    .hline(sep.x_range(), sep.center().y, chrome.hairline());
+                ui.add_space(4.0);
+                egui::ScrollArea::vertical()
+                    .id_salt(("vertical-tabs", window.id))
+                    .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = 2.0;
+                        for (index, tab) in window.tabs.iter().enumerate() {
+                            draw_tab_item(
+                                ui,
+                                index,
+                                tab,
+                                index == window.active,
+                                true,
+                                position,
+                                terminals,
+                                hints,
+                                chrome,
+                                &mut intent,
+                            );
+                        }
+                    });
+            } else {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    if !config.window.decorations {
+                        let resp = mark(ui, chrome, 20.0);
+                        if resp.drag_started() {
+                            ui.ctx().send_viewport_cmd(ViewportCommand::StartDrag);
+                        }
+                    }
+                    let sb_tip = hint_for(hints, &Action::SidebarToggle)
+                        .map(|h| format!("Toggle sidebar ({h})"))
+                        .unwrap_or_else(|| "Toggle sidebar".to_owned());
+                    if quiet_icon(ui, "◧", window.sidebar_visible, &sb_tip).clicked() {
+                        intent = Some(ChromeIntent::Action(Action::SidebarToggle));
+                    }
+
+                    // Reserve compact space on the right for Sessions / View / Settings triggers.
+                    let right_cluster_width = 166.0;
+                    let tabs_max_width = (ui.available_width() - right_cluster_width).max(90.0);
+                    ui.allocate_ui_with_layout(
+                        vec2(tabs_max_width, CHROME_HEIGHT - 8.0),
+                        Layout::left_to_right(Align::Center),
+                        |ui| {
+                            egui::ScrollArea::horizontal()
+                                .id_salt(("horizontal-tabs", window.id))
+                                .scroll_bar_visibility(
+                                    egui::scroll_area::ScrollBarVisibility::AlwaysHidden,
+                                )
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 3.0;
+                                        for (index, tab) in window.tabs.iter().enumerate() {
+                                            draw_tab_item(
+                                                ui,
+                                                index,
+                                                tab,
+                                                index == window.active,
+                                                false,
+                                                position,
+                                                terminals,
+                                                hints,
+                                                chrome,
+                                                &mut intent,
+                                            );
+                                        }
+                                        let new_tip =
+                                            hint_for(hints, &Action::TabNew { host: None })
+                                                .map(|h| format!("New tab ({h})"))
+                                                .unwrap_or_else(|| "New tab".to_owned());
+                                        if quiet_icon(ui, "+", false, &new_tip).clicked() {
+                                            intent = Some(ChromeIntent::Action(Action::TabNew {
+                                                host: None,
+                                            }));
+                                        }
+                                    });
+                                });
+                        },
+                    );
+
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 3.0;
+                        let settings_tip = hint_for(hints, &Action::SettingsOpen)
+                            .map(|h| format!("Settings ({h})"))
+                            .unwrap_or_else(|| "Settings".to_owned());
+                        if quiet_icon(ui, "⚙", false, &settings_tip).clicked() {
+                            intent = Some(ChromeIntent::Action(Action::SettingsOpen));
+                        }
+                        let mut menu_action = None;
+                        ui.menu_button(
+                            RichText::new("View").size(12.0).color(chrome.text_muted),
+                            |ui| view_menu_body(ui, hints, chrome, &mut menu_action),
+                        );
+                        ui.menu_button(
+                            RichText::new("Sessions")
+                                .size(12.0)
+                                .color(chrome.text_muted),
+                            |ui| sessions_menu_body(ui, config, chrome, &mut menu_action),
+                        );
+                        if let Some(act) = menu_action {
+                            intent = Some(ChromeIntent::Action(act));
+                        }
+                    });
+                });
+            }
+        });
+
+    let rect = panel_response.response.rect;
+    match position {
+        Toolbar::Above => draw_hairline_bottom(ui, rect, chrome.edge),
+        Toolbar::Below => draw_hairline_top(ui, rect, chrome.edge),
+        Toolbar::Left => draw_hairline_right(ui, rect, chrome.edge),
+        Toolbar::Right => draw_hairline_left(ui, rect, chrome.edge),
+    }
+    intent
+}
+
+/// Subtle unobtrusive corner menu shown only when `auto_hide_tab_bar` hides the docked chrome bar.
+fn hidden_chrome_trigger(
+    ctx: &egui::Context,
+    window_id: u64,
+    canvas: Rect,
+    config: &Config,
+    hints: &BTreeMap<String, String>,
+    chrome: Chrome,
+) -> Option<Action> {
+    let mut action = None;
+    let pos = pos2(
+        (canvas.right() - 36.0).max(canvas.left() + 6.0),
+        canvas.top() + 8.0,
+    );
+    egui::Area::new(egui::Id::unique(("hidden-chrome-trigger", window_id)))
+        .order(Order::Foreground)
+        .fixed_pos(pos)
+        .show(ctx, |ui| {
+            Frame::new()
+                .fill(chrome.surface_raised.gamma_multiply(0.82))
+                .stroke(Stroke::new(1.0, chrome.edge))
+                .corner_radius(CornerRadius::same(RADIUS_SM))
+                .inner_margin(Margin::symmetric(4, 2))
+                .show(ui, |ui| {
+                    ui.menu_button(
+                        RichText::new("⋯").size(13.0).color(chrome.text_muted),
+                        |ui| {
+                            let new_cmd = Action::TabNew { host: None };
+                            if menu_item(ui, chrome, "New tab", hint_for(hints, &new_cmd)) {
+                                action = Some(new_cmd);
+                                ui.close();
+                            }
+                            if menu_item(
+                                ui,
+                                chrome,
+                                "Toggle sidebar",
+                                hint_for(hints, &Action::SidebarToggle),
+                            ) {
+                                action = Some(Action::SidebarToggle);
+                                ui.close();
+                            }
+                            menu_divider(ui, chrome);
+                            ui.menu_button("Sessions", |ui| {
+                                sessions_menu_body(ui, config, chrome, &mut action);
+                            });
+                            ui.menu_button("View", |ui| {
+                                view_menu_body(ui, hints, chrome, &mut action);
+                            });
+                            menu_divider(ui, chrome);
+                            if menu_item(
+                                ui,
+                                chrome,
+                                "Settings…",
+                                hint_for(hints, &Action::SettingsOpen),
+                            ) {
+                                action = Some(Action::SettingsOpen);
+                                ui.close();
+                            }
+                        },
+                    );
+                });
+        });
+    action
+}
+
+/// Floating prefix chord & connection/exit pills anchored cleanly over the terminal
+/// without shifting layout or resizing the PTY grid.
+#[allow(clippy::too_many_arguments)]
+fn floating_status_pills(
+    ctx: &egui::Context,
+    window_id: u64,
+    canvas: Rect,
+    chrome: Chrome,
+    pending_prefix: Option<KeyStroke>,
+    status: Option<&Status>,
+    active: Option<&Session>,
+    notify_on_exit: bool,
+) -> Option<Action> {
+    let status_info = status.and_then(|s| match s {
+        Status::Attached | Status::Reconnecting => None,
+        Status::Connecting => Some(("Connecting…".to_owned(), chrome.status_warn, false)),
+        Status::Exited(code) if notify_on_exit => {
+            Some((format!("Shell exited ({code})"), chrome.text_muted, true))
+        }
+        Status::Exited(_) => None,
+        Status::Failed(err) => Some((err.clone(), chrome.status_danger, true)),
+    });
+    if pending_prefix.is_none() && status_info.is_none() {
+        return None;
+    }
+    let mut action = None;
+    let anchor = pos2(
+        canvas.left() + 12.0,
+        (canvas.bottom() - 40.0).max(canvas.top() + 8.0),
+    );
+    egui::Area::new(egui::Id::unique(("floating-pills", window_id)))
+        .order(Order::Foreground)
+        .fixed_pos(anchor)
+        .show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                if let Some(prefix) = pending_prefix {
+                    Frame::new()
+                        .fill(chrome.surface_raised)
+                        .stroke(Stroke::new(1.0, chrome.accent))
+                        .corner_radius(CornerRadius::same(RADIUS_MD))
+                        .inner_margin(Margin::symmetric(10, 5))
                         .show(ui, |ui| {
-                            ui.horizontal(|ui| tabs(ui, &mut action));
+                            ui.horizontal(|ui| {
+                                status_dot(ui, chrome.accent, 6.0);
+                                ui.label(
+                                    RichText::new(format!("PREFIX · {prefix}"))
+                                        .monospace()
+                                        .size(11.5)
+                                        .strong()
+                                        .color(chrome.text),
+                                );
+                            });
                         });
                 }
-            }
-            if let Some(status) = status {
-                let info = match status {
-                    Status::Attached => None,
-                    Status::Connecting => Some("Connecting…".to_string()),
-                    Status::Reconnecting => Some("Reconnecting…".to_string()),
-                    Status::Exited(status) if config.terminal.notify_on_exit => {
-                        Some(format!("Shell exited with status {status}"))
-                    }
-                    Status::Exited(_) => None,
-                    Status::Failed(error) => Some(error.clone()),
-                };
-                if let Some(info) = info {
-                    ui.label(RichText::new(info).small().color(chrome.mint))
-                        .on_hover_text(active.map_or("", |session| session.name.as_str()));
+                if let Some((text, dot, can_reconnect)) = status_info {
+                    Frame::new()
+                        .fill(chrome.surface_raised)
+                        .stroke(Stroke::new(1.0, chrome.edge_strong))
+                        .corner_radius(CornerRadius::same(RADIUS_MD))
+                        .inner_margin(Margin::symmetric(10, 5))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                status_dot(ui, dot, 6.5);
+                                ui.label(RichText::new(text).size(12.0).color(chrome.text))
+                                    .on_hover_text(
+                                        active.map_or("", |session| session.name.as_str()),
+                                    );
+                                if can_reconnect
+                                    && ui
+                                        .add(
+                                            egui::Button::new(
+                                                RichText::new("Reconnect")
+                                                    .size(11.5)
+                                                    .color(chrome.accent),
+                                            )
+                                            .fill(chrome.accent_subtle)
+                                            .stroke(Stroke::NONE)
+                                            .corner_radius(CornerRadius::same(RADIUS_SM))
+                                            .min_size(vec2(68.0, 20.0)),
+                                        )
+                                        .clicked()
+                                {
+                                    action = Some(Action::PaneReconnect);
+                                }
+                            });
+                        });
                 }
-            }
+            });
         });
     action
 }
@@ -2280,25 +3025,40 @@ fn sidebar(
     active: Option<&Session>,
 ) -> Option<SidebarIntent> {
     let mut intent = None;
-    egui::Panel::left(egui::Id::unique(("host-sidebar", window.id)))
-        .exact_size(204.)
+    let panel = egui::Panel::left(egui::Id::unique(("host-sidebar", window.id)))
+        .exact_size(SIDEBAR_WIDTH)
         .resizable(false)
         .frame(
             Frame::new()
                 .fill(with_opacity(chrome.surface, opacity))
-                .stroke(Stroke::new(1.0_f32, chrome.edge))
                 .inner_margin(Margin::symmetric(10, 10)),
         )
         .show(ui, |ui| {
             ui.horizontal(|ui| {
-                ui.label(RichText::new("Hosts & Terminals").strong());
+                ui.label(
+                    RichText::new("Workspace")
+                        .size(13.0)
+                        .strong()
+                        .color(chrome.text),
+                );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if ui.small_button("×").on_hover_text("Hide sidebar").clicked() {
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new("×").size(14.0).color(chrome.text_muted),
+                            )
+                            .fill(Color32::TRANSPARENT)
+                            .stroke(Stroke::NONE)
+                            .min_size(vec2(22.0, 22.0)),
+                        )
+                        .on_hover_text("Hide sidebar")
+                        .clicked()
+                    {
                         intent = Some(SidebarIntent::Action(Action::SidebarToggle));
                     }
                 });
             });
-            ui.separator();
+            ui.add_space(6.0);
 
             // Collect all open sessions per host across tabs of this window.
             let mut local_entries: Vec<(usize, Session)> = Vec::new();
@@ -2317,30 +3077,45 @@ fn sidebar(
                 }
             }
 
+            let action_icon = |ui: &mut Ui, icon: &str, tip: &str| {
+                ui.add(
+                    egui::Button::new(RichText::new(icon).size(12.0).color(chrome.text_muted))
+                        .fill(Color32::TRANSPARENT)
+                        .stroke(Stroke::NONE)
+                        .corner_radius(CornerRadius::same(RADIUS_SM))
+                        .min_size(vec2(20.0, 20.0)),
+                )
+                .on_hover_text(tip)
+                .clicked()
+            };
+
             egui::ScrollArea::vertical().show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 3.0;
                 // Local host group
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("Local").strong().color(chrome.mint));
+                    ui.label(
+                        RichText::new("LOCAL")
+                            .size(10.5)
+                            .strong()
+                            .color(chrome.text_faint),
+                    );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui
-                            .small_button("+")
-                            .on_hover_text("New local tab")
-                            .clicked()
-                        {
+                        ui.spacing_mut().item_spacing.x = 2.0;
+                        if action_icon(ui, "+", "New local tab") {
                             intent = Some(SidebarIntent::Action(Action::TabNew { host: None }));
                         }
-                        if ui
-                            .small_button("Attach")
-                            .on_hover_text("Attach existing local session")
-                            .clicked()
-                        {
+                        if action_icon(ui, "↗", "Attach existing local session") {
                             intent =
                                 Some(SidebarIntent::Action(Action::SessionsPick { host: None }));
                         }
                     });
                 });
                 if local_entries.is_empty() {
-                    ui.small("No open local panes");
+                    ui.label(
+                        RichText::new("No open local panes")
+                            .size(12.0)
+                            .color(chrome.text_faint),
+                    );
                 } else {
                     for (tab_idx, session) in &local_entries {
                         sidebar_entry(
@@ -2349,12 +3124,13 @@ fn sidebar(
                             session,
                             active == Some(session),
                             terminals.get(session).map(Terminal::status),
+                            chrome,
                             &mut intent,
                         );
                     }
                 }
 
-                // Remote hosts (configured + any ad-hoc open SSH host)
+                // Remote hosts (configured + any ad-hoc open SSH/Tailscale host)
                 let mut all_hosts: Vec<(String, String)> = config
                     .remote_hosts
                     .iter()
@@ -2368,39 +3144,34 @@ fn sidebar(
                 }
 
                 if !all_hosts.is_empty() {
-                    ui.add_space(10.);
-                    ui.separator();
+                    ui.add_space(12.0);
+                    ui.label(
+                        RichText::new("REMOTE HOSTS")
+                            .size(10.5)
+                            .strong()
+                            .color(chrome.text_faint),
+                    );
+                    ui.add_space(2.0);
                 }
                 for (label, host) in all_hosts {
-                    ui.add_space(6.);
+                    ui.add_space(4.0);
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new(&label).strong().color(chrome.mint))
+                        ui.label(RichText::new(&label).size(12.5).strong().color(chrome.text))
                             .on_hover_text(&host);
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if ui
-                                .small_button("+")
-                                .on_hover_text(format!("New shell on {label}"))
-                                .clicked()
-                            {
+                            ui.spacing_mut().item_spacing.x = 2.0;
+                            if action_icon(ui, "+", &format!("New shell on {label}")) {
                                 intent = Some(SidebarIntent::Action(Action::TabNew {
                                     host: Some(host.clone()),
                                 }));
                             }
-                            if ui
-                                .small_button("⬌")
-                                .on_hover_text(format!("Split active pane with {label}"))
-                                .clicked()
-                            {
+                            if action_icon(ui, "⬌", &format!("Split active pane with {label}")) {
                                 intent = Some(SidebarIntent::Action(Action::PaneSplit {
                                     direction: SplitDirection::Right,
                                     host: Some(host.clone()),
                                 }));
                             }
-                            if ui
-                                .small_button("Attach")
-                                .on_hover_text(format!("Attach session on {label}"))
-                                .clicked()
-                            {
+                            if action_icon(ui, "↗", &format!("Attach session on {label}")) {
                                 intent = Some(SidebarIntent::Action(Action::SessionsPick {
                                     host: Some(host.clone()),
                                 }));
@@ -2415,15 +3186,21 @@ fn sidebar(
                                 session,
                                 active == Some(session),
                                 terminals.get(session).map(Terminal::status),
+                                chrome,
                                 &mut intent,
                             );
                         }
                     } else {
-                        ui.small("No open panes");
+                        ui.label(
+                            RichText::new("No open panes")
+                                .size(11.5)
+                                .color(chrome.text_faint),
+                        );
                     }
                 }
             });
         });
+    draw_hairline_right(ui, panel.response.rect, chrome.edge);
     intent
 }
 
@@ -2433,13 +3210,14 @@ fn sidebar_entry(
     session: &Session,
     is_active: bool,
     status: Option<Status>,
+    chrome: Chrome,
     intent: &mut Option<SidebarIntent>,
 ) {
-    let indicator = match status {
-        Some(Status::Attached) => "●",
-        Some(Status::Connecting | Status::Reconnecting) => "○",
-        Some(Status::Exited(_)) => "■",
-        Some(Status::Failed(_)) | None => "!",
+    let dot_color = match status {
+        Some(Status::Attached) => chrome.status_ok,
+        Some(Status::Connecting | Status::Reconnecting) => chrome.status_warn,
+        Some(Status::Exited(_)) => chrome.text_faint,
+        Some(Status::Failed(_)) | None => chrome.status_danger,
     };
     let short = if session.name.starts_with("shell-") {
         format!(
@@ -2450,12 +3228,41 @@ fn sidebar_entry(
     } else {
         format!("Tab {} · {}", tab_idx + 1, session.name)
     };
-    if ui
-        .add(
-            egui::Button::selectable(is_active, format!("{indicator} {short}"))
-                .min_size(egui::vec2(ui.available_width(), 24.)),
-        )
+    let desired = vec2(ui.available_width(), 26.0);
+    let (rect, response) = ui.allocate_exact_size(desired, Sense::click());
+    if is_active {
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(RADIUS_SM), chrome.surface_raised);
+        ui.painter().vline(
+            rect.left() + 1.0,
+            (rect.top() + 5.0)..=(rect.bottom() - 5.0),
+            Stroke::new(2.0, chrome.accent),
+        );
+    } else if response.hovered() {
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(RADIUS_SM), chrome.surface_hover);
+    }
+    ui.painter()
+        .circle_filled(pos2(rect.left() + 11.0, rect.center().y), 3.0, dot_color);
+    let text_color = if is_active {
+        chrome.text
+    } else {
+        chrome.text_muted
+    };
+    let text_clip = Rect::from_min_max(
+        pos2(rect.left() + 20.0, rect.top()),
+        pos2(rect.right() - 6.0, rect.bottom()),
+    );
+    ui.painter().with_clip_rect(text_clip).text(
+        pos2(rect.left() + 20.0, rect.center().y),
+        Align2::LEFT_CENTER,
+        short,
+        FontId::proportional(12.5),
+        text_color,
+    );
+    if response
         .on_hover_text(&session.name)
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
         .clicked()
     {
         *intent = Some(SidebarIntent::Focus(tab_idx, session.clone()));
@@ -2470,12 +3277,15 @@ struct PaneView<'a> {
     focused: Option<Session>,
     context_action: Option<Action>,
     terminals: &'a mut BTreeMap<Session, Terminal>,
+    shortcut_hints: &'a BTreeMap<String, String>,
     chrome: Chrome,
     accept_input: bool,
+    find_open: bool,
     pane_numbers: &'a BTreeMap<Session, usize>,
     search: Option<(&'a [SearchMatch], usize)>,
     search_total_scrollback: Option<u32>,
     zoomed: bool,
+    is_split: bool,
 }
 
 impl PaneView<'_> {
@@ -2487,9 +3297,11 @@ impl PaneView<'_> {
                     let style = Presentation {
                         config: self.config,
                         theme: self.theme,
+                        chrome: self.chrome,
                         opacity: self.opacity,
                         active: is_active,
                         accept_input: self.accept_input,
+                        find_open: self.find_open && is_active,
                         pane_number: self.pane_numbers.get(session).copied(),
                         search: if is_active { self.search } else { None },
                         search_total_scrollback: if is_active {
@@ -2517,38 +3329,55 @@ impl PaneView<'_> {
                         self.focused = Some(session.clone());
                     }
                     if !tracking || shift {
+                        let chrome = self.chrome;
+                        let hints = self.shortcut_hints;
+                        let zoomed = self.zoomed;
+                        let remotes = &self.config.remote_hosts;
                         response.context_menu(|ui| {
-                            if ui.button("Copy").clicked() {
+                            if menu_item(
+                                ui,
+                                chrome,
+                                "Copy",
+                                hint_for(hints, &Action::ClipboardCopy),
+                            ) {
                                 self.context_action = Some(Action::ClipboardCopy);
                                 ui.close();
                             }
-                            if ui.button("Paste").clicked() {
+                            if menu_item(
+                                ui,
+                                chrome,
+                                "Paste",
+                                hint_for(hints, &Action::ClipboardPaste),
+                            ) {
                                 self.context_action = Some(Action::ClipboardPaste);
                                 ui.close();
                             }
-                            if ui.button("Find…").clicked() {
+                            if menu_item(ui, chrome, "Find…", hint_for(hints, &Action::FindOpen))
+                            {
                                 self.context_action = Some(Action::FindOpen);
                                 ui.close();
                             }
-                            ui.separator();
-                            if ui.button("Split right").clicked() {
-                                self.context_action = Some(Action::PaneSplit {
-                                    direction: SplitDirection::Right,
-                                    host: None,
-                                });
+                            menu_divider(ui, chrome);
+                            let split_right = Action::PaneSplit {
+                                direction: SplitDirection::Right,
+                                host: None,
+                            };
+                            if menu_item(ui, chrome, "Split right", hint_for(hints, &split_right)) {
+                                self.context_action = Some(split_right);
                                 ui.close();
                             }
-                            if ui.button("Split down").clicked() {
-                                self.context_action = Some(Action::PaneSplit {
-                                    direction: SplitDirection::Down,
-                                    host: None,
-                                });
+                            let split_down = Action::PaneSplit {
+                                direction: SplitDirection::Down,
+                                host: None,
+                            };
+                            if menu_item(ui, chrome, "Split down", hint_for(hints, &split_down)) {
+                                self.context_action = Some(split_down);
                                 ui.close();
                             }
-                            if !self.config.remote_hosts.is_empty() {
+                            if !remotes.is_empty() {
                                 ui.menu_button("Split with remote", |ui| {
-                                    for remote in &self.config.remote_hosts {
-                                        if ui.button(&remote.label).clicked() {
+                                    for remote in remotes {
+                                        if menu_item(ui, chrome, &remote.label, None) {
                                             self.context_action = Some(Action::PaneSplit {
                                                 direction: SplitDirection::Right,
                                                 host: Some(remote.host.clone()),
@@ -2558,49 +3387,80 @@ impl PaneView<'_> {
                                     }
                                 });
                             }
-                            ui.separator();
-                            let zoom_label = if self.zoomed {
-                                "Unzoom pane"
-                            } else {
-                                "Zoom pane"
-                            };
-                            if ui.button(zoom_label).clicked() {
+                            menu_divider(ui, chrome);
+                            let zoom_label = if zoomed { "Unzoom pane" } else { "Zoom pane" };
+                            if menu_item(ui, chrome, zoom_label, hint_for(hints, &Action::PaneZoom))
+                            {
                                 self.context_action = Some(Action::PaneZoom);
                                 ui.close();
                             }
-                            if ui.button("Balance panes").clicked() {
+                            if menu_item(
+                                ui,
+                                chrome,
+                                "Balance panes",
+                                hint_for(hints, &Action::PaneBalance),
+                            ) {
                                 self.context_action = Some(Action::PaneBalance);
                                 ui.close();
                             }
-                            if ui.button("Move to new tab").clicked() {
+                            if menu_item(
+                                ui,
+                                chrome,
+                                "Move to new tab",
+                                hint_for(hints, &Action::PaneMoveToNewTab),
+                            ) {
                                 self.context_action = Some(Action::PaneMoveToNewTab);
                                 ui.close();
                             }
-                            ui.separator();
-                            if ui.button("History").clicked() {
+                            menu_divider(ui, chrome);
+                            if menu_item(
+                                ui,
+                                chrome,
+                                "History",
+                                hint_for(hints, &Action::PaneHistory),
+                            ) {
                                 self.context_action = Some(Action::PaneHistory);
                                 ui.close();
                             }
-                            if ui.button("Reconnect").clicked() {
+                            if menu_item(
+                                ui,
+                                chrome,
+                                "Reconnect",
+                                hint_for(hints, &Action::PaneReconnect),
+                            ) {
                                 self.context_action = Some(Action::PaneReconnect);
                                 ui.close();
                             }
-                            if ui.button("Detach pane").clicked() {
-                                self.context_action = Some(Action::PaneClose { kill: false });
+                            let detach_cmd = Action::PaneClose { kill: false };
+                            if menu_item(ui, chrome, "Detach pane", hint_for(hints, &detach_cmd)) {
+                                self.context_action = Some(detach_cmd);
                                 ui.close();
                             }
-                            if ui.button("End session…").clicked() {
-                                self.context_action = Some(Action::PaneClose { kill: true });
+                            menu_divider(ui, chrome);
+                            let end_cmd = Action::PaneClose { kill: true };
+                            if menu_item_destructive(
+                                ui,
+                                chrome,
+                                "End session…",
+                                hint_for(hints, &end_cmd),
+                            ) {
+                                self.context_action = Some(end_cmd);
                                 ui.close();
                             }
                         });
                     }
-                    if is_active {
+                    // Subtle active-pane focus indicator only when multiple panes are visible.
+                    if self.is_split && is_active {
+                        ui.painter().hline(
+                            region.x_range(),
+                            region.top() + 1.0,
+                            Stroke::new(2.0, self.chrome.accent),
+                        );
                         ui.painter().rect_stroke(
                             region,
-                            5,
-                            Stroke::new(1.0_f32, self.chrome.mint),
-                            egui::StrokeKind::Inside,
+                            0,
+                            Stroke::new(1.0, self.chrome.accent.gamma_multiply(0.35)),
+                            StrokeKind::Inside,
                         );
                     }
                 }
@@ -2611,31 +3471,51 @@ impl PaneView<'_> {
                 first,
                 second,
             } => {
-                const GAP: f32 = 7.;
+                // Crisp 1px hairline visual divider with a comfortable 6px drag hit target.
+                const VISUAL_GAP: f32 = 1.0;
+                const HIT_WIDTH: f32 = 6.0;
                 let (mut front, mut back) = (region, region);
-                let gap = match axis {
+                let (divider_rect, hit_rect) = match axis {
                     Axis::Horizontal => {
-                        let boundary = region.left() + region.width() * *share;
-                        front.max.x = boundary - GAP / 2.;
-                        back.min.x = boundary + GAP / 2.;
-                        Rect::from_min_max(
-                            pos2(front.right(), region.top()),
-                            pos2(back.left(), region.bottom()),
+                        let boundary = (region.left() + region.width() * *share).round();
+                        front.max.x = boundary;
+                        back.min.x = boundary + VISUAL_GAP;
+                        (
+                            Rect::from_min_max(
+                                pos2(boundary, region.top()),
+                                pos2(boundary + VISUAL_GAP, region.bottom()),
+                            ),
+                            Rect::from_min_max(
+                                pos2(boundary - HIT_WIDTH * 0.5, region.top()),
+                                pos2(boundary + HIT_WIDTH * 0.5, region.bottom()),
+                            ),
                         )
                     }
                     Axis::Vertical => {
-                        let boundary = region.top() + region.height() * *share;
-                        front.max.y = boundary - GAP / 2.;
-                        back.min.y = boundary + GAP / 2.;
-                        Rect::from_min_max(
-                            pos2(region.left(), front.bottom()),
-                            pos2(region.right(), back.top()),
+                        let boundary = (region.top() + region.height() * *share).round();
+                        front.max.y = boundary;
+                        back.min.y = boundary + VISUAL_GAP;
+                        (
+                            Rect::from_min_max(
+                                pos2(region.left(), boundary),
+                                pos2(region.right(), boundary + VISUAL_GAP),
+                            ),
+                            Rect::from_min_max(
+                                pos2(region.left(), boundary - HIT_WIDTH * 0.5),
+                                pos2(region.right(), boundary + HIT_WIDTH * 0.5),
+                            ),
                         )
                     }
                 };
+                if front.is_positive() {
+                    self.show(ui, first, front);
+                }
+                if back.is_positive() {
+                    self.show(ui, second, back);
+                }
                 let response = ui
                     .interact(
-                        gap,
+                        hit_rect,
                         ui.scope_id().with((
                             "split",
                             first.first().name.as_str(),
@@ -2647,21 +3527,64 @@ impl PaneView<'_> {
                         Axis::Horizontal => egui::CursorIcon::ResizeHorizontal,
                         Axis::Vertical => egui::CursorIcon::ResizeVertical,
                     });
+                let divider_color = if response.dragged() || response.hovered() {
+                    self.chrome.accent
+                } else {
+                    self.chrome.edge
+                };
+                ui.painter().rect_filled(divider_rect, 0, divider_color);
                 if response.dragged() {
                     let delta = ui.input(|input| input.pointer.delta());
                     let proportion = match axis {
-                        Axis::Horizontal => delta.x / region.width().max(1.),
-                        Axis::Vertical => delta.y / region.height().max(1.),
+                        Axis::Horizontal => delta.x / region.width().max(1.0),
+                        Axis::Vertical => delta.y / region.height().max(1.0),
                     };
                     *share = (*share + proportion).clamp(0.15, 0.85);
                 }
-                if front.is_positive() {
-                    self.show(ui, first, front);
-                }
-                if back.is_positive() {
-                    self.show(ui, second, back);
-                }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn auto_hide_tab_bar_only_hides_single_tab_without_sidebar() {
+        let mut config = Config::default();
+        let mut win = Window::new(0);
+        win.add(new_session(None, 1));
+
+        // Default: always visible.
+        assert!(should_show_chrome(&win, &config));
+
+        // Auto-hide enabled with 1 tab and closed sidebar -> hidden for maximum viewport.
+        config.appearance.auto_hide_tab_bar = true;
+        assert!(!should_show_chrome(&win, &config));
+
+        // Opening sidebar reveals chrome bar.
+        win.sidebar_visible = true;
+        assert!(should_show_chrome(&win, &config));
+
+        // Closing sidebar and adding a 2nd tab reveals chrome bar.
+        win.sidebar_visible = false;
+        win.add(new_session(None, 2));
+        assert!(should_show_chrome(&win, &config));
+    }
+
+    #[test]
+    fn shortcut_hints_resolve_active_bindings() {
+        let config = Config::default();
+        let hints = build_shortcut_hints(&config);
+        assert_eq!(
+            hint_for(&hints, &Action::ClipboardCopy),
+            Some("Ctrl+Shift+C")
+        );
+        assert_eq!(hint_for(&hints, &Action::FindOpen), Some("Ctrl+Shift+F"));
+        assert_eq!(
+            hint_for(&hints, &Action::SidebarToggle),
+            Some("Ctrl+Shift+B")
+        );
     }
 }

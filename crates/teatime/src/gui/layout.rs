@@ -473,7 +473,7 @@ impl Window {
             geometry: Geometry::default(),
             active: 0,
             tabs: Vec::new(),
-            sidebar_visible: true,
+            sidebar_visible: false,
         }
     }
 
