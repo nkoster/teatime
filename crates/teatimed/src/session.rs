@@ -10,7 +10,7 @@ use std::{
     time::Duration,
 };
 
-use teatime_protocol::{ErrorCode, Message, Size};
+use teatime_protocol::{ErrorCode, HyperlinkSpan, Message, Size};
 use tokio::{
     sync::{mpsc, oneshot, watch},
     time::{Instant, sleep_until},
@@ -19,7 +19,7 @@ use tokio::{
 use crate::{
     Fault,
     pty::{Pty, status_code},
-    terminal::Terminal,
+    terminal::{SearchOutcome, Terminal},
 };
 
 const MAX_PENDING_INPUT: usize = 32 * 1024;
@@ -32,6 +32,7 @@ pub enum Command {
         id: u64,
         size: Size,
         shared: bool,
+        meta: bool,
         events: mpsc::Sender<Message>,
         done: oneshot::Sender<Result<(), Fault>>,
         lagging: oneshot::Sender<()>,
@@ -41,6 +42,17 @@ pub enum Command {
     Detach(u64, oneshot::Sender<()>),
     Disconnected(u64),
     History(u16, oneshot::Sender<String>),
+    Scrollback {
+        offset: u32,
+        limit: u16,
+        reply: oneshot::Sender<(u32, u32, Vec<String>)>,
+    },
+    Search {
+        query: String,
+        flags: u8,
+        max_matches: u16,
+        reply: oneshot::Sender<Result<SearchOutcome, Fault>>,
+    },
 }
 
 struct Attachment {
@@ -48,6 +60,7 @@ struct Attachment {
     seq: u64,
     size: Size,
     shared: bool,
+    meta: bool,
     events: mpsc::Sender<Message>,
     lagging: oneshot::Sender<()>,
 }
@@ -137,6 +150,14 @@ impl Session {
             .events
             .try_send(first)
             .map_err(|_| Fault::new(ErrorCode::System, "attachment closed"))?;
+        if client.meta {
+            let (title, hyperlinks) = self.terminal.meta();
+            if !title.is_empty() || !hyperlinks.is_empty() {
+                let _ = client
+                    .events
+                    .try_send(Message::TerminalMeta { title, hyperlinks });
+            }
+        }
         self.attachments.push(client);
         self.sync_count();
         Ok(())
@@ -228,7 +249,22 @@ impl Session {
         })?;
         self.terminal.resize(size);
         self.size = size;
+        if let Some((title, hyperlinks)) = self.terminal.take_meta_if_dirty() {
+            self.broadcast_meta(title, hyperlinks);
+        }
         Ok(true)
+    }
+
+    fn broadcast_meta(&mut self, title: String, hyperlinks: Vec<HyperlinkSpan>) {
+        self.prune_closed();
+        for client in &self.attachments {
+            if client.meta {
+                let _ = client.events.try_send(Message::TerminalMeta {
+                    title: title.clone(),
+                    hyperlinks: hyperlinks.clone(),
+                });
+            }
+        }
     }
 
     fn output(&mut self, bytes: &[u8]) -> bool {
@@ -239,6 +275,9 @@ impl Session {
         } else {
             false
         };
+        if let Some((title, hyperlinks)) = self.terminal.take_meta_if_dirty() {
+            self.broadcast_meta(title, hyperlinks);
+        }
         let replies = self.terminal.replies();
         if self.input.len() + replies.len() <= MAX_PENDING_INPUT {
             self.input.extend(replies.bytes());
@@ -289,9 +328,10 @@ pub async fn run(
     mut shutdown: watch::Receiver<bool>,
     mut stop: watch::Receiver<()>,
     attachment_count: Arc<AtomicU16>,
+    scrollback_lines: usize,
 ) -> io::Result<ExitStatus> {
     let mut session = Session {
-        terminal: Terminal::new(Size::DEFAULT),
+        terminal: Terminal::with_scrollback(Size::DEFAULT, scrollback_lines),
         size: Size::DEFAULT,
         attachments: Vec::new(),
         attachment_count,
@@ -341,7 +381,7 @@ pub async fn run(
                 }
             }
             command = commands.recv() => match command {
-                Some(Command::Attach { id, size, shared, events, done, lagging }) => {
+                Some(Command::Attach { id, size, shared, meta, events, done, lagging }) => {
                     if !done.is_closed() {
                         let result = if closing.is_some() {
                             Err(Fault::new(ErrorCode::System, "PTY is closing"))
@@ -353,6 +393,7 @@ pub async fn run(
                                     seq: 0,
                                     size,
                                     shared,
+                                    meta,
                                     events,
                                     lagging,
                                 },
@@ -386,6 +427,25 @@ pub async fn run(
                 Some(Command::History(lines, reply)) => {
                     if !reply.is_closed() {
                         let _ = reply.send(session.terminal.history(lines));
+                    }
+                }
+                Some(Command::Scrollback { offset, limit, reply }) => {
+                    if !reply.is_closed() {
+                        let _ = reply.send(session.terminal.scrollback_slice(offset, limit));
+                    }
+                }
+                Some(Command::Search {
+                    query,
+                    flags,
+                    max_matches,
+                    reply,
+                }) => {
+                    if !reply.is_closed() {
+                        let result = session
+                            .terminal
+                            .search(&query, flags, max_matches)
+                            .map_err(|detail| Fault::new(ErrorCode::Invalid, detail));
+                        let _ = reply.send(result);
                     }
                 }
                 None => break Ok(None),
