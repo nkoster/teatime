@@ -21,8 +21,9 @@ use std::{
 };
 
 use teatime_protocol::{
-    ANSI_DISPLAY, ErrorCode, LayoutNode, MAX_INPUT, MULTI_ATTACH, MULTIPLEX, Message, Name,
-    SessionLayout, Size, SplitAxis, VERSION, invalid,
+    ANSI_DISPLAY, ErrorCode, HISTORY, LayoutNode, MAX_HISTORY, MAX_INPUT, MULTI_ATTACH, MULTIPLEX,
+    Message, Name, PaneTarget, SCROLLBACK, SEARCH_CASE_SENSITIVE, SEARCH_REGEX, SessionLayout,
+    Size, SplitAxis, VERSION, invalid,
 };
 use teatime_unix::default_socket;
 use tokio::{
@@ -154,7 +155,7 @@ fn load_paths_and_config(
 }
 
 fn dispatch_cli(options: GlobalOptions, command: Command) -> io::Result<u8> {
-    let is_daemon = matches!(command, Command::Server(ServerCommand::Run));
+    let is_daemon = matches!(command, Command::Server(ServerCommand::Run { .. }));
     init_tracing(options.verbose, is_daemon);
     let (paths, config) = load_paths_and_config(&options, &command)?;
 
@@ -198,15 +199,25 @@ async fn run_server_command(
 ) -> io::Result<u8> {
     let target = Target::resolve(options.server.as_ref(), config)?;
     match command {
-        ServerCommand::Run => {
+        ServerCommand::Run { scrollback } => {
             let path = require_local_target(&target, "server run")?;
-            teatimed::serve(path).await.map(|()| 0)
+            let scrollback_lines = scrollback.unwrap_or(config.terminal.scrollback_lines);
+            teatimed::serve_with_config(path, teatimed::ServerConfig { scrollback_lines })
+                .await
+                .map(|()| 0)
         }
-        ServerCommand::Start => {
+        ServerCommand::Start { scrollback } => {
             let path = require_local_target(&target, "server start")?;
             let paths = paths.ok_or_else(|| io::Error::other("could not resolve XDG paths"))?;
-            let outcome =
-                client::start_local_with_timeout(path, &paths.state, true, options.timeout).await?;
+            let scrollback_lines = scrollback.unwrap_or(config.terminal.scrollback_lines);
+            let outcome = client::start_local_configured(
+                path,
+                &paths.state,
+                true,
+                options.timeout,
+                Some(scrollback_lines),
+            )
+            .await?;
             let state = match outcome {
                 StartOutcome::Started => "started",
                 StartOutcome::AlreadyRunning => "already_running",
@@ -436,6 +447,157 @@ async fn run_session_command(
                 Message::Ok => Ok(0),
                 _ => Err(invalid("unexpected daemon response")),
             }
+        }
+        Command::History {
+            target: pane_target,
+            offset,
+            lines,
+            ansi,
+        } => {
+            let target = Target::resolve(options.server.as_ref(), config)?;
+            let mut client = Client::connect_auto_negotiated(
+                &target,
+                ANSI_DISPLAY,
+                SCROLLBACK | HISTORY,
+                options.timeout,
+                state_dir,
+                auto_start,
+            )
+            .await?;
+            let (total_lines, actual_offset, rows) = if client.supports(SCROLLBACK) {
+                client
+                    .send(Message::ScrollbackQuery {
+                        target: pane_target,
+                        offset,
+                        limit: lines,
+                    })
+                    .await?;
+                match client.receive().await? {
+                    Message::ScrollbackSlice {
+                        total_lines,
+                        offset,
+                        rows,
+                    } => {
+                        let rows = if ansi {
+                            rows
+                        } else {
+                            rows.into_iter().map(|r| strip_sgr(&r)).collect()
+                        };
+                        (total_lines, offset, rows)
+                    }
+                    _ => return Err(invalid("unexpected scrollback response")),
+                }
+            } else if client.supports(HISTORY)
+                && offset == 0
+                && !ansi
+                && lines <= MAX_HISTORY
+                && let PaneTarget::Session(name) = pane_target
+            {
+                client.send(Message::History { name, lines }).await?;
+                match client.receive().await? {
+                    Message::HistoryText(text) => {
+                        let rows: Vec<String> = text.lines().map(ToOwned::to_owned).collect();
+                        let total = u32::try_from(rows.len()).unwrap_or(u32::MAX);
+                        (total, 0, rows)
+                    }
+                    _ => return Err(invalid("unexpected history response")),
+                }
+            } else {
+                return Err(invalid(
+                    "daemon does not support deep scrollback queries (capability bit 5)",
+                ));
+            };
+            if options.json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "total_lines": total_lines,
+                        "offset": actual_offset,
+                        "rows": rows,
+                    }))?
+                );
+            } else {
+                let mut out = io::stdout().lock();
+                for row in rows {
+                    writeln!(out, "{row}")?;
+                }
+            }
+            Ok(0)
+        }
+        Command::Search {
+            target: pane_target,
+            query,
+            case_sensitive,
+            regex,
+            max_matches,
+        } => {
+            let target = Target::resolve(options.server.as_ref(), config)?;
+            let mut client = Client::connect_auto(
+                &target,
+                ANSI_DISPLAY | SCROLLBACK,
+                options.timeout,
+                state_dir,
+                auto_start,
+            )
+            .await?;
+            let mut flags = 0u8;
+            if case_sensitive {
+                flags |= SEARCH_CASE_SENSITIVE;
+            }
+            if regex {
+                flags |= SEARCH_REGEX;
+            }
+            client
+                .send(Message::SearchQuery {
+                    target: pane_target,
+                    query,
+                    flags,
+                    max_matches,
+                })
+                .await?;
+            let Message::SearchResults {
+                total_scrollback,
+                screen_rows,
+                truncated,
+                hits,
+            } = client.receive().await?
+            else {
+                return Err(invalid("unexpected search response"));
+            };
+            if options.json {
+                let hit_rows: Vec<_> = hits
+                    .iter()
+                    .map(|h| {
+                        serde_json::json!({
+                            "line": h.line,
+                            "col": h.col,
+                            "len": h.len,
+                            "preview": h.preview,
+                        })
+                    })
+                    .collect();
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "total_scrollback": total_scrollback,
+                        "screen_rows": screen_rows,
+                        "truncated": truncated,
+                        "hits": hit_rows,
+                    }))?
+                );
+            } else {
+                let mut out = io::stdout().lock();
+                for hit in &hits {
+                    writeln!(out, "{}:{}\t{}", hit.line, hit.col, hit.preview)?;
+                }
+                if truncated {
+                    eprintln!(
+                        "teatime: search results truncated at {} matches",
+                        hits.len()
+                    );
+                }
+            }
+            Ok(0)
         }
         Command::Attach(target_arg) => {
             let (scoped, name) = match target_arg {
@@ -1154,4 +1316,19 @@ async fn present(
             }
         }
     }
+}
+
+pub(crate) fn strip_sgr(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some((before, after)) = rest.split_once('\x1b') {
+        out.push_str(before);
+        if let Some((_, tail)) = after.split_once('m') {
+            rest = tail;
+        } else {
+            return out;
+        }
+    }
+    out.push_str(rest);
+    out
 }
