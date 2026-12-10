@@ -60,6 +60,8 @@ pub struct Appearance {
     pub light_theme: String,
     pub dark_theme: String,
     pub opacity: f32,
+    pub padding: u16,
+    pub auto_hide_tab_bar: bool,
     pub icon: Icon,
 }
 
@@ -70,9 +72,11 @@ impl Default for Appearance {
             terminal_scheme: Scheme::Automatic,
             interface: Interface::Classic,
             toolbar: Toolbar::Above,
-            light_theme: "Porcelain".into(),
-            dark_theme: "Juniper".into(),
+            light_theme: "Paper".into(),
+            dark_theme: "Obsidian".into(),
             opacity: 0.88,
+            padding: 4,
+            auto_hide_tab_bar: false,
             icon: Icon::Classic,
         }
     }
@@ -278,12 +282,13 @@ impl Config {
             return Err(invalid("unsupported configuration version"));
         }
         if !(0.55..=1.0).contains(&self.appearance.opacity)
+            || self.appearance.padding > 24
             || !(8.0..=36.0).contains(&self.terminal.font_size)
             || !(1.0..=1.8).contains(&self.terminal.line_height)
             || self.terminal.scrollback_lines > teatime_protocol::MAX_SCROLLBACK_LINES
         {
             return Err(invalid(
-                "opacity, typography, or scrollback is out of range",
+                "opacity, padding, typography, or scrollback is out of range",
             ));
         }
         if self
@@ -398,8 +403,8 @@ fn migrate_v1_shortcuts(object: &mut serde_json::Map<String, Value>) -> io::Resu
 }
 
 pub fn fallback_theme(dark: bool) -> &'static Theme {
-    let [juniper, porcelain, _] = &*BUILTINS;
-    if dark { juniper } else { porcelain }
+    let [obsidian, paper, ..] = &*BUILTINS;
+    if dark { obsidian } else { paper }
 }
 
 fn valid_label(name: &str) -> bool {
@@ -504,6 +509,14 @@ impl Theme {
     }
 }
 
+const OBSIDIAN: [u32; 16] = [
+    0x272A30, 0xF07178, 0x5CC98D, 0xE5B567, 0x6AA3F8, 0xB894F6, 0x5EC4D4, 0xC8CDD6, 0x626875,
+    0xFF9399, 0x7EDBA6, 0xF3CB87, 0x8DBBFF, 0xCEB2FA, 0x80D8E6, 0xF3F5F8,
+];
+const PAPER: [u32; 16] = [
+    0x242830, 0xC62839, 0x1D7A4C, 0x9A6208, 0x2563EB, 0x7C3AED, 0x0E7490, 0xD8DCE3, 0x636A78,
+    0xDC2626, 0x16A34A, 0xB4730A, 0x3B82F6, 0x8B5CF6, 0x0891B2, 0x181A1F,
+];
 const JUNIPER: [u32; 16] = [
     0x263130, 0xF47E83, 0x83C7AA, 0xE2B779, 0x8FAFEA, 0xBFA2E5, 0x7CCCD1, 0xBECAC5, 0x657871,
     0xFFA0A8, 0xA8E3C9, 0xF7CE96, 0xADCBFF, 0xDAC1F4, 0xA7E5E7, 0xF0F6F1,
@@ -517,8 +530,14 @@ const EMBER: [u32; 16] = [
     0xFCA58E, 0xC6E39D, 0xF5C399, 0xB8CEF2, 0xEDBCE0, 0xAEDBD2, 0xF6E8D8,
 ];
 
-static BUILTINS: std::sync::LazyLock<[Theme; 3]> = std::sync::LazyLock::new(|| {
+static BUILTINS: std::sync::LazyLock<[Theme; 5]> = std::sync::LazyLock::new(|| {
     [
+        builtin(
+            "Obsidian",
+            [0xE4E6EB, 0x121316, 0x5B9BF8, 0x273952],
+            OBSIDIAN,
+        ),
+        builtin("Paper", [0x1A1D23, 0xFAFAFB, 0x2563EB, 0xD7E6FD], PAPER),
         builtin("Juniper", [0xDCE9E1, 0x101918, 0xA0E4C6, 0x35574D], JUNIPER),
         builtin(
             "Porcelain",
@@ -614,5 +633,41 @@ mod tests {
         json["theme"]["palette"][1] = "red".into();
         storage::write(&path, &json).unwrap();
         assert!(Theme::import(&path).is_err());
+    }
+
+    #[test]
+    fn neutral_defaults_and_backward_compatible_appearance() {
+        let defaults = Config::default();
+        assert_eq!(defaults.appearance.dark_theme, "Obsidian");
+        assert_eq!(defaults.appearance.light_theme, "Paper");
+        assert_eq!(defaults.appearance.padding, 4);
+        assert!(!defaults.appearance.auto_hide_tab_bar);
+        assert_eq!(fallback_theme(true).name, "Obsidian");
+        assert_eq!(fallback_theme(false).name, "Paper");
+
+        // Legacy saved themes and configs missing newer appearance fields still load cleanly.
+        let temp = Temp::new();
+        let paths = temp.paths();
+        storage::write(
+            &paths.config_file(),
+            &serde_json::json!({
+                "version": 3,
+                "appearance": {
+                    "light_theme": "Porcelain",
+                    "dark_theme": "Juniper"
+                }
+            }),
+        )
+        .unwrap();
+        let loaded = Config::load(&paths).unwrap();
+        assert_eq!(loaded.appearance.light_theme, "Porcelain");
+        assert_eq!(loaded.appearance.dark_theme, "Juniper");
+        assert_eq!(loaded.appearance.padding, 4);
+        assert!(!loaded.appearance.auto_hide_tab_bar);
+
+        // Padding above 24px is rejected.
+        let mut bad = defaults;
+        bad.appearance.padding = 25;
+        assert!(bad.validate().is_err());
     }
 }
