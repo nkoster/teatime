@@ -83,10 +83,14 @@ impl Client {
         let (stream, _) = timeout(WAIT, self.host.accept()).await.unwrap().unwrap();
         let (reader, mut writer) = stream.into_split();
         let mut reader = FrameReader::new(reader, Incoming::Requests);
-        assert_eq!(
+        assert!(matches!(
             timeout(WAIT, reader.read()).await.unwrap().unwrap(),
-            Some(Message::hello())
-        );
+            Some(Message::Hello {
+                min: VERSION,
+                max: VERSION,
+                capabilities,
+            }) if capabilities & ANSI_DISPLAY != 0
+        ));
         write_frame(
             &mut writer,
             &Message::Welcome {
