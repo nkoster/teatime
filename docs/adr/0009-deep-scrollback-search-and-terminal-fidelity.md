@@ -1,0 +1,110 @@
+# 0009. Deep scrollback, server-side search, terminal fidelity and batched rendering
+
+## Context
+
+Through P2, `teatimed` stored only 128 lines of scrollback directly inside
+`vt100::Parser`, exposed plain-text history only in a GUI popup modal, clamped
+terminal dimensions to `120 × 300`, searched only the live visible viewport in
+the GUI, ignored italic attributes and OSC 2/8 metadata, answered only four CSI
+device queries, and called `egui::Painter::layout_no_wrap` once per terminal
+cell (up to 36,000 layout calls per frame on a busy `120 × 300` screen).
+
+Raising `vt100`'s internal scrollback capacity naively from 128 to 10,000 lines
+would make `Screen::clone()` inside `Terminal::advance` clone 10,000 rows
+(~25 MiB) on every attached PTY read, collapsing throughput.
+
+## Decision
+
+1. **Zero-internal-scrollback `vt100` parser + bounded `on_scroll` ring buffer.**
+   Initialize `vt100::Parser` with `scrollback_capacity = 0` and capture every
+   scrolled-off primary-screen row via `vt100::Callbacks::on_scroll` into a
+   server-owned `ScrollbackBuffer` (`VecDeque<String>` of self-contained basic
+   SGR-formatted rows). Bound retention by both a configurable line limit
+   (`--scrollback` / `TEATIME_SCROLLBACK` / `config.terminal.scrollback_lines`,
+   default `10_000`, range `0..=50_000`) and a hard per-pane memory ceiling
+   (`16 MiB`, with `16 KiB` single-row cap). Call `clear_scrollback()` before
+   resizing so `vt100`'s internal unbounded scrollback counter never injects
+   phantom blank rows when growing height.
+
+2. **Negotiated `SCROLLBACK` (bit 5) and `TERMINAL_META` (bit 6) protocol v1 extensions.**
+   - `ScrollbackQuery` (tag 31) / `ScrollbackSlice` (tag 32) return paginated
+     styled scrollback ranges (up to 512 rows per slice) addressed by offset
+     above the live viewport, without acquiring an attachment.
+   - `SearchQuery` (tag 33) / `SearchResults` (tag 34) perform server-side
+     case-insensitive, case-sensitive, or bounded linear-time regex search
+     (`regex` crate with `256 KiB` compiled/DFA size limits, immune to ReDoS)
+     across retained scrollback plus the live viewport, returning global line
+     coordinates (`0..total_scrollback` for scrollback, `total_scrollback..` for
+     live rows) and sanitized excerpts.
+   - `TerminalMeta` (tag 35) delivers out-of-band sanitized OSC 2 window titles
+     and validated OSC 8 hyperlink spans (`https://`, `http://`, `mailto:`,
+     `file://` only; control chars rejected) to clients that negotiate bit 6,
+     preserving the security invariant that raw OSC sequences (including OSC 52)
+     never enter the ANSI display stream.
+   - Raise safe `Size` bounds to `500 × 1000` with a plain-text fallback guard
+     in `Terminal::snapshot()` so even adversarial colorful grids never exceed
+     `MAX_RESPONSE` (4 MiB).
+
+3. **Expanded in-model VT/ANSI device query replies.**
+   Extend `teatimed::terminal` callbacks to reply directly over the PTY to
+   `DECXCPR` (`CSI ? 6 n`), `XTWINOPS` text-area size (`CSI 18 t`), Kitty
+   keyboard query (`CSI ? u` → `CSI ? 0 u`), `DECRQM` (`CSI ? Pm $ p` for modes
+   `1`, `25`, `1000`, `1002`, `1003`, `1004`, `1006`, `1049`, `2004`, `2026`),
+   and `OSC 10/11` color queries so modern interactive TUIs (Neovim, Vim, less,
+   htop, Zsh) start cleanly without query timeouts.
+
+4. **GUI inline scrollback, deep search and row-run batched rendering.**
+   - Add an asynchronous per-pane scrollback fetch worker and cache in
+     `crates/teatime/src/gui/terminal.rs` supporting smooth mouse-wheel and
+     `Shift+PageUp/PageDown/Home/End` scrolling, styled scrollback rendering,
+     scrollback text selection/copy, and jump-to-match from the Find bar (`Aa` /
+     `.*`).
+   - Replace per-cell `rect_filled` and `layout_no_wrap` calls with two-pass
+     row-run batching (`build_row_runs`): coalesce contiguous equal-background
+     cells into single rectangles and merge contiguous same-style ASCII cells
+     into single text runs (with native `egui::TextFormat` italics and
+     underlines), while keeping wide/non-ASCII/combining cells positioned at
+     exact column coordinates to prevent glyph-width drift.
+   - Keep ANSI projection (`vt100` diffing) rather than replacing it with a
+     custom structured cell-delta wire format at this stage: measured benchmarks
+     show `on_scroll` decoupling already keeps attached 80×24 throughput at
+     ~30 MiB/s with 10,000 retained lines (within ~7% of detached parsing) and
+     row-run batching addresses the dominant GUI rendering bottleneck without
+     complicating the TTY client path.
+
+## Measured benchmark baseline (`cargo bench -p teatimed --bench terminal`)
+
+- Before (128-line `vt100` internal scrollback):
+  - `80×24 attached=false`: `42.30 MiB/s`
+  - `80×24 attached=true`: `35.55 MiB/s`
+- After (10,000-line `on_scroll` SGR ring buffer, `0.33 MiB` retained):
+  - `80×24 attached=false`: `31.98 MiB/s`
+  - `80×24 attached=true`: `29.71 MiB/s` (~7% diff overhead despite 78× deeper scrollback)
+  - `120×300 attached=true`: `9.42 MiB/s`
+  - `200×400 attached=true`: `5.34 MiB/s`
+  - Server-side search over 9,977 scrollback lines: `0.57 ms` (case-sensitive),
+    `0.65 ms` (case-insensitive), `10.43 ms` (regex).
+
+## Alternatives and trade-offs
+
+- **Migrating to `alacritty_terminal` and structured cell-damage deltas:**
+  Offers richer SGR attributes (curly underlines, strikethrough) and eliminates
+  `Screen::clone()` on very large grids, at the cost of re-implementing ANSI
+  serialization for the headless TTY client and replacing the terminal engine.
+  Deferred unless profiling shows `vt100` diffing or missing SGR features become
+  a real bottleneck on target workloads.
+- **Storing plain text only in scrollback:** Slightly faster on `on_scroll` and
+  smaller in memory, but would lose colors/bold/italic when scrolling up inline
+  in the GUI or running `teatime history --ansi`. Storing compact basic SGR
+  takes only `~0.33 MiB` for 10,000 typical lines and preserves visual fidelity.
+
+## Known limitations
+
+- `vt100 0.18` does not model SGR strikethrough or underline color/style
+  variants; those remain subject to upstream `vt100` support or a future
+  emulator migration.
+- Scrollback rows are captured at their width when scrolled off; reflow on
+  horizontal window resize is not performed on historical scrollback lines.
+- OSC 8 hyperlink clicking opens validated `http://`/`https://` URIs via
+  `xdg-open` (Linux) or `open` (macOS); `file://` and `mailto:` are validated on
+  the wire and underlined on hover but not auto-launched on click.
