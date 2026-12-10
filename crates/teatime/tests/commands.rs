@@ -108,7 +108,7 @@ fn cli_edits_and_validates_the_same_versioned_configuration() {
     assert!(fixture.call(&["config", "validate"]).status.success());
     let json: serde_json::Value =
         serde_json::from_slice(&fixture.call(&["config", "show"]).stdout).unwrap();
-    assert_eq!(json["version"], 2);
+    assert_eq!(json["version"], 3);
     assert_eq!(json["appearance"]["toolbar"], "right");
     let file = fixture.0.join("juniper.json");
     assert!(
@@ -670,4 +670,241 @@ async fn cli_history_and_search_query_deep_scrollback_and_json() {
     assert!(!bad_regex.status.success());
 
     assert!(fixture.call(&["server", "stop"]).status.success());
+}
+
+#[test]
+fn lua_layers_override_json_with_exact_binding_provenance() {
+    let fixture = Fixture::new();
+    let folder = fixture.0.join("config/teatime");
+    fs::create_dir_all(&folder).unwrap();
+    let json_path = folder.join("config.json");
+    fs::write(
+        &json_path,
+        r#"{
+        "version": 2,
+        "terminal": { "font_size": 14, "line_height": 1.5 },
+        "keybindings": { "bindings": [
+            {"keys":"Control+J","action":"client.tab.next"},
+            {"keys":"Ctrl+K","action":"client.tab.previous"}
+        ]}
+    }"#,
+    )
+    .unwrap();
+    let lua = folder.join("init.lua");
+    fs::write(&lua, concat!(
+        "teatime.config { terminal = { font_size = 18 } }\n",
+        "teatime.bind { keys = 'Ctrl+J', action = 'pane.split', args = { direction = 'right' } }\n",
+        "local bind = teatime.bind\n",
+        "bind { keys = 'Alt+J', action = 'client.tab.new' }\n",
+        "teatime.bind { keys = 'F11', action = 'client.window.fullscreen', enabled = false }\n",
+        "teatime.remote { label = 'Dev', host = 'dev@example.com' }\n",
+        "local palette = {}\n",
+        "for i = 1, 16 do palette[i] = '#112233' end\n",
+        "teatime.theme { name = 'Script', palette = palette, background = '#000000', foreground = '#FFFFFF', cursor = '#00FF00', selection = '#FF0000' }\n",
+        "teatime.config { appearance = { dark_theme = 'Script' } }\n",
+    )).unwrap();
+    let output = fixture.call(&["config", "show"]);
+    assert!(output.status.success(), "{output:?}");
+    let effective: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(effective["terminal"]["font_size"].as_f64(), Some(18.0));
+    assert_eq!(effective["terminal"]["line_height"], 1.5);
+    assert_eq!(effective["remote_hosts"][0]["label"], "Dev");
+    assert_eq!(effective["appearance"]["dark_theme"], "Script");
+
+    let output = fixture.call(&["config", "list-bindings", "--json"]);
+    assert!(output.status.success(), "{output:?}");
+    let bindings: Vec<serde_json::Value> = serde_json::from_slice(&output.stdout).unwrap();
+    let find = |key| bindings.iter().find(|row| row["keys"] == key);
+    assert!(find("F11").is_none());
+    assert!(find("Control+J").is_none());
+    assert_eq!(find("Ctrl+J").unwrap()["args"]["direction"], "right");
+    assert_eq!(
+        find("Ctrl+J").unwrap()["source"]["path"],
+        lua.to_str().unwrap()
+    );
+    assert_eq!(find("Ctrl+J").unwrap()["source"]["line"], 2);
+    assert_eq!(find("Alt+J").unwrap()["source"]["line"], 4);
+    assert_eq!(find("Ctrl+K").unwrap()["source"]["line"], 6);
+
+    let output = fixture.call(&["config", "set", "terminal.font_size", "20"]);
+    assert!(output.status.success(), "{output:?}");
+    let base: serde_json::Value = serde_json::from_slice(&fs::read(json_path).unwrap()).unwrap();
+    assert_eq!(base["terminal"]["font_size"].as_f64(), Some(20.0));
+    assert_eq!(base["keybindings"]["bindings"][0]["keys"], "Control+J");
+    assert_eq!(base["custom_themes"].as_array().unwrap().len(), 0);
+    fs::remove_file(lua).unwrap();
+    let output = fixture.call(&["config", "show"]);
+    let effective: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(effective["terminal"]["font_size"].as_f64(), Some(20.0));
+}
+
+#[tokio::test]
+async fn unsafe_or_invalid_lua_is_rejected_with_active_session_intact() {
+    let fixture = Fixture::new();
+    let socket = fixture.0.join("control.sock");
+    let socket = socket.to_str().unwrap();
+    let mut server = Server(
+        fixture
+            .command(&["--socket", socket, "server", "run", "--scrollback", "300"])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    timeout(WAIT, async {
+        while !std::path::Path::new(socket).exists() {
+            assert!(server.0.try_wait().unwrap().is_none());
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let create = fixture.call(&["--socket", socket, "new", "lua-survivor"]);
+    assert!(create.status.success(), "{create:?}");
+    let original = fixture.call(&["--socket", socket, "list"]).stdout;
+    assert!(original.starts_with(b"lua-survivor\t"));
+
+    let folder = fixture.0.join("config/teatime");
+    fs::create_dir_all(&folder).unwrap();
+    let lua = folder.join("init.lua");
+    for (script, message) in [
+        ("-- comment\nteatime.config { )", "init.lua:2"),
+        (
+            "\nteatime.config { terminal = { font_size = 100 } }",
+            "init.lua:2: opacity",
+        ),
+        (
+            "\nteatime.bind { keys = 'A', action = 'client.tab.next' }",
+            "init.lua:2: single-key",
+        ),
+        (
+            "\nteatime.bind { keys = 'Ctrl+A', action = 'unknown' }",
+            "init.lua:2",
+        ),
+        ("while true do end", "instruction limit exceeded"),
+        ("local s = 'x'; for i = 1, 25 do s = s .. s end", "memory"),
+        ("assert = function() end", "globals are read-only"),
+        ("teatime.bind = function() end", "globals are read-only"),
+        ("os.execute('exit')", "nil value"),
+        (
+            "local t = {}; t.terminal = t; teatime.config(t)",
+            "too deeply nested or cyclic",
+        ),
+    ] {
+        fs::write(&lua, script).unwrap();
+        let mut command = tokio::process::Command::from(fixture.command(&["config", "validate"]));
+        command.kill_on_drop(true);
+        let output = timeout(WAIT, command.output()).await.unwrap().unwrap();
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            !output.status.success() && error.contains(message),
+            "{script}: {error}"
+        );
+        let sessions = fixture.call(&["--socket", socket, "list"]);
+        assert!(sessions.status.success());
+        assert_eq!(sessions.stdout, original);
+    }
+    fs::write(&lua, "teatime.config { terminal = { font_size = 19 } }").unwrap();
+    assert!(fixture.call(&["config", "validate"]).status.success());
+    assert!(
+        fixture
+            .call(&["--socket", socket, "server", "stop"])
+            .status
+            .success()
+    );
+}
+
+#[test]
+fn external_migrations_preview_and_apply_the_same_validated_candidate() {
+    for (source, input, supported, skipped) in [
+        ("tmux", include_str!("fixtures/config/tmux.conf"), 8, 1),
+        (
+            "ghostty",
+            include_str!("fixtures/config/ghostty.config"),
+            6,
+            2,
+        ),
+        ("herd", include_str!("fixtures/config/herdr.toml"), 7, 2),
+    ] {
+        let fixture = Fixture::new();
+        let file = fixture.0.join("source");
+        fs::write(&file, input).unwrap();
+        fs::create_dir(fixture.0.join("themes")).unwrap();
+        fs::write(
+            fixture.0.join("themes/Example"),
+            "background = #334455\npalette = 4=#445566\n",
+        )
+        .unwrap();
+        let file = file.to_str().unwrap();
+        let output = fixture.call(&[
+            "config",
+            "migrate",
+            source,
+            "--file",
+            file,
+            "--dry-run",
+            "--json",
+        ]);
+        assert!(output.status.success(), "{output:?}");
+        assert!(!fixture.0.join("config").exists());
+        let preview: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        let report = preview["migration"]["entries"].as_array().unwrap();
+        assert_eq!(
+            report
+                .iter()
+                .filter(|row| row.get("reason").is_none())
+                .count(),
+            supported,
+            "{report:?}"
+        );
+        assert_eq!(
+            report
+                .iter()
+                .filter(|row| row.get("reason").is_some())
+                .count(),
+            skipped,
+            "{report:?}"
+        );
+        assert!(
+            report
+                .windows(2)
+                .all(|pair| pair[0]["line"].as_u64() <= pair[1]["line"].as_u64())
+        );
+        let config = &preview["migration"]["config"];
+        match source {
+            "tmux" => {
+                assert_eq!(config["keybindings"]["prefix"], "Ctrl+A");
+                assert_eq!(config["terminal"]["scrollback_lines"], 12000);
+                assert_eq!(config["terminal"]["mouse_reporting"], false);
+                assert_eq!(
+                    config["keybindings"]["bindings"][0]["args"]["direction"],
+                    "right"
+                );
+                assert_eq!(config["keybindings"]["bindings"][4]["enabled"], false);
+            }
+            "ghostty" => {
+                assert_eq!(config["terminal"]["font_size"].as_f64(), Some(17.0));
+                assert_eq!(config["terminal"]["font_family"], "DejaVu Sans Mono");
+                assert!((config["appearance"]["opacity"].as_f64().unwrap() - 0.81).abs() < 0.001);
+                assert_eq!(config["appearance"]["interface"], "glass");
+                assert_eq!(config["custom_themes"][0]["background"], "#334455");
+                assert_eq!(config["custom_themes"][0]["palette"][4], "#123456");
+                assert_eq!(config["keybindings"]["bindings"][0]["keys"], "Ctrl+G Right");
+            }
+            _ => {
+                assert_eq!(config["terminal"]["mouse_reporting"], false);
+                assert_eq!(config["keybindings"]["prefix"], "Ctrl+Space");
+                let bindings = config["keybindings"]["bindings"].as_array().unwrap();
+                assert!(bindings.iter().any(|entry| entry["keys"] == "Alt+H"));
+                assert!(bindings.iter().any(
+                    |entry| entry["keys"] == "Prefix -" && entry["args"]["direction"] == "down"
+                ));
+            }
+        }
+        let output = fixture.call(&["config", "migrate", source, "--file", file]);
+        assert!(output.status.success(), "{output:?}");
+        let actual: serde_json::Value =
+            serde_json::from_slice(&fixture.call(&["config", "show"]).stdout).unwrap();
+        assert_eq!(actual, *config);
+    }
 }
