@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use teatime_protocol::invalid;
 
-use crate::config::valid_host;
+use crate::config::valid_remote_endpoint;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -165,7 +165,7 @@ impl Action {
             }
             | Self::TabNew { host: Some(host) }
             | Self::SessionsPick { host: Some(host) }
-                if !valid_host(host) =>
+                if !valid_remote_endpoint(host) =>
             {
                 Err(invalid("action host destination is invalid"))
             }

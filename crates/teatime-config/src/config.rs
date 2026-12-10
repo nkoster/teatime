@@ -317,7 +317,7 @@ impl Config {
         let mut hosts = std::collections::BTreeSet::new();
         for remote in &self.remote_hosts {
             let host = &remote.host;
-            if !valid_label(&remote.label) || !valid_host(host) || !hosts.insert(host) {
+            if !valid_label(&remote.label) || !valid_remote_endpoint(host) || !hosts.insert(host) {
                 return Err(invalid("invalid or duplicate SSH destination"));
             }
         }
@@ -404,6 +404,15 @@ pub fn fallback_theme(dark: bool) -> &'static Theme {
 
 fn valid_label(name: &str) -> bool {
     !name.trim().is_empty() && name.len() <= 64 && !name.chars().any(char::is_control)
+}
+
+pub fn valid_remote_endpoint(endpoint: &str) -> bool {
+    valid_host(
+        endpoint
+            .strip_prefix("tailscale://")
+            .or_else(|| endpoint.strip_prefix("ssh://"))
+            .unwrap_or(endpoint),
+    )
 }
 
 pub fn valid_host(host: &str) -> bool {
