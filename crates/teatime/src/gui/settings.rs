@@ -194,8 +194,15 @@ impl Settings {
                             ui.label("Terminal capabilities are negotiated with the session server.");
                         }
                         Page::Scrollback => {
-                            ui.add(egui::Slider::new(&mut config.terminal.scrollback_lines, 0..=teatime_protocol::MAX_HISTORY).text("Lines to retrieve"));
-                            ui.label("Open History from a terminal's menu to read retained server output.");
+                            ui.add(
+                                egui::Slider::new(
+                                    &mut config.terminal.scrollback_lines,
+                                    0..=teatime_protocol::MAX_SCROLLBACK_LINES,
+                                )
+                                .logarithmic(true)
+                                .text("Retained scrollback lines"),
+                            );
+                            ui.label("Scroll inline with the mouse wheel or Shift+PageUp/PageDown, or search across scrollback with Find.");
                         }
                         Page::Clipboard => {
                             ui.checkbox(&mut config.terminal.copy_on_select, "Copy terminal text when selected");
