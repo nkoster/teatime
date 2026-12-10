@@ -16,8 +16,8 @@ cargo build --workspace
 target/debug/teatime
 ```
 
-The first-run wizard configures appearance, terminal themes and toolbar
-placement. On launch Teatime discovers or starts the local server. Close the
+The first-run wizard offers appearance, terminal themes, toolbar placement,
+icon variants, import previews and optional desktop and CLI setup. On launch Teatime discovers or starts the local server. Close the
 app and reopen it to resume the saved layout and shell sessions. Open Settings
 from the toolbar, with **Ctrl+,**, or with `teatime config`. Use the collapsible
 **Sidebar** (`Ctrl+Shift+B` or `Prefix S`) to browse local and remote hosts,
@@ -87,7 +87,10 @@ directory. A headless build is available with
 directory. Automatically started servers log under the state directory's
 `logs` subdirectory. For scripted changes use `teatime config set KEY JSON`.
 Themes are versioned JSON documents supported by the settings window and
-`teatime config import-theme` and `export-theme`.
+`teatime config import-theme` and `export-theme`. Add an optional `init.lua`
+for overrides with binding source locations and live reload. Use
+`teatime config migrate <tmux|ghostty|herd> --dry-run` to preview an import.
+See the [configuration guide](docs/configuration.md) for the Lua API and import coverage.
 
 Linux x86_64 is the current test platform. The ANSI projection implements a
 subset of xterm behavior. Exact fidelity for complex terminal applications and
