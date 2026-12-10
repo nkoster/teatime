@@ -1,3 +1,4 @@
+mod integration;
 mod layout;
 mod settings;
 mod terminal;
@@ -22,15 +23,14 @@ use eframe::egui::{
 use teatime_protocol::{MAX_SESSIONS, Message, Name, SessionInfo};
 use tokio::{runtime::Runtime, sync::mpsc};
 
+use teatime_config::lua::Layer;
+
 use crate::{
     action::{Action, SplitDirection},
     client::{Client, Target},
-    config::{Config, Interface, Toolbar},
+    config::{Config, Icon, Interface, Toolbar},
     control::{ClientMeta, ControlCommand, ControlServer, clients_dir},
-    keybind::{
-        DispatchResult, KeyCode, KeyDispatcher, KeyStroke, KeybindingsConfig, ModMask,
-        encode_key_spec,
-    },
+    keybind::{DispatchResult, KeyCode, KeyDispatcher, KeyStroke, ModMask, encode_key_spec},
     socket_for,
     storage::Paths,
 };
@@ -108,14 +108,20 @@ pub fn run(
     client_label: Option<String>,
 ) -> io::Result<()> {
     let paths = Paths::discover()?;
-    let preferences_modified = config_stamp(&paths.config_file());
-    let (config, config_error) = match Config::load(&paths) {
+    let preferences_modified = preference_stamps(&paths);
+    let (preferences, json_error) = match Config::load_json(&paths) {
         Ok(config) => (config, None),
-        Err(error) => (
-            Config::default(),
-            Some(format!("Preferences could not be loaded: {error}")),
-        ),
+        Err(error) => (Config::default(), Some(error.to_string())),
     };
+    let (config, layer, config_error) =
+        match Layer::load(&paths).and_then(|layer| Ok((layer.apply(&preferences)?, layer))) {
+            Ok((config, layer)) => (config, layer, json_error),
+            Err(error) => (
+                preferences.clone(),
+                Layer::default(),
+                Some(error.to_string()),
+            ),
+        };
     let (desktop, desktop_error) = if config.window.restore_layout && !settings_only {
         match Desktop::load(&paths) {
             Ok(desktop) => (desktop, None),
@@ -143,11 +149,7 @@ pub fn run(
     } else {
         "Teatime"
     };
-    let icon = eframe::icon_data::from_png_bytes(include_bytes!(
-        "../../../../packaging/linux/io.teatime.Terminal.png"
-    ))
-    .map_err(io::Error::other)?;
-    let icon = Arc::new(icon);
+    let icon = integration::icon(config.appearance.icon)?;
     let options = eframe::NativeOptions {
         viewport: viewport(title, &geometry, &config, transparency, icon.clone()),
         renderer: eframe::Renderer::Glow,
@@ -160,9 +162,8 @@ pub fn run(
         .build()?;
     let (events, inbox) = mpsc::channel(8);
     let (control_tx, control_rx) = mpsc::channel(16);
-    let settings = Settings::new(&config);
-    let dispatcher = build_dispatcher(&config, &paths);
-    let keybindings_loaded = config.keybindings.clone();
+    let settings = Settings::new(&preferences);
+    let dispatcher = build_dispatcher(&config);
     let label = client_label.or_else(|| std::env::var("TEATIME_CLIENT_LABEL").ok());
     let client_id: Name = format!("gui-{}", std::process::id()).parse()?;
     let control_socket = clients_dir().join(format!("{client_id}.sock"));
@@ -175,7 +176,9 @@ pub fn run(
     let mut app = App {
         socket,
         paths,
-        saved_config: config.clone(),
+        saved_config: preferences.clone(),
+        preferences,
+        layer,
         config,
         config_error,
         config_changed: None,
@@ -195,7 +198,8 @@ pub fn run(
         serial: 0,
         chrome: Chrome::new(true),
         styled_dark: None,
-        font_file: None,
+        font_choice: (None, None),
+        fonts: None,
         transparency,
         last_glass: None,
         last_decorations: None,
@@ -206,11 +210,12 @@ pub fn run(
         fresh,
         initialized: false,
         icon,
+        selected_icon: None,
+        onboarding: settings::Onboarding::default(),
         popup: None,
         job: 0,
         notice: None,
         dispatcher,
-        keybindings_loaded,
         pane_overlay: None,
         find: None,
         control_rx,
@@ -244,8 +249,8 @@ pub fn run(
     .map_err(|error| io::Error::other(error.to_string()))
 }
 
-fn build_dispatcher(config: &Config, paths: &Paths) -> KeyDispatcher {
-    let active = config.active_bindings(Some(paths)).unwrap_or_default();
+fn build_dispatcher(config: &Config) -> KeyDispatcher {
+    let active = config.active_bindings(None).unwrap_or_default();
     KeyDispatcher::new(
         active,
         Duration::from_millis(config.keybindings.prefix_timeout_ms),
@@ -300,7 +305,7 @@ fn desktop_transparency() -> bool {
     cfg!(target_os = "macos")
 }
 
-fn read_font(path: &Path) -> io::Result<Vec<u8>> {
+fn read_font(path: &Path, index: u32) -> io::Result<egui::FontData> {
     const LIMIT: u64 = 16 * 1024 * 1024;
     if !path.is_absolute() {
         return Err(io::Error::other("enter an absolute font path"));
@@ -317,12 +322,12 @@ fn read_font(path: &Path) -> io::Result<Vec<u8>> {
     if bytes.len() as u64 > LIMIT {
         return Err(io::Error::other("font file exceeds 16 MiB"));
     }
-    let font =
-        ttf_parser::Face::parse(&bytes, 0).map_err(|error| io::Error::other(error.to_string()))?;
+    let font = ttf_parser::Face::parse(&bytes, index)
+        .map_err(|error| io::Error::other(error.to_string()))?;
     if !font.is_monospaced() {
         return Err(io::Error::other("choose a monospaced font"));
     }
-    Ok(bytes)
+    Ok(egui::FontData::from_blob(Arc::new(bytes), index))
 }
 
 #[derive(PartialEq, Eq)]
@@ -330,6 +335,7 @@ struct ConfigStamp {
     device: u64,
     inode: u64,
     modified: Option<std::time::SystemTime>,
+    changed: (i64, i64),
     bytes: u64,
 }
 
@@ -339,8 +345,16 @@ fn config_stamp(path: &Path) -> Option<ConfigStamp> {
         device: file.dev(),
         inode: file.ino(),
         modified: file.modified().ok(),
+        changed: (file.ctime(), file.ctime_nsec()),
         bytes: file.len(),
     })
+}
+
+fn preference_stamps(paths: &Paths) -> [Option<ConfigStamp>; 2] {
+    [
+        config_stamp(&paths.config_file()),
+        config_stamp(&paths.lua_file()),
+    ]
 }
 
 enum Popup {
@@ -395,11 +409,13 @@ struct App {
     paths: Paths,
     socket: Option<PathBuf>,
     config: Config,
+    preferences: Config,
+    layer: Layer,
     saved_config: Config,
     config_error: Option<String>,
     config_changed: Option<Instant>,
     rejected_config: Option<Config>,
-    preferences_modified: Option<ConfigStamp>,
+    preferences_modified: [Option<ConfigStamp>; 2],
     preferences_checked: Instant,
     desktop: Desktop,
     saved_desktop: Desktop,
@@ -414,7 +430,8 @@ struct App {
     serial: u64,
     chrome: Chrome,
     styled_dark: Option<bool>,
-    font_file: Option<PathBuf>,
+    font_choice: (Option<PathBuf>, Option<String>),
+    fonts: Option<fontdb::Database>,
     transparency: bool,
     last_glass: Option<bool>,
     last_decorations: Option<bool>,
@@ -425,11 +442,12 @@ struct App {
     fresh: bool,
     initialized: bool,
     icon: Arc<egui::IconData>,
+    selected_icon: Option<Icon>,
+    onboarding: settings::Onboarding,
     popup: Option<Popup>,
     job: u64,
     notice: Option<(String, Instant)>,
     dispatcher: KeyDispatcher,
-    keybindings_loaded: KeybindingsConfig,
     pane_overlay: Option<u64>,
     find: Option<FindState>,
     control_rx: mpsc::Receiver<ControlCommand>,
@@ -487,9 +505,9 @@ impl App {
     fn root_ui(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.refresh_preferences(&ctx);
-        self.sync_dispatcher();
         self.apply_style(&ctx);
         self.apply_font(&ctx);
+        self.apply_icon(&ctx);
         if self.last_decorations != Some(self.config.window.decorations) {
             self.last_decorations = Some(self.config.window.decorations);
             ctx.send_viewport_cmd(ViewportCommand::Decorations(self.config.window.decorations));
@@ -510,13 +528,22 @@ impl App {
             self.persist(&ctx, false);
             return;
         }
-        if !self.config.onboarding_complete && !self.initialized {
-            if settings::onboarding(ui, &mut self.config, self.config_error.as_deref()) {
-                self.config.onboarding_complete = true;
-                self.persist(&ctx, true);
-            } else {
+        if !self.preferences.onboarding_complete && !self.initialized {
+            let before = self.preferences.clone();
+            let finish =
+                self.onboarding
+                    .show(ui, &mut self.preferences, self.config_error.as_deref());
+            if finish {
+                self.preferences.onboarding_complete = true;
+            }
+            if self.preferences != before {
+                self.preview_preferences(&ctx);
+                ctx.request_repaint();
+            }
+            if !finish {
                 return;
             }
+            self.persist(&ctx, true);
         }
         if !self.initialized {
             self.initialized = true;
@@ -545,13 +572,6 @@ impl App {
         }
         self.show_popup(&ctx);
         self.persist(&ctx, false);
-    }
-
-    fn sync_dispatcher(&mut self) {
-        if self.config.keybindings != self.keybindings_loaded {
-            self.dispatcher = build_dispatcher(&self.config, &self.paths);
-            self.keybindings_loaded = self.config.keybindings.clone();
-        }
     }
 
     fn poll_control_commands(&mut self, ctx: &egui::Context, ui: &Ui) {
@@ -666,9 +686,9 @@ impl App {
     }
 
     fn shutdown(&mut self) {
-        if self.config != self.saved_config
-            && (self.config.onboarding_complete || self.settings_only)
-            && let Err(error) = self.config.save(&self.paths, &self.saved_config)
+        if self.preferences != self.saved_config
+            && (self.preferences.onboarding_complete || self.settings_only)
+            && let Err(error) = self.preferences.save(&self.paths, &self.saved_config)
         {
             eprintln!("teatime: could not save preferences: {error}");
         }
@@ -709,18 +729,41 @@ impl App {
     }
 
     fn apply_font(&mut self, ctx: &egui::Context) {
-        if self.font_file == self.config.terminal.font_file {
+        let choice = (
+            self.config.terminal.font_file.clone(),
+            self.config.terminal.font_family.clone(),
+        );
+        if self.font_choice == choice {
             return;
         }
-        self.font_file = self.config.terminal.font_file.clone();
+        self.font_choice = choice;
         let mut fonts = egui::FontDefinitions::default();
-        if let Some(path) = self.font_file.as_deref() {
-            match read_font(path) {
-                Ok(bytes) => {
+        let data = if let Some(path) = self.font_choice.0.as_deref() {
+            Some(read_font(path, 0))
+        } else {
+            self.font_choice.1.as_deref().map(|family| {
+                let database = self.fonts.get_or_insert_with(|| {
+                    let mut database = fontdb::Database::new();
+                    database.load_system_fonts();
+                    database
+                });
+                let id = database.query(&fontdb::Query {
+                    families: &[fontdb::Family::Name(family)],
+                    ..Default::default()
+                });
+                match id.and_then(|id| database.face_source(id)) {
+                    Some((fontdb::Source::File(path), index)) => read_font(&path, index),
+                    _ => Err(io::Error::other(format!(
+                        "No supported font found for {family}."
+                    ))),
+                }
+            })
+        };
+        if let Some(data) = data {
+            match data {
+                Ok(font) => {
                     let name = "user-terminal".to_owned();
-                    fonts
-                        .font_data
-                        .insert(name.clone(), Arc::new(egui::FontData::from_owned(bytes)));
+                    fonts.font_data.insert(name.clone(), Arc::new(font));
                     fonts
                         .families
                         .entry(egui::FontFamily::Monospace)
@@ -738,51 +781,90 @@ impl App {
         ctx.set_fonts(fonts);
     }
 
-    fn refresh_preferences(&mut self, ctx: &egui::Context) {
-        ctx.request_repaint_after(PREFERENCES_POLL);
-        if self.preferences_checked.elapsed() < PREFERENCES_POLL || self.config != self.saved_config
+    fn apply_icon(&mut self, ctx: &egui::Context) {
+        let variant = self.config.appearance.icon;
+        if self.selected_icon != Some(variant)
+            && let Ok(icon) = integration::icon(variant)
         {
-            return;
-        }
-        self.preferences_checked = Instant::now();
-        let stamp = config_stamp(&self.paths.config_file());
-        if stamp == self.preferences_modified {
-            return;
-        }
-        self.preferences_modified = stamp;
-        match Config::load(&self.paths) {
-            Ok(config) => {
-                self.settings.refresh_paths(&self.saved_config, &config);
-                self.config = config.clone();
-                self.saved_config = config;
-                self.config_error = None;
-                self.rejected_config = None;
-                self.sync_dispatcher();
-                self.repaint_terminals(ctx);
+            self.selected_icon = Some(variant);
+            self.icon = icon;
+            for window in self.desktop.windows.iter().skip(1) {
+                ctx.send_viewport_cmd_to(
+                    window_viewport(window.id),
+                    ViewportCommand::Icon(Some(self.icon.clone())),
+                );
             }
+            ctx.send_viewport_cmd(ViewportCommand::Icon(Some(self.icon.clone())));
+        }
+    }
+
+    fn preview_preferences(&mut self, ctx: &egui::Context) {
+        match self.layer.apply(&self.preferences) {
+            Ok(config) => self.update_config(ctx, config),
             Err(error) => self.config_error = Some(error.to_string()),
         }
     }
 
-    fn reload_config_now(&mut self, ctx: &egui::Context) {
-        match Config::load(&self.paths) {
-            Ok(config) => {
-                self.settings.refresh_paths(&self.saved_config, &config);
-                self.config = config.clone();
-                self.saved_config = config;
+    fn update_config(&mut self, ctx: &egui::Context, config: Config) {
+        if self.config.keybindings != config.keybindings {
+            self.dispatcher = build_dispatcher(&config);
+        }
+        self.config = config;
+        self.repaint_terminals(ctx);
+    }
+
+    fn refresh_preferences(&mut self, ctx: &egui::Context) {
+        ctx.request_repaint_after(PREFERENCES_POLL);
+        if self.preferences_checked.elapsed() < PREFERENCES_POLL {
+            return;
+        }
+        self.preferences_checked = Instant::now();
+        let stamps = preference_stamps(&self.paths);
+        if stamps != self.preferences_modified && self.preferences == self.saved_config {
+            self.reload_preferences(ctx, stamps);
+        }
+    }
+
+    fn reload_preferences(
+        &mut self,
+        ctx: &egui::Context,
+        stamps: [Option<ConfigStamp>; 2],
+    ) -> bool {
+        self.preferences_modified = stamps;
+        let result = Config::load_json(&self.paths).and_then(|base| {
+            let layer = Layer::load(&self.paths)?;
+            let config = layer.apply(&base)?;
+            Ok((base, layer, config))
+        });
+        match result {
+            Ok((base, layer, config)) => {
+                self.settings.refresh_paths(&self.preferences, &base);
+                self.preferences = base.clone();
+                self.saved_config = base;
+                self.layer = layer;
                 self.config_error = None;
                 self.rejected_config = None;
-                self.preferences_modified = config_stamp(&self.paths.config_file());
-                self.sync_dispatcher();
-                self.repaint_terminals(ctx);
-                self.notice = Some(("Configuration reloaded.".into(), Instant::now()));
+                self.update_config(ctx, config);
+                true
             }
             Err(error) => {
-                let message = format!("Reload failed: {error}");
                 self.config_error = Some(error.to_string());
-                self.notice = Some((message, Instant::now()));
+                false
             }
         }
+    }
+
+    fn reload_config_now(&mut self, ctx: &egui::Context) {
+        let stamps = preference_stamps(&self.paths);
+        let message = if self.reload_preferences(ctx, stamps) {
+            "Configuration reloaded.".into()
+        } else {
+            format!(
+                "Reload failed · {}",
+                self.config_error.as_deref().unwrap_or_default()
+            )
+        };
+        self.notice = Some((message, Instant::now()));
     }
 
     fn repaint_terminals(&self, ctx: &egui::Context) {
@@ -811,41 +893,45 @@ impl App {
         if paste {
             ctx.send_viewport_cmd(ViewportCommand::RequestPaste);
         }
-        let before = self.config.clone();
+        let before = self.preferences.clone();
         if self.settings.show(
             ui,
-            &mut self.config,
+            &mut self.preferences,
+            &self.config,
+            !self.layer.is_empty(),
             &self.paths,
             self.config_error.as_deref(),
         ) {
             self.reload_config_now(ui.ctx());
-            self.settings = Settings::new(&self.config);
+            self.settings = Settings::new(&self.preferences);
         }
-        if self.config != before {
-            self.sync_dispatcher();
-            self.repaint_terminals(ui.ctx());
+        if self.preferences != before {
+            self.preview_preferences(ui.ctx());
         }
     }
 
     fn persist(&mut self, ctx: &egui::Context, now: bool) {
-        if self.config != self.saved_config
-            && (self.config.onboarding_complete || self.settings_only)
-            && (now || self.rejected_config.as_ref() != Some(&self.config))
+        if self.preferences != self.saved_config
+            && (self.preferences.onboarding_complete || self.settings_only)
+            && (now || self.rejected_config.as_ref() != Some(&self.preferences))
         {
             let elapsed = self
                 .config_changed
                 .get_or_insert_with(Instant::now)
                 .elapsed();
             if now || elapsed >= PERSIST_DELAY {
-                match self.config.save(&self.paths, &self.saved_config) {
+                match self
+                    .layer
+                    .apply(&self.preferences)
+                    .and_then(|_| self.preferences.save(&self.paths, &self.saved_config))
+                {
                     Ok(()) => {
-                        self.saved_config = self.config.clone();
-                        self.config_error = None;
-                        self.preferences_modified = config_stamp(&self.paths.config_file());
+                        self.saved_config = self.preferences.clone();
+                        self.rejected_config = None;
                     }
                     Err(error) => {
                         self.config_error = Some(error.to_string());
-                        self.rejected_config = Some(self.config.clone());
+                        self.rejected_config = Some(self.preferences.clone());
                     }
                 }
                 self.config_changed = None;
@@ -1395,6 +1481,7 @@ impl App {
             .as_ref()
             .filter(|(_, since)| since.elapsed() < Duration::from_secs(5))
             .map(|(message, _)| message.as_str())
+            .or(self.config_error.as_deref())
             .or(self.desktop_error.as_deref());
         if let Some(notice) = notice {
             egui::Area::new(egui::Id::unique("notice"))
@@ -2417,7 +2504,8 @@ impl PaneView<'_> {
                             .layout(Layout::top_down(Align::Min)),
                     );
                     child.set_clip_rect(region);
-                    let tracking = terminal.mouse_tracking_active();
+                    let tracking =
+                        self.config.terminal.mouse_reporting && terminal.mouse_tracking_active();
                     let shift = ui.input(|i| i.modifiers.shift);
                     let response = terminal.show(&mut child, region, &style);
                     if response.clicked()
