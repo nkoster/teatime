@@ -4,7 +4,7 @@ This document provides a comprehensive, evidence-based feature gap analysis of t
 
 > **Relationship to existing roadmap:** This document expands and operationalizes the high-level phases in [docs/roadmap.md](docs/roadmap.md) with concrete feature mappings, architectural prerequisites, protocol/crate impacts, and acceptance criteria.
 >
-> **Implementation progress:** **P0** ([ADR 0006](docs/adr/0006-server-lifecycle-and-cli.md)), **P1** ([ADR 0007](docs/adr/0007-action-dispatcher-and-keybindings.md)), **P2** ([ADR 0008](docs/adr/0008-server-multiplexing-and-client-ipc.md)), **P3** ([ADR 0009](docs/adr/0009-deep-scrollback-search-and-terminal-fidelity.md)), and **P4** ([ADR 0010](docs/adr/0010-layered-configuration-and-lua.md)) are implemented and verified. Remaining roadmap milestones are **P5** and **P6**.
+> **Implementation progress:** **P0** ([ADR 0006](docs/adr/0006-server-lifecycle-and-cli.md)), **P1** ([ADR 0007](docs/adr/0007-action-dispatcher-and-keybindings.md)), **P2** ([ADR 0008](docs/adr/0008-server-multiplexing-and-client-ipc.md)), **P3** ([ADR 0009](docs/adr/0009-deep-scrollback-search-and-terminal-fidelity.md)), and **P4** ([ADR 0010](docs/adr/0010-layered-configuration-and-lua.md)) are implemented and verified. **P5** ([ADR 0011](docs/adr/0011-remote-transport-and-tailscale.md)) is implemented, with live tailnet verification pending. **P6 (Desktop UI/UX Redesign & Maximum Terminal Space)** is currently the **highest active priority (next up)**, followed by **P7**.
 
 ---
 
@@ -195,6 +195,8 @@ Before implementing major roadmap items, the following structural decisions shou
 
 Phases are ordered by architectural dependency, operational leverage, and risk reduction. Every phase must keep `teatimed` graphics-free, maintain `docs/protocol.md` and `docs/adr/` in sync, and pass `cargo fmt`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, headless builds (`--no-default-features`), and `cargo build --workspace --release`.
 
+> **Current Top Priority:** [Priority 6 (P6) — Desktop UI/UX Redesign, Modern Neutral Styling & Maximum Terminal Space](#priority-6-p6--desktop-uiux-redesign-modern-neutral-styling--maximum-terminal-space-current-top-priority--next-up) is prioritized first among all open work.
+
 ### Priority 0 (P0) — CLI Completeness, Server Lifecycle & Transport Parity *(Completed — ADR 0006)*
 
 **Why first:** Establishes the complete operational spine for both human users and automated callers (including later agent skills and remote setup) without breaking existing v1 protocol compatibility.
@@ -344,7 +346,7 @@ Phases are ordered by architectural dependency, operational leverage, and risk r
 - **Tailscale Integration (`teatime server tailscale`):**
   - Implement Tailscale node status/enable/disable/auth management and authenticated Tailscale transport behind the pluggable transport trait, reusing peer-identity verification and the existing versioned Teatime protocol without custom cryptography.
 
-**Protocol / Doc Impact:** Write ADR 0011 (Transport Abstraction & Tailscale Security Boundary); update `docs/security.md`.
+**Protocol / Doc Impact:** [ADR 0011](docs/adr/0011-remote-transport-and-tailscale.md) and the [remote guide](docs/remote.md) describe transport, deployment and the tailnet boundary. Response validation is documented in [the protocol](docs/protocol.md) and [the threat model](docs/security.md).
 
 **Acceptance Criteria:**
 - Reconnection integration tests kill/sever the proxy mid-stream and verify automatic snapshot resynchronization with intact shell state.
@@ -352,9 +354,40 @@ Phases are ordered by architectural dependency, operational leverage, and risk r
 
 ---
 
-### Priority 6 (P6) — Provider-Neutral Agent Integration & Cross-Platform Validation
+### Priority 6 (P6) — Desktop UI/UX Redesign, Modern Neutral Styling & Maximum Terminal Space *(Current Top Priority — Next Up)*
 
-**Why seventh:** Once the CLI, action dispatcher, `-S`/`-C` targeting, remote setup, and migration commands are mature, agent skills become thin, reliable wrappers over well-tested Teatime primitives rather than fragile workarounds.
+**Why highest priority now:** The current GUI chrome, windows, and dialogs (`crates/teatime/src/gui/mod.rs`, `settings.rs`, `terminal.rs`) carry an unrefined initial layout and a muddy green/yellow-beige palette ("AI tint"), waste vertical and perimeter space with a multi-row toolbar and large outer margins, and present raw unstyled `egui::Window` modals and flat ungrouped settings. Redesigning the desktop UI/UX now establishes a sleek, modern, minimalist native feel where the terminal canvas comes first before wider distribution and agent workflows.
+
+**Scope & Deliverables:**
+- **Clean, Modern Neutral Visual System (Zero "AI Tint"):**
+  - Replace the muddy green/cream/mint `Chrome` palette (`crates/teatime/src/gui/mod.rs`) with crisp, true-neutral dark and light surface ramps (clean graphite/charcoal in dark mode, clean crisp neutral off-white/gray in light mode) with subtle hairline dividers, restrained accent colors, and high legibility.
+  - Refresh built-in default terminal themes (`crates/teatime-config/src/config.rs`) or add clean neutral modern defaults (while preserving backward compatibility for existing saved user theme names).
+  - Establish consistent client-side UI design tokens (spacing grid, typography hierarchy, subtle corner radii, hover/active/focus states, and quiet borderless/low-chrome controls instead of loud `1px` strokes around every widget).
+- **Maximum Terminal Viewport Space (Terminal-First Layout):**
+  - Collapse the stacked multi-row toolbar + separate tab strip + status line into a sleek, ultra-compact **single-row** tab/chrome bar (tabs first, minimal compact icon/menu triggers for sidebar, new tab, sessions, view, and settings) across all four placements (`Above`, `Below`, `Left`, `Right`) without breaking active pane layouts.
+  - Eliminate wasted outer padding around the terminal canvas (`CentralPanel` `Margin::same(9)` and heavy chrome borders) so the terminal grid runs edge-to-edge (or with minimal configurable inner padding) to maximize usable rows and columns.
+  - Replace layout-shifting banners (such as the inline Find bar that reflows the terminal) with compact floating overlays (`Find`, prefix chord indicator, connection/reconnect pill, pane jump badges, and subtle toasts) that never steal space or resize the PTY grid.
+  - Use crisp hairline split-pane dividers with a subtle active-pane focus indicator so multi-pane workspaces dedicate nearly 100% of pixels to terminal content.
+  - Consider an optional minimal/auto-hide tab bar mode when only one tab is open (configurable in settings).
+- **Intuitive, Minimalist Windows, Sidebar & Dialogs:**
+  - Redesign all modal dialogs (`Attach to a session`, `Rename tab`, `End terminal session?`, `Paste multiple lines?`, `Terminal history`) with a consistent modern modal shell: subtle backdrop scrim, centered layout, clear visual hierarchy, aligned primary/secondary/destructive actions (always including explicit Cancel and full `Enter`/`Esc` keyboard navigation), and clean list rows instead of raw button strings.
+  - Reorganize the Settings window (`crates/teatime/src/gui/settings.rs`) into intuitive grouped sections (instead of 14 flat ungrouped entries) with clean aligned setting rows, secondary descriptions, consistent spacing, and an uncluttered live preview.
+  - Redesign the first-run onboarding flow and collapsible host/session sidebar (`crates/teatime/src/gui/mod.rs`) for clear visual hierarchy, clean local/remote grouping, compact status dots, and immediate visual polish.
+  - Refine right-click context menus with clean grouping, separators, and right-aligned shortcut hints.
+
+**Protocol / Doc Impact:** Client-only presentation redesign; `teatimed` and `teatime-protocol` remain unchanged and presentation-free. Update `docs/desktop.md` and `docs/configuration.md` if any new appearance/padding/chrome-visibility options are added (with backward-compatible config defaults).
+
+**Acceptance Criteria:**
+- Visual chrome uses clean neutral dark/light palettes with zero warm/yellowish/mint tint, and maintains readable contrast in both Classic and Glass modes.
+- Terminal viewport area is measurably maximized: single-row compact chrome, no wasted outer canvas margin, and floating overlays (`Find`, prefix, toasts) do not trigger PTY resizes.
+- All four toolbar placements (`Above`, `Below`, `Left`, `Right`), split panes, sidebar toggle, context menus, modals, onboarding, and settings preserve existing layout/attachment invariants and pass all existing and new GUI/layout/config tests.
+- All workspace checks (`cargo fmt`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, headless `--no-default-features`, and release build) pass cleanly.
+
+---
+
+### Priority 7 (P7) — Provider-Neutral Agent Integration & Cross-Platform Validation
+
+**Why next after P6:** Once the desktop UI/UX, CLI, action dispatcher, `-S`/`-C` targeting, remote setup, and migration commands are mature, agent skills become thin, reliable wrappers over well-tested Teatime primitives rather than fragile workarounds.
 
 **Scope & Deliverables:**
 - **Agent Control Primitives:**
