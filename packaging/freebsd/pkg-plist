@@ -1,0 +1,4 @@
+bin/teatime
+bin/teatimed
+share/applications/io.teatime.Terminal.desktop
+share/icons/hicolor/128x128/apps/io.teatime.Terminal.png

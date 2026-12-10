@@ -78,11 +78,17 @@ TTY and GUI attachments recover from connection loss using a fresh
 snapshot. Use a `tailscale://USER@HOST` destination for Tailscale SSH.
 See the [remote guide](docs/remote.md) for deployment and tailnet setup.
 
+Run `teatime skill setup` to install the Codex workflows for session control,
+migration and remote setup. Use `--agent opencode` for OpenCode. See the
+[agent guide](docs/agents.md) for JSON commands, capture and pane input.
+
 On Linux, `make release` installs the binaries under `~/.local/bin`.
 `make install-desktop` installs the launcher and icon under the XDG data
 directory. A headless build is available with
 `cargo build --release -p teatime --no-default-features`. The independent
 `teatimed --foreground` entry point is also available.
+Run `make package` for host-specific distribution artifacts. See the
+[packaging guide](docs/packaging.md) for Linux, macOS and FreeBSD.
 
 `teatime config paths` shows the XDG storage locations. Preferences live in
 `config.json` and desktop layout lives in `desktop.json` under the state
@@ -94,9 +100,9 @@ for overrides with binding source locations and live reload. Use
 `teatime config migrate <tmux|ghostty|herd> --dry-run` to preview an import.
 See the [configuration guide](docs/configuration.md) for the Lua API and import coverage.
 
-Linux x86_64 is the current test platform. The ANSI projection implements a
-subset of xterm behavior. Exact fidelity for complex terminal applications and
-additional Unix platforms requires separate validation.
+Linux x86_64 is the local verification baseline. The platform workflow
+targets Linux, macOS and FreeBSD on x86_64 and aarch64. The ANSI projection
+implements a subset of xterm behavior.
 
 ## Development
 

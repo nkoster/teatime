@@ -1,0 +1,94 @@
+#!/bin/sh
+set -eu
+
+repo=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
+binaries=${1:-"$repo/target/release"}
+output=${2:-"$repo/target/packages"}
+mkdir -p "$output"
+output=$(CDPATH='' cd -- "$output" && pwd)
+version=$("$binaries/teatime" --version | awk '$1 == "teatime" {print $2}')
+case "$version" in
+    ""|*[!0-9.]*) printf 'Invalid release version: %s\n' "$version" >&2; exit 1 ;;
+esac
+machine=$(uname -m)
+case "$machine" in
+    amd64) machine=x86_64 ;;
+    arm64) machine=aarch64 ;;
+esac
+stage=$(mktemp -d)
+trap 'rm -rf "$stage"' EXIT
+trap 'exit 1' HUP INT TERM
+desktop="$repo/packaging/linux"
+
+stage_unix() {
+    prefix=$1
+    install -d "$prefix/bin" "$prefix/share/applications" \
+        "$prefix/share/icons/hicolor/128x128/apps" "$prefix/share/doc/teatime"
+    install -m 755 "$binaries/teatime" "$binaries/teatimed" "$prefix/bin"
+    install -m 644 "$desktop/io.teatime.Terminal.desktop" "$prefix/share/applications"
+    install -m 644 "$desktop/io.teatime.Terminal.png" "$prefix/share/icons/hicolor/128x128/apps"
+    install -m 644 "$repo/LICENSE" "$prefix/share/doc/teatime/copyright"
+}
+
+package_unix() {
+    name="teatime-$version-$1-$machine"
+    stage_unix "$stage/$name"
+    tar -C "$stage" -czf "$output/$name.tar.gz" "$name"
+}
+
+case "$(uname -s)" in
+    Linux)
+        package_unix linux
+        case "$machine" in
+            x86_64) deb_arch=amd64 ;;
+            aarch64) deb_arch=arm64 ;;
+            *) printf 'Unsupported package architecture: %s\n' "$machine" >&2; exit 1 ;;
+        esac
+        root="$stage/deb"
+        install -d "$root/DEBIAN"
+        mv "$stage/$name" "$root/usr"
+        cat > "$root/DEBIAN/control" <<CONTROL
+Package: teatime
+Version: $version
+Section: utils
+Priority: optional
+Architecture: $deb_arch
+Maintainer: Teatime contributors <nkoster@users.noreply.github.com>
+Depends: libc6 (>= 2.39), libgcc-s1, libegl1, libgl1, libfontconfig1, libwayland-client0, libx11-6, libxcursor1, libxi6, libxkbcommon0, libxkbcommon-x11-0, libxrandr2
+Recommends: openssh-client
+Homepage: https://github.com/nkoster/teatime
+Description: Native terminal emulator and persistent session multiplexer
+ Teatime runs shells in a headless daemon and attaches local or SSH clients
+ to named sessions with terminal history and split panes.
+CONTROL
+        dpkg-deb --root-owner-group --build "$root" "$output/teatime_${version}_${deb_arch}.deb"
+        ;;
+    Darwin)
+        app="$stage/Teatime.app"
+        install -d "$app/Contents/MacOS" "$app/Contents/Resources" "$stage/Teatime.iconset"
+        install -m 755 "$binaries/teatime" "$binaries/teatimed" "$app/Contents/MacOS"
+        install -m 644 "$repo/LICENSE" "$app/Contents/Resources/LICENSE"
+        sed "s/@VERSION@/$version/g" "$repo/packaging/macos/Info.plist" > "$app/Contents/Info.plist"
+        for size in 16 32 128 256 512; do
+            sips -z "$size" "$size" "$desktop/io.teatime.Terminal.png" \
+                --out "$stage/Teatime.iconset/icon_${size}x${size}.png" >/dev/null
+            retina=$((size * 2))
+            sips -z "$retina" "$retina" "$desktop/io.teatime.Terminal.png" \
+                --out "$stage/Teatime.iconset/icon_${size}x${size}@2x.png" >/dev/null
+        done
+        iconutil -c icns -o "$app/Contents/Resources/Teatime.icns" "$stage/Teatime.iconset"
+        plutil -lint "$app/Contents/Info.plist"
+        codesign --force --sign - "$app/Contents/MacOS/teatimed"
+        codesign --force --sign - "$app"
+        codesign --verify --deep --strict "$app"
+        ditto -c -k --keepParent "$app" "$output/teatime-$version-macos-$machine.zip"
+        ;;
+    FreeBSD)
+        package_unix freebsd
+        sh "$repo/packaging/freebsd/port.sh" "$version" "$output"
+        ;;
+    *)
+        printf 'Unsupported packaging OS: %s\n' "$(uname -s)" >&2
+        exit 1
+        ;;
+esac

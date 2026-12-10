@@ -4,7 +4,8 @@ pub use teatime_config::storage::{read, write};
 
 #[cfg(test)]
 pub mod tests {
-    use super::*;
+    #[cfg(feature = "gui")]
+    use super::Paths;
     use std::{
         env,
         fs::{self, DirBuilder},
@@ -30,6 +31,7 @@ pub mod tests {
             }
         }
 
+        #[cfg(feature = "gui")]
         pub fn paths(&self) -> Paths {
             Paths {
                 config: self.0.join("config"),

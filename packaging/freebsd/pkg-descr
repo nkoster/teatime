@@ -1,0 +1,4 @@
+Teatime is a native terminal emulator and multiplexer. The headless daemon
+owns PTYs and named shells so that terminal sessions persist across client
+disconnects. A graphical or command-line client can attach to local sessions
+or reach remote daemons through SSH.

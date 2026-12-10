@@ -4,7 +4,7 @@ This document provides a comprehensive, evidence-based feature gap analysis of t
 
 > **Relationship to existing roadmap:** This document expands and operationalizes the high-level phases in [docs/roadmap.md](docs/roadmap.md) with concrete feature mappings, architectural prerequisites, protocol/crate impacts, and acceptance criteria.
 >
-> **Implementation progress:** **P0** ([ADR 0006](docs/adr/0006-server-lifecycle-and-cli.md)), **P1** ([ADR 0007](docs/adr/0007-action-dispatcher-and-keybindings.md)), **P2** ([ADR 0008](docs/adr/0008-server-multiplexing-and-client-ipc.md)), **P3** ([ADR 0009](docs/adr/0009-deep-scrollback-search-and-terminal-fidelity.md)), **P4** ([ADR 0010](docs/adr/0010-layered-configuration-and-lua.md)), and **P6 (Desktop UI/UX Redesign & Maximum Terminal Space)** are implemented and verified. **P5** ([ADR 0011](docs/adr/0011-remote-transport-and-tailscale.md)) is implemented, with live tailnet verification pending. **P7 (Provider-Neutral Agent Integration & Cross-Platform Validation)** is next up.
+> **Implementation progress:** **P0** ([ADR 0006](docs/adr/0006-server-lifecycle-and-cli.md)), **P1** ([ADR 0007](docs/adr/0007-action-dispatcher-and-keybindings.md)), **P2** ([ADR 0008](docs/adr/0008-server-multiplexing-and-client-ipc.md)), **P3** ([ADR 0009](docs/adr/0009-deep-scrollback-search-and-terminal-fidelity.md)), **P4** ([ADR 0010](docs/adr/0010-layered-configuration-and-lua.md)), and **P6 (Desktop UI/UX Redesign & Maximum Terminal Space)** are implemented and verified. **P5** ([ADR 0011](docs/adr/0011-remote-transport-and-tailscale.md)) is implemented, with live tailnet verification pending. **P7** ([ADR 0012](docs/adr/0012-agent-skill-and-hook-registry.md)) is implemented and tested locally on Linux x86_64. Native CI results for the other targets are pending.
 
 ---
 
@@ -144,13 +144,10 @@ Every feature and table entry in [FEATURES.md](FEATURES.md) is mapped below to i
 
 | Feature (`FEATURES.md`) | Status | Evidence in Codebase | Gap & Engineering Notes |
 |---|---|---|---|
-| Skill setup command (`teatime skill setup`) | **Not implemented** | — | No `skill` subcommand or embedded skill templates. |
-| Detect existing skill installation and report unchanged status | **Not implemented** | — | Needs idempotent content-hash/version comparison and structured unchanged/updated/installed reporting. |
-| Agent-specific skill locations and command hooks | **Not implemented** | — | Needs a small provider registry mapping supported agents to skill directories and hook configurations. |
-| Skip hooks for agents that lack them | **Not implemented** | — | Part of provider capability metadata in the skill registry. |
-| Allow agents to invoke terminal management and configuration commands | **Partially implemented** | `crates/teatime/src/main.rs`, `tests/commands.rs` | Scriptable `new`, `list`, `kill`, `config show\|validate\|paths\|set` exist with clean exit codes. **Missing:** machine-readable `--json` output, non-interactive `capture`/`history` CLI read, `pane.send_key`/`send-text`, multiplexer commands, and `-S`/`-C` targeting. |
-| Agent-assisted configuration migration and remote server setup | **Not implemented** | — | Depends on skill definitions + deterministic CLI primitives for migration validation and remote setup. |
-| Proposed: provider-neutral integration with Codex as first target | **Not implemented** | — | Design requirement: define a provider-neutral adapter interface with Codex skill paths as the first concrete target. |
+| Skill setup and installation status | **Implemented** | [Agent guide](docs/agents.md), `crates/teatime/src/skill.rs` | The installer embeds skills, compares SHA-256 hashes, and reports `unchanged` on idempotent runs. Check mode reports the on-disk status. |
+| Provider-specific paths and command hooks | **Implemented** | [ADR 0012](docs/adr/0012-agent-skill-and-hook-registry.md) | Codex is the default adapter and installs a startup hook. OpenCode uses its own skill directory and reports `skipped` for hooks. |
+| Scriptable terminal and configuration management | **Implemented** | `crates/teatime/src/main.rs`, `crates/teatime/tests/commands.rs` | JSON management results, GUI actions, bounded capture, and one-shot pane input use local or remote targets as appropriate. |
+| Agent-assisted migration and remote setup | **Implemented** | `packaging/skills/` | The bundled workflows use migration preview, validated import, remote deployment and connectivity checks. |
 
 ### 2.7 Proposed Teatime Architecture
 
@@ -185,7 +182,7 @@ Before implementing major roadmap items, the following structural decisions shou
 5. **ADR 0011 — Pluggable Remote Transport, Auto-Reconnect & Tailscale Boundary**
    - **Problem:** `Target::Ssh` is GUI-only, lacks auto-reconnect, and Tailscale requires a security boundary beyond OpenSSH.
    - **Design direction:** Unify `Target` (`Local`, `Ssh`, future `Tailscale`) across CLI and GUI; add bounded exponential backoff + snapshot resync for streaming attachments; require `cargo-fuzz` coverage of `teatime-protocol` and the VT parser before enabling any non-SSH network transport (per `docs/security.md`).
-6. **ADR 0011 — Provider-Neutral Agent Skill & Hook Registry**
+6. **ADR 0012 — Provider-Neutral Agent Skill & Hook Registry**
    - **Problem:** Agents need safe, idempotent skill installation and machine-readable terminal control without coupling Teatime to one AI vendor.
    - **Design direction:** Define a declarative provider descriptor (name, skill directory, optional hook config format) with Codex as the first target, strict file permission checks, idempotent diff detection, and `--json` output on control commands.
 
@@ -194,8 +191,6 @@ Before implementing major roadmap items, the following structural decisions shou
 ## 4. Prioritized Implementation Roadmap
 
 Phases are ordered by architectural dependency, operational leverage, and risk reduction. Every phase must keep `teatimed` graphics-free, maintain `docs/protocol.md` and `docs/adr/` in sync, and pass `cargo fmt`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, headless builds (`--no-default-features`), and `cargo build --workspace --release`.
-
-> **Next Up:** [Priority 7 (P7) — Provider-Neutral Agent Integration & Cross-Platform Validation](#priority-7-p7--provider-neutral-agent-integration--cross-platform-validation) is next after P6.
 
 ### Priority 0 (P0) — CLI Completeness, Server Lifecycle & Transport Parity *(Completed — ADR 0006)*
 
@@ -386,6 +381,10 @@ Phases are ordered by architectural dependency, operational leverage, and risk r
 ---
 
 ### Priority 7 (P7) — Provider-Neutral Agent Integration & Cross-Platform Validation
+
+The [agent guide](docs/agents.md) documents the CLI contracts and provider
+paths. The [packaging guide](docs/packaging.md) documents release artifacts
+and links to the platform matrix.
 
 **Why next after P6:** Once the desktop UI/UX, CLI, action dispatcher, `-S`/`-C` targeting, remote setup, and migration commands are mature, agent skills become thin, reliable wrappers over well-tested Teatime primitives rather than fragile workarounds.
 
