@@ -158,8 +158,10 @@ const CONFIG_USAGE: &str = "Usage: teatime config [SUBCOMMAND] [--json]
 Subcommands:
   (none)                    Open graphical settings
   show                      Print the effective configuration as JSON
-  validate                  Validate the current configuration file
-  bindings                  List active keybindings with action, arguments and source
+  validate                  Validate config.json and init.lua
+  bindings, list-bindings    List active keybindings with action, arguments and source
+  migrate SOURCE [--file PATH] [--dry-run]
+                            Import tmux, Ghostty, or Herdr configuration
   paths                     Show XDG configuration, state, cache and runtime paths
   set KEY JSON              Update a setting, e.g. appearance.toolbar '\"left\"'
   import-theme FILE         Import a Teatime JSON theme
