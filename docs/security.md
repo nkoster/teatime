@@ -21,9 +21,14 @@ directory on the wire. The daemon should therefore start without unnecessary
 secrets in its environment. A child is an ordinary same-user program.
 
 Frame sizes are checked before allocation. Connection count, session count,
-parser scrollback, terminal size, PTY input and subscriber queues are bounded.
-The model synthesizes display output from parsed state. Clipboard, title and
-hyperlink escape requests are discarded. Graphical clipboard access is driven
-by user interaction. Further terminal escape and parser auditing, fuzzing and
-operation under hostile terminal output are required before offering a network
-listener outside SSH.
+pane count, attachment count, parser scrollback, terminal size, PTY input and
+subscriber queues are bounded. Graphical clients expose a per-client control
+socket under `$XDG_RUNTIME_DIR/teatime/clients/` (`0o700` directory, `0o600`
+socket) with the same peer-UID verification (`verify_peer`), 64 KiB frame size
+cap, and 5-second I/O deadline so `-C/--client` action dispatch cannot cross
+Unix user boundaries or depend on `teatimed` graphics state. The model
+synthesizes display output from parsed state. Clipboard, title and hyperlink
+escape requests are discarded. Graphical clipboard access is driven by user
+interaction. Further terminal escape and parser auditing, fuzzing and operation
+under hostile terminal output are required before offering a network listener
+outside SSH.
