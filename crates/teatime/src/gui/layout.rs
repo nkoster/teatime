@@ -571,20 +571,33 @@ impl Window {
     }
 
     pub fn detach(&mut self, session: &Session) {
-        if let Some(tab) = self.tabs.get_mut(self.active) {
-            if matches!(&tab.root, Pane::Terminal(candidate) if candidate == session) {
-                self.tabs.remove(self.active);
-                self.active = self.active.min(self.tabs.len().saturating_sub(1));
+        self.remove_session(session);
+    }
+
+    pub fn remove_session(&mut self, session: &Session) -> bool {
+        let Some(tab_idx) = self.tabs.iter().position(|tab| tab.root.contains(session)) else {
+            return false;
+        };
+        if matches!(&self.tabs[tab_idx].root, Pane::Terminal(candidate) if candidate == session) {
+            self.tabs.remove(tab_idx);
+            if self.tabs.is_empty() {
+                self.active = 0;
+            } else if tab_idx < self.active {
+                self.active -= 1;
             } else {
-                if tab.zoomed.as_ref() == Some(session) {
-                    tab.zoomed = None;
-                }
-                tab.root.remove(session);
-                if tab.root.count() <= 1 {
-                    tab.zoomed = None;
-                }
+                self.active = self.active.min(self.tabs.len() - 1);
+            }
+        } else {
+            let tab = &mut self.tabs[tab_idx];
+            if tab.zoomed.as_ref() == Some(session) {
+                tab.zoomed = None;
+            }
+            tab.root.remove(session);
+            if tab.root.count() <= 1 {
+                tab.zoomed = None;
             }
         }
+        true
     }
 
     pub fn close_active_tab(&mut self) -> Vec<Session> {
@@ -1015,5 +1028,47 @@ mod tests {
         assert!(!win.move_active_tab(TabMoveDirection::Left));
         assert!(win.move_active_tab(TabMoveDirection::Right));
         assert_eq!(win.active, 1);
+    }
+
+    #[test]
+    fn remove_session_closes_panes_and_background_tabs_cleanly() {
+        let mut win = Window::new(0);
+        let a = sess("a");
+        let b = sess("b");
+        let c = sess("c");
+        let d = sess("d");
+
+        win.add(a.clone());
+        assert!(win.tabs[0].root.split(&a, b.clone(), Axis::Horizontal));
+        assert!(win.tabs[0].toggle_zoom(&b));
+        win.add(c.clone());
+        win.add(d.clone());
+        // Active tab is tab 2 (d); tab 0 has zoomed split (a | b), tab 1 has (c).
+        assert_eq!(win.active, 2);
+
+        // Removing a zoomed pane in a background tab unzooms and leaves its sibling.
+        assert!(win.remove_session(&b));
+        assert_eq!(win.active, 2);
+        assert_eq!(win.tabs.len(), 3);
+        assert_eq!(win.tabs[0].zoomed, None);
+        assert!(matches!(&win.tabs[0].root, Pane::Terminal(s) if s == &a));
+
+        // Removing a background tab before `active` shifts `active` so the user stays on `d`.
+        assert!(win.remove_session(&c));
+        assert_eq!(win.tabs.len(), 2);
+        assert_eq!(win.active, 1);
+        assert_eq!(win.tabs[win.active].root.first(), &d);
+
+        // Removing the active tab clamps `active` to the remaining tab `a`.
+        assert!(win.remove_session(&d));
+        assert_eq!(win.tabs.len(), 1);
+        assert_eq!(win.active, 0);
+        assert_eq!(win.tabs[0].root.first(), &a);
+
+        // Removing the last session empties the window cleanly.
+        assert!(win.remove_session(&a));
+        assert!(win.tabs.is_empty());
+        assert_eq!(win.active, 0);
+        assert!(!win.remove_session(&a));
     }
 }

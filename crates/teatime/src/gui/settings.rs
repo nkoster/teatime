@@ -1147,8 +1147,8 @@ fn behavior_page(ui: &mut Ui, config: &mut Config, chrome: Chrome) {
         setting_row(
             ui,
             chrome,
-            "Notify on shell exit",
-            "Display a status pill when the active shell process terminates",
+            "Notify on non-zero shell exit",
+            "Display a notice when a shell exits with a non-zero status while other panes remain open",
             |ui| {
                 ui.checkbox(&mut config.terminal.notify_on_exit, "");
             },

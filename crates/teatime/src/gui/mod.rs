@@ -86,7 +86,6 @@ pub fn run(
     } else {
         (None, None)
     };
-    let fresh = desktop.is_none();
     let desktop = desktop.unwrap_or_default();
     let transparency = integration::desktop_transparency();
     let geometry = if settings_only {
@@ -162,7 +161,6 @@ pub fn run(
         show_settings: false,
         settings_only,
         settings,
-        fresh,
         initialized: false,
         icon,
         selected_icon: None,
@@ -537,7 +535,6 @@ struct App {
     show_settings: bool,
     settings_only: bool,
     settings: Settings,
-    fresh: bool,
     initialized: bool,
     icon: Arc<egui::IconData>,
     selected_icon: Option<Icon>,
@@ -649,7 +646,7 @@ impl App {
         }
         if !self.initialized {
             self.initialized = true;
-            if self.fresh && self.desktop.sessions().is_empty() {
+            if self.desktop.sessions().is_empty() {
                 self.dispatch(&ctx, ui, 0, Action::TabNew { host: None });
             } else {
                 let sessions = self
@@ -665,6 +662,9 @@ impl App {
         }
         self.poll_results();
         self.poll_control_commands(&ctx, ui);
+        if self.reap_exited_terminals(&ctx) {
+            return;
+        }
         self.control_meta
             .windows
             .store(self.desktop.windows.len(), Ordering::Relaxed);
@@ -743,6 +743,9 @@ impl App {
                 }
             }
             ChildView::Terminal(id) => {
+                if self.reap_exited_terminals(&ctx) {
+                    return;
+                }
                 let Some(index) = self
                     .desktop
                     .windows
@@ -1702,6 +1705,74 @@ impl App {
         }
     }
 
+    fn reap_exited_terminals(&mut self, ctx: &egui::Context) -> bool {
+        let exited: Vec<(Session, i32)> = self
+            .terminals
+            .iter()
+            .filter_map(|(session, terminal)| match terminal.status() {
+                Status::Exited(code) => Some((session.clone(), code)),
+                _ => None,
+            })
+            .collect();
+        if exited.is_empty() {
+            return false;
+        }
+        for (session, _) in &exited {
+            self.terminals.remove(session);
+            if matches!(&self.popup, Some(Popup::End { session: target, .. }) if target == session)
+            {
+                self.popup = None;
+            }
+        }
+        let outcome = reap_exited_from_desktop(&mut self.desktop, &mut self.focused, &exited);
+        for win_id in &outcome.closed_windows {
+            if self.pane_overlay == Some(*win_id) {
+                self.pane_overlay = None;
+            }
+            if self.find.as_ref().is_some_and(|f| f.window_id == *win_id) {
+                self.find = None;
+            }
+            ctx.request_repaint_of(ViewportId::ROOT);
+        }
+        for win_id in &outcome.affected_windows {
+            if let Some(win_idx) = self.desktop.windows.iter().position(|w| w.id == *win_id) {
+                if self.desktop.windows[win_idx].tabs.is_empty() {
+                    if self.pane_overlay == Some(*win_id) {
+                        self.pane_overlay = None;
+                    }
+                    if self.find.as_ref().is_some_and(|f| f.window_id == *win_id) {
+                        self.find = None;
+                    }
+                } else {
+                    if self.pane_overlay == Some(*win_id)
+                        && self.desktop.windows[win_idx]
+                            .tabs
+                            .get(self.desktop.windows[win_idx].active)
+                            .is_none_or(|t| t.root.count() <= 1)
+                    {
+                        self.pane_overlay = None;
+                    }
+                    if let Some(next) = self.active(win_idx)
+                        && let Some(terminal) = self.terminals.get_mut(&next)
+                    {
+                        terminal.request_focus();
+                    }
+                }
+                ctx.request_repaint_of(window_viewport(*win_id));
+            }
+        }
+        if outcome.close_root {
+            ctx.send_viewport_cmd_to(ViewportId::ROOT, ViewportCommand::Close);
+            return true;
+        }
+        if let Some(code) = outcome.last_nonzero
+            && self.config.terminal.notify_on_exit
+        {
+            self.notice = Some((format!("Shell exited ({code})."), Instant::now()));
+        }
+        false
+    }
+
     fn close_window(&mut self, index: usize) {
         let window = self.desktop.windows.remove(index);
         self.focused.remove(&window.id);
@@ -2426,6 +2497,51 @@ impl App {
             });
         }
     }
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct ExitedReapOutcome {
+    closed_windows: Vec<u64>,
+    affected_windows: Vec<u64>,
+    close_root: bool,
+    last_nonzero: Option<i32>,
+}
+
+fn reap_exited_from_desktop(
+    desktop: &mut Desktop,
+    focused: &mut BTreeMap<u64, Session>,
+    exited: &[(Session, i32)],
+) -> ExitedReapOutcome {
+    let mut outcome = ExitedReapOutcome::default();
+    for (session, code) in exited {
+        focused.retain(|_, active| active != session);
+        let Some(win_idx) = desktop
+            .windows
+            .iter_mut()
+            .position(|window| window.remove_session(session))
+        else {
+            continue;
+        };
+        let win_id = desktop.windows[win_idx].id;
+        if desktop.windows[win_idx].tabs.is_empty() && win_idx > 0 {
+            desktop.windows.remove(win_idx);
+            focused.remove(&win_id);
+            outcome.affected_windows.retain(|id| *id != win_id);
+            outcome.closed_windows.push(win_id);
+        } else {
+            if !outcome.affected_windows.contains(&win_id) {
+                outcome.affected_windows.push(win_id);
+            }
+            if !desktop.windows[win_idx].tabs.is_empty() && *code != 0 {
+                outcome.last_nonzero = Some(*code);
+            }
+        }
+    }
+    if desktop.windows.len() == 1 && desktop.windows[0].tabs.is_empty() {
+        outcome.close_root = true;
+        outcome.last_nonzero = None;
+    }
+    outcome
 }
 
 fn update_geometry(window: &mut Window, ctx: &egui::Context) {
@@ -3924,5 +4040,94 @@ mod tests {
             ]
         );
         assert_eq!(events, vec![Event::Text("x".into())]);
+    }
+
+    #[test]
+    fn reap_exited_closes_panes_tabs_child_windows_and_last_root_window() {
+        let sess = |name: &str| Session {
+            name: name.into(),
+            host: None,
+        };
+        let a = sess("a");
+        let b = sess("b");
+        let c = sess("c");
+        let d = sess("d");
+
+        let mut desktop = Desktop::default();
+        desktop.windows[0].add(a.clone());
+        assert!(
+            desktop.windows[0].tabs[0]
+                .root
+                .split(&a, b.clone(), Axis::Horizontal)
+        );
+        desktop.windows[0].add(c.clone());
+        let mut child = Window::new(1);
+        child.add(d.clone());
+        let child_id = child.id;
+        desktop.windows.push(child);
+
+        let mut focused = BTreeMap::new();
+        focused.insert(0, b.clone());
+        focused.insert(child_id, d.clone());
+
+        // Exited split pane in background tab removes only that pane and reports non-zero exit.
+        let out = reap_exited_from_desktop(&mut desktop, &mut focused, &[(b.clone(), 1)]);
+        assert!(!out.close_root);
+        assert_eq!(out.affected_windows, vec![0]);
+        assert_eq!(out.last_nonzero, Some(1));
+        assert!(!focused.contains_key(&0));
+        assert!(matches!(&desktop.windows[0].tabs[0].root, Pane::Terminal(s) if s == &a));
+        assert_eq!(desktop.windows[0].active, 1);
+
+        // Exited active tab in root window closes that tab and keeps the remaining tab `a`.
+        let out = reap_exited_from_desktop(&mut desktop, &mut focused, &[(c.clone(), 0)]);
+        assert!(!out.close_root);
+        assert_eq!(out.last_nonzero, None);
+        assert_eq!(desktop.windows[0].tabs.len(), 1);
+        assert_eq!(desktop.windows[0].active, 0);
+
+        // Exited last pane in child window closes the child window without closing root.
+        let out = reap_exited_from_desktop(&mut desktop, &mut focused, &[(d.clone(), 0)]);
+        assert!(!out.close_root);
+        assert_eq!(out.closed_windows, vec![child_id]);
+        assert_eq!(desktop.windows.len(), 1);
+        assert!(!focused.contains_key(&child_id));
+
+        // Exited last pane in the only remaining (root) window closes the root window.
+        let out = reap_exited_from_desktop(&mut desktop, &mut focused, &[(a.clone(), 0)]);
+        assert!(out.close_root);
+        assert!(desktop.windows[0].tabs.is_empty());
+        assert_eq!(out.last_nonzero, None);
+    }
+
+    #[test]
+    fn reap_exited_in_root_window_does_not_close_other_open_child_windows() {
+        let a = Session {
+            name: "a".into(),
+            host: None,
+        };
+        let b = Session {
+            name: "b".into(),
+            host: None,
+        };
+        let mut desktop = Desktop::default();
+        desktop.windows[0].add(a.clone());
+        let mut child = Window::new(1);
+        child.add(b.clone());
+        let child_id = child.id;
+        desktop.windows.push(child);
+        let mut focused = BTreeMap::new();
+
+        // Root window becomes empty while child window is still open -> do not close app.
+        let out = reap_exited_from_desktop(&mut desktop, &mut focused, &[(a, 0)]);
+        assert!(!out.close_root);
+        assert!(desktop.windows[0].tabs.is_empty());
+        assert_eq!(desktop.windows.len(), 2);
+
+        // Once the child window's last shell also exits, root closes cleanly.
+        let out = reap_exited_from_desktop(&mut desktop, &mut focused, &[(b, 130)]);
+        assert!(out.close_root);
+        assert_eq!(out.closed_windows, vec![child_id]);
+        assert_eq!(desktop.windows.len(), 1);
     }
 }
