@@ -1,5 +1,9 @@
 # Roadmap
 
+**Completed desktop fixes.** `Ctrl+Tab` cycles through panes, the selected
+terminal gets keyboard focus on every switch or keyboard split, and scrollback
+keeps its position during new output. See the [desktop regression acceptance criteria](../ROADMAP.md#desktop-input-regressions-highest-priority).
+
 1. Headless foundation. Validate a persistent named shell, attach and detach,
    screen reconnect, resize and cleanup on Linux.
 2. Reliability and robustness. Exercise lifecycle races, bounded I/O, malformed

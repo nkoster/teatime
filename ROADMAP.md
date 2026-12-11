@@ -4,6 +4,8 @@ This document provides a comprehensive, evidence-based feature gap analysis of t
 
 > **Relationship to existing roadmap:** This document expands and operationalizes the high-level phases in [docs/roadmap.md](docs/roadmap.md) with concrete feature mappings, architectural prerequisites, protocol/crate impacts, and acceptance criteria.
 >
+> **Latest completed work:** [Desktop input regressions](#desktop-input-regressions-highest-priority), including immediate focus after keyboard splits.
+>
 > **Implementation progress:** **P0** ([ADR 0006](docs/adr/0006-server-lifecycle-and-cli.md)), **P1** ([ADR 0007](docs/adr/0007-action-dispatcher-and-keybindings.md)), **P2** ([ADR 0008](docs/adr/0008-server-multiplexing-and-client-ipc.md)), **P3** ([ADR 0009](docs/adr/0009-deep-scrollback-search-and-terminal-fidelity.md)), **P4** ([ADR 0010](docs/adr/0010-layered-configuration-and-lua.md)), **P6 (Desktop UI/UX Redesign & Maximum Terminal Space)**, and **P8** ([ADR 0013](docs/adr/0013-terminator-default-keybindings.md)) are implemented and verified. **P5** ([ADR 0011](docs/adr/0011-remote-transport-and-tailscale.md)) is implemented, with live tailnet verification pending. **P7** ([ADR 0012](docs/adr/0012-agent-skill-and-hook-registry.md)) is implemented and tested locally on Linux x86_64 (native CI results for the other targets are pending).
 
 ---
@@ -190,7 +192,18 @@ Before implementing major roadmap items, the following structural decisions shou
 
 ## 4. Prioritized Implementation Roadmap
 
-Phases are ordered by architectural dependency, operational leverage, and risk reduction. Every phase must keep `teatimed` graphics-free, maintain `docs/protocol.md` and `docs/adr/` in sync, and pass `cargo fmt`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, headless builds (`--no-default-features`), and `cargo build --workspace --release`.
+After the desktop regression fixes, phases are ordered by architectural dependency, operational leverage, and risk reduction. Every phase must keep `teatimed` graphics-free, maintain `docs/protocol.md` and `docs/adr/` in sync, and pass `cargo fmt`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, headless builds (`--no-default-features`), and `cargo build --workspace --release`.
+
+### Desktop Input Regressions (Highest Priority)
+
+| Reported bug | Acceptance criterion |
+|---|---|
+| `Ctrl+Tab` switches panes only on the first press. | With three or more split panes open, successive `Ctrl+Tab` presses advance one pane at a time and wrap from the last pane to the first. Verify reverse cycling with `Ctrl+Shift+Tab` as well. |
+| `Ctrl+Tab` selects a new pane without moving keyboard focus to its terminal view. | After every switch, the newly selected pane shows focus and immediately receives typed input without a mouse click. |
+| A keyboard split can leave focus in the previous pane. | The split shortcut selects and focuses the new terminal view immediately for both split directions, including while its shell connects. |
+| Scrolling can jump unexpectedly to the top or bottom. | Mouse wheel and touchpad scrolling move through scrollback in the intended direction in proportion to the input. Reading older output keeps the viewport anchored as new output arrives, and the viewport follows live output at the bottom. |
+
+Regression tests cover repeated cycling, keyboard input routing, touchpad deltas, and scrollback anchoring. Native X11 verification covered both keyboard splits, repeated pane switches, and mouse-wheel scrolling during new output. The client owns focus and viewport behavior, and the server owns terminal history. [ADR 0014](docs/adr/0014-anchored-scrollback.md) describes the negotiated scrollback pages and older-daemon fallback.
 
 ### Priority 0 (P0) — CLI Completeness, Server Lifecycle & Transport Parity *(Completed — ADR 0006)*
 
@@ -351,7 +364,7 @@ Phases are ordered by architectural dependency, operational leverage, and risk r
 
 ### Priority 6 (P6) — Desktop UI/UX Redesign, Modern Neutral Styling & Maximum Terminal Space *(Completed)*
 
-**Why highest priority now:** The current GUI chrome, windows, and dialogs (`crates/teatime/src/gui/mod.rs`, `settings.rs`, `terminal.rs`) carry an unrefined initial layout and a muddy green/yellow-beige palette ("AI tint"), waste vertical and perimeter space with a multi-row toolbar and large outer margins, and present raw unstyled `egui::Window` modals and flat ungrouped settings. Redesigning the desktop UI/UX now establishes a sleek, modern, minimalist native feel where the terminal canvas comes first before wider distribution and agent workflows.
+**Motivation:** The original GUI chrome, windows, and dialogs (`crates/teatime/src/gui/mod.rs`, `settings.rs`, `terminal.rs`) used a green/yellow-beige palette, a multi-row toolbar, large outer margins, unstyled `egui::Window` modals, and flat settings. The redesign prioritized terminal space before wider distribution and agent workflows.
 
 **Scope & Deliverables:**
 - **Clean, Modern Neutral Visual System (Zero "AI Tint"):**
@@ -410,7 +423,7 @@ and links to the platform matrix.
 
 ### Priority 8 (P8) — Terminator-Compatible Default Keybindings & Split-Pane Ergonomics *(Completed — ADR 0013)*
 
-**Why highest priority now:** Teatime previously exposed split-screen, pane navigation, zooming, and tab navigation almost exclusively through two-chord tmux-style `Prefix` (`Ctrl+B …`) sequences, with no keyboard pane resizing or direct single-chord split shortcuts. Adopting GNOME Terminator's well-known direct keybindings as built-in defaults makes split-pane workflows immediate and ergonomic out of the box while keeping `Prefix` sequences intact for tmux-style users.
+**Motivation:** Teatime previously exposed split-screen, pane navigation, zooming, and tab navigation almost exclusively through two-chord tmux-style `Prefix` (`Ctrl+B …`) sequences, with no keyboard pane resizing or direct single-chord split shortcuts. GNOME Terminator's direct keybindings make split-pane workflows accessible through a single chord and preserve `Prefix` sequences for tmux-style users.
 
 **Scope & Deliverables:**
 - **Terminator-Compatible Built-In Default Keybindings (`crates/teatime-config/src/keybind.rs`):**
