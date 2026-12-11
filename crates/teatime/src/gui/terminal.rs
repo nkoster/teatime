@@ -1,14 +1,14 @@
 use std::{io, path::PathBuf, process::Stdio, sync::Arc, time::Duration};
 
 use eframe::egui::{
-    self, Color32, Event, FontId, Key, Modifiers, PointerButton, Pos2, Rect, Response, Sense,
-    Stroke, Ui, Vec2, pos2, text::LayoutJob, vec2,
+    self, Color32, Event, EventFilter, FontId, Key, Modifiers, MouseWheelUnit, PointerButton, Pos2,
+    Rect, Response, Sense, Stroke, Ui, Vec2, pos2, text::LayoutJob, vec2,
 };
 use teatime_protocol::{
     ANSI_DISPLAY, ErrorCode, HISTORY, HyperlinkSpan, MAX_COLS, MAX_HISTORY, MAX_INPUT, MAX_ROWS,
-    MAX_SCROLLBACK_SLICE, MULTI_ATTACH, Message, Name, PaneTarget, SCROLLBACK,
-    SEARCH_CASE_SENSITIVE, SEARCH_REGEX, SearchHit, Size, TERMINAL_META, invalid,
-    validate_hyperlink_uri,
+    MAX_SCROLLBACK_SLICE, MULTI_ATTACH, Message, Name, PaneTarget, SCROLLBACK, SCROLLBACK_PAGE,
+    SEARCH_CASE_SENSITIVE, SEARCH_REGEX, ScrollbackPage, ScrollbackPosition, SearchHit, Size,
+    TERMINAL_META, invalid, validate_hyperlink_uri,
 };
 use tokio::{
     runtime::Handle,
@@ -32,7 +32,24 @@ use crate::{
 
 const INPUT_QUEUE: usize = 32;
 const MAX_PASTE: usize = 64 * 1024;
-const SCROLL_WHEEL_LINES: u32 = 3;
+const SCROLL_WHEEL_LINES: f32 = 3.0;
+const TERMINAL_FOCUS_FILTER: EventFilter = EventFilter {
+    tab: true,
+    horizontal_arrows: true,
+    vertical_arrows: true,
+    escape: true,
+};
+
+fn lock_terminal_focus(ui: &Ui, response: &Response) {
+    // Keep Tab, Shift+Tab, arrow keys, and Escape inside the terminal instead of
+    // letting egui's built-in widget focus navigation move focus to chrome widgets.
+    ui.memory_mut(|memory| memory.set_focus_lock_filter(response.id, TERMINAL_FOCUS_FILTER));
+    // egui only applies `set_focus_lock_filter` once the widget also had focus on
+    // the previous frame, so trigger one immediate pass right after gaining focus.
+    if response.gained_focus() {
+        ui.ctx().request_repaint();
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SearchMatch {
@@ -135,21 +152,48 @@ impl Connection {
         }
     }
 
-    pub async fn scrollback_slice(
+    async fn scrollback_page(
         &self,
         name: Name,
-        offset: u32,
-        limit: u16,
-    ) -> io::Result<(u32, u32, Vec<String>)> {
+        req: ScrollRequest,
+    ) -> io::Result<(ScrollbackPage, bool)> {
         self.prepare().await?;
-        let mut client =
-            Client::connect_with_timeout(&self.target, ANSI_DISPLAY | SCROLLBACK, IO_TIMEOUT)
+        let mut client = Client::connect_negotiated(
+            &self.target,
+            ANSI_DISPLAY,
+            SCROLLBACK | SCROLLBACK_PAGE,
+            IO_TIMEOUT,
+        )
+        .await?;
+        let target = PaneTarget::Session(name);
+        if client.supports(SCROLLBACK_PAGE) {
+            client
+                .send(Message::ScrollbackPageQuery {
+                    target,
+                    position: req.position,
+                    before: req.before,
+                    limit: req.limit,
+                })
                 .await?;
+            return match client.receive().await? {
+                Message::ScrollbackPage(page) => Ok((page, true)),
+                _ => Err(invalid("unexpected scrollback page response")),
+            };
+        }
+        if !client.supports(SCROLLBACK) {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "daemon has no paginated scrollback",
+            ));
+        }
+        let offset = req
+            .legacy_offset
+            .saturating_sub(u32::from(req.limit - req.before));
         client
             .send(Message::ScrollbackQuery {
-                target: PaneTarget::Session(name),
+                target,
                 offset,
-                limit: limit.clamp(1, MAX_SCROLLBACK_SLICE),
+                limit: req.limit,
             })
             .await?;
         match client.receive().await? {
@@ -157,7 +201,19 @@ impl Connection {
                 total_lines,
                 offset,
                 rows,
-            } => Ok((total_lines, offset, rows)),
+            } => Ok((
+                ScrollbackPage {
+                    first: 0,
+                    live: u64::from(total_lines),
+                    start: u64::from(
+                        total_lines
+                            .saturating_sub(offset)
+                            .saturating_sub(rows.len() as u32),
+                    ),
+                    rows,
+                },
+                false,
+            )),
             _ => Err(invalid("unexpected scrollback slice response")),
         }
     }
@@ -274,35 +330,186 @@ impl RenderedRow {
 
 #[derive(Clone, Debug, Default)]
 struct ScrollbackCache {
-    total_lines: u32,
-    /// Global line index of `rows[0]`.
-    start_line: u32,
+    first: u64,
+    live: u64,
+    start: u64,
     rows: Vec<Arc<RenderedRow>>,
-    cols: u16,
+    request: Option<ScrollRequest>,
+    includes_live: bool,
     supported: bool,
 }
 
 impl ScrollbackCache {
-    fn get_global(&self, global_line: u32) -> Option<&RenderedRow> {
-        let idx = global_line.checked_sub(self.start_line)? as usize;
+    fn row(&self, line: u64) -> Option<&RenderedRow> {
+        let idx = usize::try_from(line.checked_sub(self.start)?).ok()?;
         self.rows.get(idx).map(Arc::as_ref)
     }
 
-    fn covers(&self, start_line: u32, end_line: u32, cols: u16) -> bool {
-        if self.cols != cols {
+    fn covers(&self, top: u64, rows: u16, cols: u16) -> bool {
+        let Some(request) = self
+            .request
+            .filter(|req| req.cols == cols && req.rows >= rows)
+        else {
             return false;
-        }
-        let cached_end = self.start_line.saturating_add(self.rows.len() as u32);
-        start_line >= self.start_line && end_line <= cached_end
+        };
+        let cached_end = self.start.saturating_add(self.rows.len() as u64);
+        let end = top.saturating_add(u64::from(rows));
+        let end = if self.includes_live {
+            if self.rows.len() < usize::from(request.limit) {
+                end.min(cached_end)
+            } else {
+                end
+            }
+        } else {
+            end.min(self.live)
+        };
+        self.start <= top && top < cached_end && end <= cached_end
+    }
+
+    fn retained(&self) -> u32 {
+        (self.live - self.first) as u32
     }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ScrollRequest {
-    offset: u32,
+    position: ScrollbackPosition,
+    legacy_offset: u32,
+    before: u16,
     limit: u16,
+    rows: u16,
     cols: u16,
-    serial: u64,
+    epoch: u64,
+}
+
+#[derive(Default)]
+struct ScrollViewport {
+    // Keep painting the current top and page until the requested rows arrive.
+    requested: Option<ScrollbackPosition>,
+    top: Option<u64>,
+    page: Arc<ScrollbackCache>,
+    fraction: f32,
+    epoch: u64,
+}
+
+impl ScrollViewport {
+    fn follow_live(&mut self) {
+        if self.requested.take().is_some() {
+            self.epoch = self.epoch.wrapping_add(1);
+        }
+        self.top = None;
+        self.fraction = 0.0;
+    }
+
+    fn wheel(&mut self, unit: MouseWheelUnit, delta: f32, cell_height: f32, rows: u16) {
+        let lines = match unit {
+            MouseWheelUnit::Point => delta / cell_height,
+            MouseWheelUnit::Line => delta * SCROLL_WHEEL_LINES,
+            MouseWheelUnit::Page => delta * f32::from(rows),
+        };
+        if lines.is_finite() {
+            let mut accumulated = self.fraction + lines;
+            if self.requested.is_none() {
+                accumulated = accumulated.max(0.0);
+            }
+            let whole = accumulated as i32;
+            self.fraction = accumulated.fract();
+            self.move_lines(whole);
+        }
+    }
+
+    fn move_lines(&mut self, lines: i32) {
+        if lines == 0 {
+            return;
+        }
+        match self.requested {
+            Some(ScrollbackPosition::Line(top)) => {
+                let top = top
+                    .saturating_add_signed(-i64::from(lines))
+                    .max(self.page.first);
+                self.requested = Some(ScrollbackPosition::Line(top));
+            }
+            position => {
+                let offset = match position {
+                    Some(ScrollbackPosition::BeforeLive(offset)) => offset,
+                    _ => 0,
+                }
+                .saturating_add_signed(lines);
+                if offset == 0 {
+                    self.follow_live();
+                } else {
+                    self.requested = Some(ScrollbackPosition::BeforeLive(offset));
+                }
+            }
+        }
+    }
+
+    fn request(&self, rows: u16, cols: u16) -> Option<ScrollRequest> {
+        let position = self.requested?;
+        let limit = rows.saturating_mul(4).clamp(128, MAX_SCROLLBACK_SLICE);
+        let before = (limit - rows) / 2;
+        let legacy_offset = match position {
+            ScrollbackPosition::BeforeLive(offset) => offset,
+            ScrollbackPosition::Line(top) => self.page.live.saturating_sub(top) as u32,
+        };
+        Some(ScrollRequest {
+            position,
+            legacy_offset,
+            before,
+            limit,
+            rows,
+            cols,
+            epoch: self.epoch,
+        })
+    }
+
+    fn update(
+        &mut self,
+        incoming: &Arc<ScrollbackCache>,
+        rows: u16,
+        cols: u16,
+    ) -> Option<ScrollRequest> {
+        let request = self.request(rows, cols)?;
+        if !incoming.supported {
+            self.follow_live();
+            return None;
+        }
+        if let ScrollbackPosition::Line(top) = request.position
+            && top < self.page.live
+            && self.page.covers(top, rows, cols)
+        {
+            self.top = Some(top);
+            return None;
+        }
+        if let Some(delivered) = incoming.request
+            && delivered.epoch == request.epoch
+            && delivered.cols == cols
+        {
+            let top = match request.position {
+                ScrollbackPosition::Line(top) if incoming.includes_live => top,
+                _ => incoming
+                    .live
+                    .saturating_sub(u64::from(request.legacy_offset)),
+            }
+            .clamp(incoming.first, incoming.live);
+            if top == incoming.live && delivered == request {
+                self.follow_live();
+                self.page = Arc::clone(incoming);
+                return None;
+            }
+            if top < incoming.live && incoming.covers(top, rows, cols) {
+                self.requested = Some(ScrollbackPosition::Line(top));
+                self.top = Some(top);
+                self.page = Arc::clone(incoming);
+                return None;
+            }
+        }
+        Some(request)
+    }
+
+    fn offset(&self) -> u32 {
+        self.top.map_or(0, |top| (self.page.live - top) as u32)
+    }
 }
 
 pub struct Terminal {
@@ -314,8 +521,7 @@ pub struct Terminal {
     scroll_worker: JoinHandle<()>,
     scroll_req: watch::Sender<Option<ScrollRequest>>,
     scroll_cache: watch::Receiver<Arc<ScrollbackCache>>,
-    scroll_offset: u32,
-    scroll_serial: u64,
+    scroll: ScrollViewport,
     focus_pending: bool,
     selection: Option<((u16, u16), (u16, u16))>,
     paste: Option<Paste>,
@@ -436,8 +642,7 @@ impl Terminal {
             scroll_worker,
             scroll_req,
             scroll_cache,
-            scroll_offset: 0,
-            scroll_serial: 0,
+            scroll: ScrollViewport::default(),
             focus_pending: true,
             selection: None,
             paste: None,
@@ -451,20 +656,23 @@ impl Terminal {
         self.display.borrow().status.clone()
     }
 
+    pub fn request_focus(&mut self) {
+        self.focus_pending = true;
+    }
+
     pub fn title(&self) -> Option<String> {
         let title = &self.display.borrow().title;
         (!title.is_empty()).then(|| title.clone())
     }
 
     pub fn send_raw(&mut self, bytes: Vec<u8>) {
-        self.scroll_offset = 0;
+        self.scroll.follow_live();
         self.send(bytes);
     }
 
     pub fn trigger_copy(&self, ui: &Ui) {
         if let Some(screen) = &self.display.borrow().screen {
-            let cache = self.scroll_cache.borrow().clone();
-            self.copy(ui, screen, &cache);
+            self.copy(ui, screen);
         }
     }
 
@@ -485,19 +693,18 @@ impl Terminal {
             .screen
             .as_ref()
             .map_or(24u32, |s| u32::from(s.size().0.get()));
-        let cols = guard.screen.as_ref().map_or(80u16, |s| s.size().1.get());
         drop(guard);
 
         if global_line >= total_scrollback {
-            self.scroll_offset = 0;
+            self.scroll.follow_live();
             return;
         }
         let dist_above_live = total_scrollback.saturating_sub(global_line);
         let desired = dist_above_live
             .saturating_add(rows / 2)
             .min(total_scrollback);
-        self.scroll_offset = desired;
-        self.request_scrollback_window(desired, rows as u16, cols);
+        self.scroll.requested = Some(ScrollbackPosition::BeforeLive(desired));
+        self.scroll.fraction = 0.0;
     }
 
     pub fn search_matches(&self, query: &str) -> Vec<SearchMatch> {
@@ -508,7 +715,7 @@ impl Terminal {
         let Some(screen) = &guard.screen else {
             return Vec::new();
         };
-        let total_scrollback = self.scroll_cache.borrow().total_lines;
+        let total_scrollback = self.scroll_cache.borrow().retained();
         let (rows, cols) = screen.size();
         let needle: Vec<char> = query.to_lowercase().chars().collect();
         if needle.is_empty() {
@@ -565,50 +772,25 @@ impl Terminal {
             .is_some_and(|s| s.mouse_protocol_mode() != MouseProtocolMode::None)
     }
 
-    fn request_scrollback_window(&mut self, offset: u32, rows: u16, cols: u16) {
-        let rows_u32 = u32::from(rows).max(1);
-        let limit = (rows.saturating_mul(4)).clamp(128, MAX_SCROLLBACK_SLICE);
-        let query_offset = offset.saturating_sub(rows_u32.saturating_mul(2));
-        self.scroll_serial = self.scroll_serial.wrapping_add(1);
-        let _ = self.scroll_req.send(Some(ScrollRequest {
-            offset: query_offset,
-            limit,
-            cols,
-            serial: self.scroll_serial,
-        }));
-    }
-
-    fn ensure_scrollback_cached(&mut self, rows: u16, cols: u16, cache: &ScrollbackCache) {
-        if self.scroll_offset == 0 || !cache.supported {
-            return;
-        }
-        if cache.total_lines > 0 && self.scroll_offset > cache.total_lines {
-            self.scroll_offset = cache.total_lines;
-        }
-        let visible_sb = self.scroll_offset.min(u32::from(rows));
-        let start_line = cache.total_lines.saturating_sub(self.scroll_offset);
-        let end_line = start_line.saturating_add(visible_sb);
-        if cache.total_lines == 0 || !cache.covers(start_line, end_line, cols) {
-            let pending = *self.scroll_req.borrow();
-            let already_requested = pending.is_some_and(|req| {
-                req.cols == cols
-                    && req.offset <= self.scroll_offset
-                    && self.scroll_offset <= req.offset.saturating_add(u32::from(req.limit))
-            });
-            if !already_requested {
-                self.request_scrollback_window(self.scroll_offset, rows, cols);
-            }
-        }
-    }
-
     pub fn show(&mut self, ui: &mut Ui, region: Rect, style: &Presentation<'_>) -> Response {
         let response = ui.allocate_rect(region, Sense::click_and_drag());
+        if style.accept_input
+            && (response.clicked()
+                || response.secondary_clicked()
+                || response.drag_started()
+                || (style.active
+                    && (self.focus_pending || ui.memory(|memory| memory.focused().is_none()))))
+        {
+            response.request_focus();
+            self.focus_pending = false;
+        }
         let display = self.display.borrow().clone();
         if self.generation != display.generation {
             self.generation = display.generation;
             self.clipboard = None;
             self.paste = None;
             self.selection = None;
+            self.scroll.follow_live();
         }
         let theme = style.theme;
         let chrome = style.chrome;
@@ -633,6 +815,12 @@ impl Terminal {
                 FontId::proportional(13.5),
                 rgb(theme.foreground).gamma_multiply(0.7),
             );
+            if self.paste.is_none()
+                && style.accept_input
+                && ui.memory(|memory| memory.has_focus(response.id))
+            {
+                lock_terminal_focus(ui, &response);
+            }
             return response;
         };
 
@@ -668,21 +856,11 @@ impl Terminal {
         let cache = self.scroll_cache.borrow().clone();
 
         if screen.alternate_screen() {
-            self.scroll_offset = 0;
-        } else if self.scroll_offset > 0 && cache.total_lines > 0 {
-            self.scroll_offset = self.scroll_offset.min(cache.total_lines);
+            self.scroll.follow_live();
         }
+        self.scroll.update(&cache, rows.get(), cols.get());
 
-        if response.clicked()
-            || response.drag_started()
-            || (style.active
-                && (self.focus_pending || ui.memory(|memory| memory.focused().is_none())))
-        {
-            response.request_focus();
-            self.focus_pending = false;
-        }
-
-        let hover_link = if self.scroll_offset == 0 && response.hovered() {
+        let hover_link = if self.scroll.top.is_none() && response.hovered() {
             ui.input(|i| i.pointer.hover_pos()).and_then(|pos| {
                 if !grid.contains(pos) {
                     return None;
@@ -732,11 +910,18 @@ impl Terminal {
         if matches!(display.status, Status::Attached) {
             self.interact(ui, &response, screen, &cache, grid, cell, style);
         }
-        self.ensure_scrollback_cached(rows.get(), cols.get(), &cache);
+        let request = self.scroll.update(&cache, rows.get(), cols.get());
+        self.scroll_req.send_if_modified(|pending| {
+            if request.is_none() && self.scroll.requested.is_some() || *pending == request {
+                return false;
+            }
+            *pending = request;
+            true
+        });
 
-        let total_sb = style.search_total_scrollback.unwrap_or(cache.total_lines);
+        let total_sb = style.search_total_scrollback.unwrap_or(cache.retained());
         let selection = self.range();
-        let scroll_offset = self.scroll_offset;
+        let scroll_offset = self.scroll.offset();
 
         for vrow in 0..rows.get() {
             let row_rect = Rect::from_min_size(
@@ -749,16 +934,7 @@ impl Terminal {
             let global_line = total_sb
                 .saturating_sub(scroll_offset)
                 .saturating_add(u32::from(vrow));
-            let row_source = if u32::from(vrow) < scroll_offset {
-                let sb_line = cache
-                    .total_lines
-                    .saturating_sub(scroll_offset)
-                    .saturating_add(u32::from(vrow));
-                RowSource::Scrollback(cache.get_global(sb_line))
-            } else {
-                let live_row = (u32::from(vrow) - scroll_offset) as u16;
-                RowSource::Live(screen, live_row)
-            };
+            let row_source = self.row_source(screen, vrow);
 
             let row_links: &[HyperlinkSpan] = if scroll_offset == 0 {
                 &display.hyperlinks
@@ -786,7 +962,8 @@ impl Terminal {
             );
         }
 
-        if matches!(display.status, Status::Attached) && !screen.hide_cursor() {
+        if scroll_offset == 0 && matches!(display.status, Status::Attached) && !screen.hide_cursor()
+        {
             let (cur_row, cur_col) = screen.cursor_position();
             let shifted_row = u32::from(cur_row).saturating_add(scroll_offset);
             if shifted_row < u32::from(rows.get()) {
@@ -874,11 +1051,7 @@ impl Terminal {
         }
 
         if scroll_offset > 0 {
-            let pill_text = if cache.total_lines > 0 {
-                format!("↑ {scroll_offset}/{}  ·  Live", cache.total_lines)
-            } else {
-                format!("↑ {scroll_offset}  ·  Live")
-            };
+            let pill_text = format!("↑ {scroll_offset}/{}  ·  Live", self.scroll.page.retained());
             let top_offset = if style.find_open { 56.0 } else { 10.0 };
             let pill_pos = region.right_top() + vec2(-10.0, top_offset);
             let galley = painter.layout_no_wrap(pill_text, FontId::proportional(11.5), chrome.text);
@@ -905,7 +1078,11 @@ impl Terminal {
                 .on_hover_cursor(egui::CursorIcon::PointingHand)
                 .clicked()
             {
-                self.scroll_offset = 0;
+                self.scroll.follow_live();
+                if style.active && style.accept_input {
+                    response.request_focus();
+                }
+                ui.ctx().request_repaint();
             }
         }
 
@@ -1015,6 +1192,12 @@ impl Terminal {
                 response.request_focus();
             }
         }
+        if self.paste.is_none()
+            && style.accept_input
+            && ui.memory(|memory| memory.has_focus(response.id))
+        {
+            lock_terminal_focus(ui, &response);
+        }
         response
     }
 
@@ -1061,16 +1244,11 @@ impl Terminal {
             }
         }
         if response.drag_stopped() && config.terminal.copy_on_select && (!tracking || shift) {
-            self.copy(ui, screen, cache);
+            self.copy(ui, screen);
         }
-        let focused = response.has_focus() && self.paste.is_none() && style.accept_input;
+        let focused =
+            style.active && response.has_focus() && self.paste.is_none() && style.accept_input;
         let mut alt_text = false;
-        let max_scroll = if cache.total_lines > 0 {
-            cache.total_lines
-        } else {
-            config.terminal.scrollback_lines
-        };
-
         for event in events {
             match event {
                 Event::PointerButton {
@@ -1080,7 +1258,7 @@ impl Terminal {
                     modifiers,
                 } if tracking
                     && !modifiers.shift
-                    && self.scroll_offset == 0
+                    && self.scroll.requested.is_none()
                     && grid.contains(pos) =>
                 {
                     let code = match button {
@@ -1094,7 +1272,10 @@ impl Terminal {
                     }
                 }
                 Event::PointerMoved(pos)
-                    if tracking && !shift && self.scroll_offset == 0 && grid.contains(pos) =>
+                    if tracking
+                        && !shift
+                        && self.scroll.requested.is_none()
+                        && grid.contains(pos) =>
                 {
                     let (held, modifiers) =
                         ui.input(|input| (input.pointer.any_down(), input.modifiers));
@@ -1115,9 +1296,12 @@ impl Terminal {
                     self.last_mouse = Some(point);
                 }
                 Event::MouseWheel {
-                    delta, modifiers, ..
+                    delta,
+                    unit,
+                    modifiers,
+                    ..
                 } if response.hovered() && delta.y != 0.0 => {
-                    if tracking && !modifiers.shift && self.scroll_offset == 0 {
+                    if tracking && !modifiers.shift && self.scroll.requested.is_none() {
                         if let Some(pos) = ui.input(|input| input.pointer.hover_pos()) {
                             self.send(mouse_bytes(
                                 screen,
@@ -1128,30 +1312,22 @@ impl Terminal {
                             ));
                         }
                     } else if !screen.alternate_screen() && cache.supported {
-                        let lines = ((delta.y.abs() / 24.0).ceil() as u32)
-                            .saturating_mul(SCROLL_WHEEL_LINES)
-                            .max(1);
-                        if delta.y > 0.0 {
-                            self.scroll_offset =
-                                self.scroll_offset.saturating_add(lines).min(max_scroll);
-                        } else {
-                            self.scroll_offset = self.scroll_offset.saturating_sub(lines);
-                        }
+                        self.scroll.wheel(unit, delta.y, cell.y, rows.get());
                     }
                 }
                 Event::Text(text) if focused => {
-                    self.scroll_offset = 0;
+                    self.scroll.follow_live();
                     let mut bytes = if alt_text { vec![0x1b] } else { Vec::new() };
                     bytes.extend(text.into_bytes());
                     self.send(bytes);
                     alt_text = false;
                 }
                 Event::Ime(egui::ImeEvent::Commit(text)) if focused => {
-                    self.scroll_offset = 0;
+                    self.scroll.follow_live();
                     self.send(text.into_bytes());
                 }
                 Event::Paste(text) if focused => {
-                    self.scroll_offset = 0;
+                    self.scroll.follow_live();
                     let after = self
                         .clipboard
                         .take()
@@ -1165,7 +1341,7 @@ impl Terminal {
                         self.finish_paste(screen, Paste { text, after });
                     }
                 }
-                Event::Copy if focused => self.copy(ui, screen, cache),
+                Event::Copy if focused => self.copy(ui, screen),
                 Event::Key {
                     key,
                     pressed: true,
@@ -1179,31 +1355,26 @@ impl Terminal {
                         && cache.supported
                         && matches!(key, Key::PageUp | Key::PageDown | Key::Home | Key::End)
                     {
-                        let page = u32::from(rows.get().saturating_sub(1)).max(1);
+                        let page = i32::from(rows.get().saturating_sub(1)).max(1);
+                        self.scroll.fraction = 0.0;
                         match key {
-                            Key::PageUp => {
-                                self.scroll_offset =
-                                    self.scroll_offset.saturating_add(page).min(max_scroll);
-                            }
-                            Key::PageDown => {
-                                self.scroll_offset = self.scroll_offset.saturating_sub(page);
-                            }
+                            Key::PageUp => self.scroll.move_lines(page),
+                            Key::PageDown => self.scroll.move_lines(-page),
                             Key::Home => {
-                                self.scroll_offset = max_scroll;
+                                self.scroll.requested =
+                                    Some(ScrollbackPosition::BeforeLive(u32::MAX));
                             }
-                            Key::End => {
-                                self.scroll_offset = 0;
-                            }
+                            Key::End => self.scroll.follow_live(),
                             _ => {}
                         }
                         continue;
                     }
                     if key == Key::Copy {
-                        self.copy(ui, screen, cache);
+                        self.copy(ui, screen);
                     } else if key == Key::Paste {
                         self.trigger_paste(ui);
                     } else if let Some(bytes) = key_bytes(screen, key, modifiers) {
-                        self.scroll_offset = 0;
+                        self.scroll.follow_live();
                         self.send(bytes);
                     } else {
                         alt_text = modifiers.alt && !modifiers.ctrl && !modifiers.command;
@@ -1256,11 +1427,23 @@ impl Terminal {
             .map(|(anchor, end)| (anchor.min(end), anchor.max(end)))
     }
 
-    fn copy(&self, ui: &Ui, screen: &Screen, cache: &ScrollbackCache) {
+    fn row_source<'a>(&'a self, screen: &'a Screen, vrow: u16) -> RowSource<'a> {
+        if let Some(top) = self.scroll.top {
+            let page = &self.scroll.page;
+            let line = top.saturating_add(u64::from(vrow));
+            if page.includes_live || line < page.live {
+                return RowSource::Scrollback(page.row(line));
+            }
+            return RowSource::Live(screen, vrow - self.scroll.offset() as u16);
+        }
+        RowSource::Live(screen, vrow)
+    }
+
+    fn copy(&self, ui: &Ui, screen: &Screen) {
         let Some(((r1, c1), (r2, c2))) = self.range() else {
             return;
         };
-        if self.scroll_offset == 0 {
+        if self.scroll.top.is_none() {
             ui.ctx()
                 .copy_text(screen.contents_between(r1, c1, r2, c2 + 1));
             return;
@@ -1270,20 +1453,14 @@ impl Terminal {
         for vrow in r1..=r2 {
             let start_col = if vrow == r1 { c1 } else { 0 };
             let end_col_excl = if vrow == r2 { c2 + 1 } else { cols };
-            if u32::from(vrow) < self.scroll_offset {
-                let sb_line = cache
-                    .total_lines
-                    .saturating_sub(self.scroll_offset)
-                    .saturating_add(u32::from(vrow));
-                let text = cache
-                    .get_global(sb_line)
-                    .map(|row| row.plain_text_range(start_col, end_col_excl))
-                    .unwrap_or_default();
-                lines.push(text);
-            } else {
-                let live_row = (u32::from(vrow) - self.scroll_offset) as u16;
-                lines.push(screen.contents_between(live_row, start_col, live_row, end_col_excl));
-            }
+            lines.push(match self.row_source(screen, vrow) {
+                RowSource::Scrollback(row) => row.map_or_else(String::new, |row| {
+                    row.plain_text_range(start_col, end_col_excl)
+                }),
+                RowSource::Live(screen, row) => {
+                    screen.contents_between(row, start_col, row, end_col_excl)
+                }
+            });
         }
         ui.ctx().copy_text(lines.join("\n"));
     }
@@ -1620,27 +1797,36 @@ async fn drive_scrollback(
         let Some(req) = *requests.borrow_and_update() else {
             continue;
         };
-        match connection
-            .scrollback_slice(name.clone(), req.offset, req.limit)
-            .await
+        let mut result = connection.scrollback_page(name.clone(), req).await;
+        if let Ok((page, false)) = &result
+            && req.legacy_offset > page.live as u32
+            && page.live > 0
         {
-            Ok((total_lines, actual_offset, raw_rows)) => {
-                let end_line = total_lines.saturating_sub(actual_offset);
-                let start_line = end_line.saturating_sub(raw_rows.len() as u32);
-                let parsed: Vec<Arc<RenderedRow>> = raw_rows
+            let retry = ScrollRequest {
+                legacy_offset: page.live as u32,
+                ..req
+            };
+            result = connection.scrollback_page(name.clone(), retry).await;
+        }
+        match result {
+            Ok((page, includes_live)) => {
+                let parsed: Vec<Arc<RenderedRow>> = page
+                    .rows
                     .iter()
                     .map(|raw| Arc::new(RenderedRow::from_basic_ansi(raw, req.cols, &mut parser)))
                     .collect();
                 cache_tx.send_replace(Arc::new(ScrollbackCache {
-                    total_lines,
-                    start_line,
+                    first: page.first,
+                    live: page.live,
+                    start: page.start,
                     rows: parsed,
-                    cols: req.cols,
+                    request: Some(req),
+                    includes_live,
                     supported: true,
                 }));
                 ctx.request_repaint_of(viewport);
             }
-            Err(error) if error.kind() == io::ErrorKind::InvalidData => {
+            Err(error) if error.kind() == io::ErrorKind::Unsupported => {
                 cache_tx.send_replace(Arc::new(ScrollbackCache {
                     supported: false,
                     ..ScrollbackCache::default()
@@ -2136,5 +2322,284 @@ mod tests {
         assert_eq!(row.cells[0].fg, Color::Idx(1));
         assert_eq!(row.plain_text_range(0, 11), "hello world");
         assert_eq!(row.plain_text_range(6, 11), "world");
+    }
+
+    #[test]
+    fn focus_lock_keeps_tab_arrows_and_escape_inside_terminal() {
+        let ctx = egui::Context::default();
+        let mut button_id = egui::Id::NULL;
+        let mut term_id = egui::Id::NULL;
+
+        let run_frame = |ctx: &egui::Context,
+                         events: Vec<Event>,
+                         request_focus: bool,
+                         button_id: &mut egui::Id,
+                         term_id: &mut egui::Id| {
+            let input = egui::RawInput {
+                focused: true,
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(400.0, 300.0))),
+                events,
+                ..Default::default()
+            };
+            let mut seen_keys = Vec::new();
+            let mut output = ctx.run_ui(input, |ui| {
+                egui::Panel::top("chrome").show(ui, |ui| {
+                    *button_id = ui.button("Tab 1").id;
+                });
+                egui::CentralPanel::default().show(ui, |ui| {
+                    let region = ui.available_rect_before_wrap();
+                    let response = ui.allocate_rect(region, Sense::click_and_drag());
+                    *term_id = response.id;
+                    if request_focus || ui.memory(|memory| memory.focused().is_none()) {
+                        response.request_focus();
+                    }
+                    if response.has_focus() {
+                        ui.input(|input| {
+                            for event in &input.events {
+                                if let Event::Key {
+                                    key,
+                                    pressed: true,
+                                    modifiers,
+                                    ..
+                                } = event
+                                {
+                                    seen_keys.push((*key, *modifiers));
+                                }
+                            }
+                        });
+                    }
+                    if ui.memory(|memory| memory.has_focus(response.id)) {
+                        lock_terminal_focus(ui, &response);
+                    }
+                });
+            });
+            output.textures_delta.clear();
+            (output, seen_keys)
+        };
+
+        // Frame 1: terminal acquires initial focus and requests a repaint so the
+        // focus lock filter can be installed on the next pass.
+        let (out1, _) = run_frame(&ctx, Vec::new(), true, &mut button_id, &mut term_id);
+        assert!(ctx.memory(|m| m.has_focus(term_id)));
+        assert!(
+            out1.viewport_output
+                .values()
+                .any(|vp| vp.repaint_delay.is_zero()),
+            "gaining focus should schedule an immediate repaint to install the lock filter"
+        );
+
+        // Frame 2: repaint runs with no events and installs `TERMINAL_FOCUS_FILTER`.
+        let _ = run_frame(&ctx, Vec::new(), false, &mut button_id, &mut term_id);
+        assert!(ctx.memory(|m| m.has_focus(term_id)));
+
+        // Re-requesting focus (as happens on a mouse click inside the focused terminal)
+        // must preserve the lock filter on the same frame.
+        let _ = run_frame(&ctx, Vec::new(), true, &mut button_id, &mut term_id);
+        assert!(ctx.memory(|m| m.has_focus(term_id)));
+
+        // Pressing Tab, Shift+Tab, arrows, and Escape must reach the terminal and never
+        // move focus to the toolbar button.
+        let keys = [
+            (Key::Tab, Modifiers::NONE),
+            (Key::Tab, Modifiers::SHIFT),
+            (Key::ArrowUp, Modifiers::NONE),
+            (Key::ArrowDown, Modifiers::NONE),
+            (Key::ArrowLeft, Modifiers::NONE),
+            (Key::ArrowRight, Modifiers::NONE),
+            (Key::Escape, Modifiers::NONE),
+        ];
+        for (key, modifiers) in keys {
+            let press = Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers,
+            };
+            let (_, seen) = run_frame(&ctx, vec![press], false, &mut button_id, &mut term_id);
+            assert_eq!(seen, vec![(key, modifiers)]);
+            assert!(
+                ctx.memory(|m| m.has_focus(term_id)),
+                "terminal lost focus immediately on {key:?} ({modifiers:?})"
+            );
+            assert!(
+                !ctx.memory(|m| m.has_focus(button_id)),
+                "toolbar button stole focus immediately on {key:?} ({modifiers:?})"
+            );
+
+            // Verify focus also survives the following frame (when `give_to_next` or
+            // `widget_next_frame` would otherwise transfer focus to the toolbar button).
+            let _ = run_frame(&ctx, Vec::new(), false, &mut button_id, &mut term_id);
+            assert!(
+                ctx.memory(|m| m.has_focus(term_id)),
+                "terminal lost focus on the frame after {key:?} ({modifiers:?})"
+            );
+            assert!(
+                !ctx.memory(|m| m.has_focus(button_id)),
+                "toolbar button stole focus on the frame after {key:?} ({modifiers:?})"
+            );
+        }
+    }
+}
+#[test]
+fn scrollback_wheel_scales_by_unit_and_accumulates_touchpad_motion() {
+    use ScrollbackPosition::BeforeLive;
+
+    let mut viewport = ScrollViewport::default();
+    for _ in 0..3 {
+        viewport.wheel(MouseWheelUnit::Point, 4.0, 16.0, 20);
+        assert_eq!(viewport.requested, None);
+    }
+    viewport.wheel(MouseWheelUnit::Point, 4.0, 16.0, 20);
+    assert_eq!(viewport.requested, Some(BeforeLive(1)));
+    viewport.wheel(MouseWheelUnit::Line, 2.0, 16.0, 20);
+    assert_eq!(viewport.requested, Some(BeforeLive(7)));
+    viewport.wheel(MouseWheelUnit::Page, 0.5, 16.0, 20);
+    assert_eq!(viewport.requested, Some(BeforeLive(17)));
+    viewport.wheel(MouseWheelUnit::Point, -32.0, 16.0, 20);
+    assert_eq!(viewport.requested, Some(BeforeLive(15)));
+    viewport.wheel(MouseWheelUnit::Line, -5.0, 16.0, 20);
+    assert_eq!(viewport.requested, None);
+}
+
+#[test]
+fn scrollback_keeps_visible_page_until_new_anchor_and_confirms_live_edge() {
+    let mut viewport = ScrollViewport::default();
+    let empty_row = Arc::new(RenderedRow { cells: Vec::new() });
+    let page = |request, first, live, start, count| {
+        Arc::new(ScrollbackCache {
+            first,
+            live,
+            start,
+            request: Some(request),
+            includes_live: true,
+            supported: true,
+            rows: vec![Arc::clone(&empty_row); count],
+        })
+    };
+    viewport.move_lines(3);
+    let request = viewport.request(6, 80).unwrap();
+    let initial = page(request, 90, 100, 90, 16);
+    assert!(viewport.update(&initial, 6, 80).is_none());
+    assert_eq!(viewport.top, Some(97));
+
+    viewport.move_lines(-3);
+    let request = viewport.update(&initial, 6, 80).unwrap();
+    assert_eq!(request.position, ScrollbackPosition::Line(100));
+    assert_eq!(viewport.top, Some(97));
+    assert!(Arc::ptr_eq(&viewport.page, &initial));
+    let advanced = page(request, 96, 106, 96, 16);
+    assert!(viewport.update(&advanced, 6, 80).is_none());
+    assert_eq!(viewport.top, Some(100));
+
+    viewport.move_lines(-6);
+    let request = viewport.update(&advanced, 6, 80).unwrap();
+    let live = page(request, 96, 106, 96, 16);
+    assert!(viewport.update(&live, 6, 80).is_none());
+    assert_eq!(viewport.top, None);
+    assert_eq!(viewport.requested, None);
+
+    viewport.move_lines(3);
+    assert!(viewport.update(&advanced, 6, 80).is_some());
+    assert_eq!(viewport.top, None);
+}
+
+#[test]
+fn terminal_views_transfer_focus_and_route_input_after_repeated_switches() {
+    let ctx = egui::Context::default();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let screen = Arc::new(Projection::new().parser.screen().clone());
+    let mut panes: Vec<_> = (0..3)
+        .map(|index| {
+            let session = Session {
+                name: format!("pane-{index}"),
+                host: None,
+            };
+            // The runtime stays idle. Drive the display and observe input through the real channels.
+            let mut terminal = Terminal::spawn(
+                runtime.handle(),
+                &ctx,
+                egui::ViewportId::ROOT,
+                &session,
+                Connection {
+                    target: Target::Local(PathBuf::new()),
+                    local_state: PathBuf::new(),
+                    auto_start: false,
+                    scrollback_lines: 100,
+                },
+                false,
+            );
+            let (display_tx, display) = watch::channel(Display {
+                status: Status::Connecting,
+                generation: 0,
+                screen: None,
+                title: String::new(),
+                hyperlinks: Vec::new(),
+            });
+            let (input, inbox) = mpsc::channel(INPUT_QUEUE);
+            terminal.display = display;
+            terminal.input = input;
+            (terminal, display_tx, inbox)
+        })
+        .collect();
+    let config = Config::default();
+    let theme = config::fallback_theme(true);
+    let mut ids = [egui::Id::NULL; 3];
+    let frame = |panes: &mut Vec<(Terminal, watch::Sender<Display>, mpsc::Receiver<_>)>,
+                 ids: &mut [egui::Id; 3],
+                 active,
+                 events| {
+        let input = egui::RawInput {
+            focused: true,
+            events,
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(600.0, 300.0))),
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(input, |ui| {
+            for (i, (terminal, _, _)) in panes.iter_mut().enumerate() {
+                let rect = Rect::from_min_size(pos2(i as f32 * 200.0, 0.0), vec2(200.0, 300.0));
+                let mut child = ui.new_child(egui::UiBuilder::new().id_salt(i).max_rect(rect));
+                let style = Presentation {
+                    config: &config,
+                    theme,
+                    chrome: Chrome::new(true),
+                    opacity: 1.0,
+                    active: i == active,
+                    accept_input: true,
+                    find_open: false,
+                    pane_number: None,
+                    search: None,
+                    search_total_scrollback: None,
+                };
+                ids[i] = terminal.show(&mut child, rect, &style).id;
+            }
+        });
+        output.textures_delta.clear();
+        assert!(ctx.memory(|memory| memory.has_focus(ids[active])));
+    };
+    for (index, active) in [0, 1, 2, 0, 1, 2, 1, 0, 2].into_iter().enumerate() {
+        panes[active].0.request_focus();
+        if matches!(panes[active].0.status(), Status::Connecting) {
+            frame(&mut panes, &mut ids, active, Vec::new());
+            panes[active].1.send_modify(|display| {
+                display.screen = Some(Arc::clone(&screen));
+                display.status = Status::Attached;
+            });
+        }
+        let marker = format!("input-{index}");
+        frame(
+            &mut panes,
+            &mut ids,
+            active,
+            vec![Event::Text(marker.clone())],
+        );
+        for (i, (_, _, receiver)) in panes.iter_mut().enumerate() {
+            if i == active {
+                assert_eq!(receiver.try_recv().unwrap().1, marker.as_bytes());
+            }
+            assert!(receiver.try_recv().is_err());
+        }
     }
 }

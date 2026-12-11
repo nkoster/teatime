@@ -47,6 +47,8 @@ values, rows then columns, with limits of 500 rows and 1000 columns.
 | 35 | S → C | TerminalMeta: title_len u8 (0–64), sanitized UTF-8 OSC 2 title, link_count u8 (0–64), then OSC 8 hyperlinks (row u16, start_col u16, end_col u16, uri_len u16 <= 512, validated URI) |
 | 36 | C → S | Capture: history u8 (0 viewport only, 1 history then viewport), offset u32 from the bottom, limit u16 (1–512), PaneTarget |
 | 37 | C → S | SendPaneInput: nonzero pane_id u32, kind u8 (0 named key, 1 literal text), then the UTF-8 key name or text |
+| 38 | C → S | ScrollbackPageQuery: position kind u8 (0 lines above live, 1 absolute line), position u64 (fits u32 for kind 0), prefetch rows before the requested line u16, limit u16 (1–512, greater than prefetch), PaneTarget |
+| 39 | S → C | ScrollbackPage: oldest retained line u64, first live line u64, first returned line u64, row_count u16 (0–512), then rows (len u16, UTF-8 ANSI display stream to render on an independent single-row grid) |
 
 Hello and Welcome are required on every connection. The client must advertise
 bit 0, the ANSI display format. A client can additionally advertise:
@@ -56,7 +58,8 @@ bit 0, the ANSI display format. A client can additionally advertise:
 - bit 4 (`MULTIPLEX`) for server-owned window and pane management (tags 21–30),
 - bit 5 (`SCROLLBACK`) for deep paginated styled scrollback and server-side search (tags 31–34),
 - bit 6 (`TERMINAL_META`) for out-of-band sanitized OSC 2 titles and OSC 8 hyperlinks (tag 35),
-- bit 7 (`AGENT_IO`) for attached or detached pane capture and one-shot input (tags 36–37).
+- bit 7 (`AGENT_IO`) for attached or detached pane capture and one-shot input (tags 36–37),
+- bit 8 (`SCROLLBACK_PAGE`) for anchored scrollback pages (tags 38–39).
 
 Welcome advertises supported requested bits. Unknown bits are
 ignored. Error codes are 1 invalid request, 2 incompatible version or
@@ -113,6 +116,17 @@ overly complex regex patterns return `ErrorCode::Invalid`). Each `SearchHit`
 reports a global 0-based line coordinate (`0..total_scrollback` for scrollback,
 `total_scrollback..total_scrollback + screen_rows` for the live screen), cell
 column, cell width, and a control-free excerpt.
+
+`ScrollbackPageQuery` uses a single-request connection and requires bit 8. Line
+numbers are pane-local and start at zero. Each row appended to the primary
+screen's history advances the first live line by one, including when the oldest
+history row is evicted. The server clamps the requested position between the
+oldest retained line and the first live line, then includes up to the requested
+number of preceding rows. It returns up to `limit` consecutive rows, with
+formatted history and live rows in a single snapshot.
+Oversized formatted rows can fall back to bounded plain text. The alternate
+screen returns an empty page with all three line numbers set to the first live
+line. Clients can fall back to `ScrollbackQuery` on older servers.
 
 Clients negotiating bit 6 (`TERMINAL_META`) during an attachment may receive
 out-of-band `TerminalMeta` frames (tag 35) after the initial `Snapshot` and

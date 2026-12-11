@@ -4,7 +4,7 @@ use regex::RegexBuilder;
 use teatime_protocol::{
     DEFAULT_SCROLLBACK_LINES, HyperlinkSpan, MAX_CAPTURE_BYTES, MAX_HYPERLINKS, MAX_RESPONSE,
     MAX_SCROLLBACK_LINES, MAX_SEARCH_PREVIEW, MAX_TITLE, RESET_ANSI_MODES, SEARCH_CASE_SENSITIVE,
-    SEARCH_REGEX, SearchHit, Size, validate_hyperlink_uri,
+    SEARCH_REGEX, ScrollbackPage, ScrollbackPosition, SearchHit, Size, validate_hyperlink_uri,
 };
 use unicode_width::UnicodeWidthChar as _;
 use vt100::{MouseProtocolEncoding, MouseProtocolMode, capture};
@@ -166,6 +166,63 @@ impl Terminal {
 
     pub fn scrollback_slice(&self, offset: u32, limit: u16) -> (u32, u32, Vec<String>) {
         self.0.callbacks().scrollback.slice(offset, limit)
+    }
+
+    pub fn scrollback_page(
+        &self,
+        position: ScrollbackPosition,
+        before: u16,
+        limit: u16,
+    ) -> ScrollbackPage {
+        let screen = self.0.screen();
+        let history = &self.0.callbacks().scrollback;
+        let live = history.next_line;
+        if screen.alternate_screen() {
+            return ScrollbackPage {
+                first: live,
+                live,
+                start: live,
+                rows: Vec::new(),
+            };
+        }
+        let first = live - history.len() as u64;
+        let line = match position {
+            ScrollbackPosition::BeforeLive(offset) => live.saturating_sub(u64::from(offset)),
+            ScrollbackPosition::Line(line) => line,
+        }
+        .clamp(first, live);
+        let start = line.saturating_sub(u64::from(before)).max(first);
+        let (height, width) = screen.size();
+        let end = start
+            .saturating_add(u64::from(limit))
+            .min(live.saturating_add(u64::from(height.get())));
+        let from = (start - first) as usize;
+        let to = (end.min(live) - first) as usize;
+        let mut rows: Vec<String> = history.rows.range(from..to).cloned().collect();
+        let history_rows = rows.len();
+        let live_rows = end.saturating_sub(live) as usize;
+        rows.extend(screen.rows_formatted(0, width.get()).take(live_rows));
+        if rows.iter().map(|row| row.len() + 2).sum::<usize>() > MAX_RESPONSE - 27
+            || rows.iter().any(|row| row.len() > usize::from(u16::MAX))
+        {
+            let budget = ((MAX_RESPONSE - 27) / usize::from(limit) - 2).min(usize::from(u16::MAX));
+            let (history, live) = rows.split_at_mut(history_rows);
+            for row in history.iter_mut().filter(|row| row.len() > budget) {
+                let plain: String = capture::basic_formatted_to_plain(row).collect();
+                *row = truncate_utf8(&plain, budget).to_owned();
+            }
+            for (row, plain) in live.iter_mut().zip(screen.rows(0, width.get())) {
+                if row.len() > budget {
+                    *row = truncate_utf8(&plain, budget).to_owned();
+                }
+            }
+        }
+        ScrollbackPage {
+            first,
+            live,
+            start,
+            rows,
+        }
     }
 
     pub fn capture(&self, offset: u32, limit: u16, history: bool) -> (u32, u32, Vec<String>) {
@@ -446,6 +503,7 @@ fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
 
 struct ScrollbackBuffer {
     rows: VecDeque<String>,
+    next_line: u64,
     total_bytes: usize,
     max_lines: usize,
     max_bytes: usize,
@@ -455,6 +513,7 @@ impl ScrollbackBuffer {
     fn new(max_lines: usize, max_bytes: usize) -> Self {
         Self {
             rows: VecDeque::new(),
+            next_line: 0,
             total_bytes: 0,
             max_lines,
             max_bytes,
@@ -498,6 +557,7 @@ impl ScrollbackBuffer {
         }
         self.total_bytes = self.total_bytes.saturating_add(add_len);
         self.rows.push_back(formatted);
+        self.next_line = self.next_line.saturating_add(1);
     }
 
     fn slice(&self, offset: u32, limit: u16) -> (u32, u32, Vec<String>) {
@@ -859,6 +919,41 @@ mod tests {
             }
         );
         assert!(terminal.take_meta_if_dirty().is_none());
+    }
+
+    #[test]
+    fn scrollback_page_keeps_row_identity_after_eviction() {
+        let size = Size::new(4, 20).unwrap();
+        let mut terminal = Terminal::with_scrollback(size, 6);
+        for line in 0..10 {
+            terminal.advance(format!("row-{line}\r\n").as_bytes(), false);
+        }
+        let first = terminal.scrollback_page(ScrollbackPosition::BeforeLive(3), 0, 7);
+        let anchor = first.start;
+        assert_eq!(first.rows[0], "row-4");
+        assert_eq!(first.rows[3], "row-7");
+        terminal.advance(b"row-10\r\nrow-11", false);
+        let second = terminal.scrollback_page(ScrollbackPosition::Line(anchor), 0, 7);
+        assert_eq!(second.start, anchor);
+        assert_eq!(second.rows[0], "row-4");
+        assert!(second.live > first.live);
+        assert!(second.first > first.first);
+        let oldest = terminal.scrollback_page(ScrollbackPosition::Line(0), 2, 4);
+        assert_eq!(oldest.start, second.first);
+
+        terminal.advance(b"\x1b[3;4H\x1b[31mred\x1b[m", false);
+        let live_page = terminal.scrollback_page(ScrollbackPosition::BeforeLive(0), 0, 4);
+        let one = Size::new(1, 20).unwrap();
+        let mut row = vt100::Parser::new(one.rows(), one.cols(), 0);
+        row.process(live_page.rows[2].as_bytes());
+        let cell = row.screen().cell(0, 3).unwrap();
+        assert_eq!(cell.contents(), "r");
+        assert_eq!(cell.fgcolor(), vt100::Color::Idx(1));
+
+        terminal.advance(b"\x1b[?1049h", false);
+        let alternate = terminal.scrollback_page(ScrollbackPosition::Line(anchor), 0, 7);
+        assert_eq!(alternate.first, alternate.live);
+        assert!(alternate.rows.is_empty());
     }
 
     #[test]

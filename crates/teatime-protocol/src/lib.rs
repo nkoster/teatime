@@ -16,6 +16,7 @@ pub const MULTIPLEX: u32 = 16;
 pub const SCROLLBACK: u32 = 32;
 pub const TERMINAL_META: u32 = 64;
 pub const AGENT_IO: u32 = 128;
+pub const SCROLLBACK_PAGE: u32 = 256;
 pub const MAX_ROWS: u16 = 500;
 pub const MAX_COLS: u16 = 1000;
 pub const MAX_HISTORY: u16 = 128;
@@ -676,6 +677,44 @@ pub enum Message {
         pane_id: u32,
         input: PaneInput,
     },
+    ScrollbackPageQuery {
+        target: PaneTarget,
+        position: ScrollbackPosition,
+        before: u16,
+        limit: u16,
+    },
+    ScrollbackPage(ScrollbackPage),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScrollbackPosition {
+    BeforeLive(u32),
+    Line(u64),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScrollbackPage {
+    pub first: u64,
+    pub live: u64,
+    pub start: u64,
+    pub rows: Vec<String>,
+}
+
+impl ScrollbackPage {
+    fn validate(&self) -> io::Result<()> {
+        if self.first > self.start
+            || self.start > self.live
+            || self.live - self.first > u64::from(MAX_SCROLLBACK_LINES)
+            || self.rows.len() > usize::from(MAX_SCROLLBACK_SLICE)
+            || self
+                .start
+                .checked_add(self.rows.len() as u64)
+                .is_none_or(|end| end > self.live.saturating_add(u64::from(MAX_ROWS)))
+        {
+            return Err(invalid("invalid scrollback page range"));
+        }
+        Ok(())
+    }
 }
 
 impl Message {
@@ -822,6 +861,20 @@ impl Message {
                 }
                 (31, 6 + target.encoded_len())
             }
+            Self::ScrollbackPageQuery {
+                target,
+                before,
+                limit,
+                ..
+            } => {
+                if *before >= *limit
+                    || *limit > MAX_SCROLLBACK_SLICE
+                    || matches!(target, PaneTarget::Pane(0))
+                {
+                    return Err(invalid("invalid scrollback page query"));
+                }
+                (38, 13 + target.encoded_len())
+            }
             Self::Capture { target, limit, .. } => {
                 if !(1..=MAX_SCROLLBACK_SLICE).contains(limit)
                     || matches!(target, PaneTarget::Pane(0))
@@ -851,17 +904,17 @@ impl Message {
                 let mut payload = Vec::new();
                 payload.extend(total_lines.to_be_bytes());
                 payload.extend(offset.to_be_bytes());
-                payload.extend((rows.len() as u16).to_be_bytes());
-                for row in rows {
-                    let row_len = u16::try_from(row.len())
-                        .map_err(|_| invalid("scrollback row exceeds u16 length limit"))?;
-                    payload.extend(row_len.to_be_bytes());
-                    payload.extend(row.as_bytes());
-                    if payload.len() >= MAX_RESPONSE {
-                        return Err(invalid("frame exceeds size limit"));
-                    }
-                }
+                encode_scrollback_rows(&mut payload, rows)?;
                 return frame_from_payload(32, payload, MAX_RESPONSE);
+            }
+            Self::ScrollbackPage(page) => {
+                page.validate()?;
+                let mut payload = Vec::new();
+                payload.extend(page.first.to_be_bytes());
+                payload.extend(page.live.to_be_bytes());
+                payload.extend(page.start.to_be_bytes());
+                encode_scrollback_rows(&mut payload, &page.rows)?;
+                return frame_from_payload(39, payload, MAX_RESPONSE);
             }
             Self::SearchQuery {
                 target,
@@ -1083,6 +1136,22 @@ impl Message {
                 out.extend(limit.to_be_bytes());
                 target.encode(&mut out)?;
             }
+            Self::ScrollbackPageQuery {
+                target,
+                position,
+                before,
+                limit,
+            } => {
+                let (kind, position) = match *position {
+                    ScrollbackPosition::BeforeLive(offset) => (0, u64::from(offset)),
+                    ScrollbackPosition::Line(line) => (1, line),
+                };
+                out.push(kind);
+                out.extend(position.to_be_bytes());
+                out.extend(before.to_be_bytes());
+                out.extend(limit.to_be_bytes());
+                target.encode(&mut out)?;
+            }
             Self::Capture {
                 target,
                 offset,
@@ -1116,6 +1185,7 @@ impl Message {
                 out.extend(query.as_bytes());
             }
             Self::ScrollbackSlice { .. }
+            | Self::ScrollbackPage(_)
             | Self::SearchResults { .. }
             | Self::TerminalMeta { .. } => unreachable!("early-returned frame"),
         }
@@ -1363,21 +1433,10 @@ impl Message {
             32 => {
                 let total_lines = u32::from_be_bytes(take(&mut fields)?);
                 let offset = u32::from_be_bytes(take(&mut fields)?);
-                let row_count = usize::from(u16::from_be_bytes(take(&mut fields)?));
-                if row_count > usize::from(MAX_SCROLLBACK_SLICE) {
-                    return Err(invalid("scrollback slice exceeds row limit"));
-                }
-                let mut rows = Vec::with_capacity(row_count);
-                for _ in 0..row_count {
-                    let row_len = usize::from(u16::from_be_bytes(take(&mut fields)?));
-                    let row = text(take_slice(&mut fields, row_len)?)?;
-                    validate_ansi(row, true)?;
-                    rows.push(row.to_owned());
-                }
                 Self::ScrollbackSlice {
                     total_lines,
                     offset,
-                    rows,
+                    rows: decode_scrollback_rows(&mut fields, true)?,
                 }
             }
             33 => {
@@ -1502,6 +1561,40 @@ impl Message {
                 input.validate()?;
                 Self::SendPaneInput { pane_id, input }
             }
+            38 => {
+                let kind = take::<1>(&mut fields)?[0];
+                let value = u64::from_be_bytes(take(&mut fields)?);
+                let position = match kind {
+                    0 => ScrollbackPosition::BeforeLive(
+                        u32::try_from(value)
+                            .map_err(|_| invalid("invalid scrollback page offset"))?,
+                    ),
+                    1 => ScrollbackPosition::Line(value),
+                    _ => return Err(invalid("invalid scrollback page position")),
+                };
+                let before = u16::from_be_bytes(take(&mut fields)?);
+                let limit = u16::from_be_bytes(take(&mut fields)?);
+                if before >= limit || limit > MAX_SCROLLBACK_SLICE {
+                    return Err(invalid("invalid scrollback page query"));
+                }
+                let target = PaneTarget::decode(&mut fields)?;
+                Self::ScrollbackPageQuery {
+                    target,
+                    position,
+                    before,
+                    limit,
+                }
+            }
+            39 => {
+                let page = ScrollbackPage {
+                    first: u64::from_be_bytes(take(&mut fields)?),
+                    live: u64::from_be_bytes(take(&mut fields)?),
+                    start: u64::from_be_bytes(take(&mut fields)?),
+                    rows: decode_scrollback_rows(&mut fields, false)?,
+                };
+                page.validate()?;
+                Self::ScrollbackPage(page)
+            }
             _ => return Err(invalid("unknown message tag or invalid payload")),
         };
         if !fields.is_empty() {
@@ -1509,6 +1602,35 @@ impl Message {
         }
         Ok(message)
     }
+}
+
+fn encode_scrollback_rows(payload: &mut Vec<u8>, rows: &[String]) -> io::Result<()> {
+    payload.extend((rows.len() as u16).to_be_bytes());
+    for row in rows {
+        let len = u16::try_from(row.len())
+            .map_err(|_| invalid("scrollback row exceeds u16 length limit"))?;
+        if payload.len() + 2 + usize::from(len) >= MAX_RESPONSE {
+            return Err(invalid("frame exceeds size limit"));
+        }
+        payload.extend(len.to_be_bytes());
+        payload.extend(row.as_bytes());
+    }
+    Ok(())
+}
+
+fn decode_scrollback_rows(fields: &mut &[u8], sgr_only: bool) -> io::Result<Vec<String>> {
+    let count = usize::from(u16::from_be_bytes(take(fields)?));
+    if count > usize::from(MAX_SCROLLBACK_SLICE) {
+        return Err(invalid("scrollback slice exceeds row limit"));
+    }
+    let mut rows = Vec::with_capacity(count);
+    for _ in 0..count {
+        let len = usize::from(u16::from_be_bytes(take(fields)?));
+        let row = text(take_slice(fields, len)?)?;
+        validate_ansi(row, sgr_only)?;
+        rows.push(row.to_owned());
+    }
+    Ok(rows)
 }
 
 fn frame_from_payload(tag: u8, payload: Vec<u8>, limit: usize) -> io::Result<Vec<u8>> {
@@ -1600,6 +1722,8 @@ impl Incoming {
             (Self::Responses, 35) => 3..=MAX_RESPONSE,
             (Self::Requests, 36) => 11..=10 + MAX_NAME,
             (Self::Requests, 37) => 7..=6 + MAX_PANE_TEXT,
+            (Self::Requests, 38) => 17..=16 + MAX_NAME,
+            (Self::Responses, 39) => 27..=MAX_RESPONSE,
             _ => return false,
         };
         sizes.contains(&size)
@@ -1789,6 +1913,12 @@ mod tests {
                 pane_id: 3,
                 input: PaneInput::Text("é".repeat(MAX_PANE_TEXT / 2)),
             },
+            Message::ScrollbackPageQuery {
+                target: PaneTarget::Pane(3),
+                position: ScrollbackPosition::Line(u64::from(u32::MAX) + 10),
+                before: 12,
+                limit: 32,
+            },
         ];
         let responses = [
             Message::Welcome {
@@ -1800,7 +1930,8 @@ mod tests {
                     | MULTIPLEX
                     | SCROLLBACK
                     | TERMINAL_META
-                    | AGENT_IO,
+                    | AGENT_IO
+                    | SCROLLBACK_PAGE,
             },
             Message::Ok,
             Message::Error {
@@ -1863,6 +1994,12 @@ mod tests {
                 offset: 64,
                 rows: vec!["\x1b[32mok\x1b[0m".into(), "plain line".into()],
             },
+            Message::ScrollbackPage(ScrollbackPage {
+                first: 20,
+                live: 22,
+                start: 21,
+                rows: vec!["history".into(), "\x1b[2Clive".into()],
+            }),
             Message::SearchResults {
                 total_scrollback: 1024,
                 screen_rows: 24,
@@ -1904,6 +2041,37 @@ mod tests {
         let limit = Message::Input(vec![0; MAX_INPUT]).encode().unwrap();
         assert_eq!(limit.len(), MAX_REQUEST + 4);
         assert!(Message::Input(vec![0; MAX_INPUT + 1]).encode().is_err());
+    }
+
+    #[test]
+    fn scrollback_pages_reject_invalid_wire_ranges_and_controls() {
+        let query = Message::ScrollbackPageQuery {
+            target: PaneTarget::Pane(3),
+            position: ScrollbackPosition::BeforeLive(10),
+            before: 2,
+            limit: 8,
+        };
+        let wire = query.encode().unwrap();
+        assert_eq!(
+            Message::decode(&wire[4..], Incoming::Requests).unwrap(),
+            query
+        );
+        let mut bad = wire.clone();
+        bad[6] = 1; // Offset must fit in u32.
+        assert!(Message::decode(&bad[4..], Incoming::Requests).is_err());
+        let mut bad = wire;
+        bad[14..16].copy_from_slice(&8u16.to_be_bytes());
+        assert!(Message::decode(&bad[4..], Incoming::Requests).is_err());
+        let page = Message::ScrollbackPage(ScrollbackPage {
+            first: 0,
+            live: 1,
+            start: 0,
+            rows: vec!["\x1b]52;abc\x07".into()],
+        });
+        let mut wire = page.encode().unwrap();
+        assert!(Message::decode(&wire[4..], Incoming::Responses).is_err());
+        wire[12] = 2; // The retained range cannot start after live output.
+        assert!(Message::decode(&wire[4..], Incoming::Responses).is_err());
     }
 
     #[test]

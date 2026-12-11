@@ -10,8 +10,8 @@ use std::{
 
 use teatime_protocol::{
     ANSI_DISPLAY, ErrorCode, FrameReader, HISTORY, Incoming, LayoutNode, MAX_INPUT, MAX_REQUEST,
-    MAX_SESSIONS, MULTI_ATTACH, MULTIPLEX, Message, Name, SERVER_CONTROL, SessionInfo, Size,
-    SplitAxis, VERSION, write_frame,
+    MAX_SESSIONS, MULTI_ATTACH, MULTIPLEX, Message, Name, PaneTarget, SCROLLBACK_PAGE,
+    SERVER_CONTROL, ScrollbackPosition, SessionInfo, Size, SplitAxis, VERSION, write_frame,
 };
 use tokio::{
     io::AsyncWriteExt,
@@ -592,6 +592,37 @@ async fn negotiated_history_reads_retained_rows_without_taking_the_attachment() 
         history.receive().await,
         Message::HistoryText("history-06\nhistory-07\nhistory-08\n".into())
     );
+
+    let page_request = || Message::ScrollbackPageQuery {
+        target: PaneTarget::Session(name.clone()),
+        position: ScrollbackPosition::BeforeLive(2),
+        before: 1,
+        limit: 6,
+    };
+    assert_error(daemon.request(page_request()).await, ErrorCode::Invalid);
+    let mut history = Peer::open(&daemon.socket).await;
+    history
+        .send(Message::Hello {
+            min: VERSION,
+            max: VERSION,
+            capabilities: ANSI_DISPLAY | SCROLLBACK_PAGE,
+        })
+        .await;
+    assert_eq!(
+        history.receive().await,
+        Message::Welcome {
+            version: VERSION,
+            capabilities: ANSI_DISPLAY | SCROLLBACK_PAGE,
+        }
+    );
+    history.send(page_request()).await;
+    let Message::ScrollbackPage(page) = history.receive().await else {
+        panic!("expected a negotiated scrollback page");
+    };
+    assert_eq!(page.start, page.live - 3);
+    assert_eq!(page.rows.len(), 6);
+    assert_eq!(&page.rows[..3], ["history-06", "history-07", "history-08"]);
+    assert!(page.rows[3].contains("history-09"));
 
     attached.input(b"printf '\\nview-%s\\n' stays\r").await;
     display.until(&mut attached, "view-stays").await;

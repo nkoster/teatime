@@ -15,8 +15,9 @@ use std::{
 use teatime_protocol::{
     AGENT_IO, ANSI_DISPLAY, DEFAULT_SCROLLBACK_LINES, ErrorCode, FrameReader, HISTORY, Incoming,
     MAX_PANES, MAX_SCROLLBACK_LINES, MAX_SESSIONS, MULTI_ATTACH, MULTIPLEX, Message, Name,
-    PaneInput, PaneTarget, SCROLLBACK, SERVER_CONTROL, ServerStatus, SessionInfo, SessionLayout,
-    Size, SplitAxis, TERMINAL_META, VERSION, invalid, write_frame,
+    PaneInput, PaneTarget, SCROLLBACK, SCROLLBACK_PAGE, SERVER_CONTROL, ScrollbackPosition,
+    ServerStatus, SessionInfo, SessionLayout, Size, SplitAxis, TERMINAL_META, VERSION, invalid,
+    write_frame,
 };
 use teatime_unix::verify_peer;
 use tokio::{
@@ -632,7 +633,8 @@ async fn connection(
         | MULTIPLEX
         | SCROLLBACK
         | TERMINAL_META
-        | AGENT_IO;
+        | AGENT_IO
+        | SCROLLBACK_PAGE;
     let capabilities = match hello {
         Message::Hello {
             min,
@@ -708,6 +710,16 @@ async fn connection(
             biased;
             _ = shutdown.changed() => return Ok(()),
             result = read_rows(&registry, &target, RowSource::Scrollback, offset, limit) => result,
+        },
+        Message::ScrollbackPageQuery {
+            target,
+            position,
+            before,
+            limit,
+        } if capabilities & SCROLLBACK_PAGE != 0 => tokio::select! {
+            biased;
+            _ = shutdown.changed() => return Ok(()),
+            result = read_scrollback_page(&registry, &target, position, before, limit) => result,
         },
         Message::Capture {
             target,
@@ -895,6 +907,32 @@ async fn read_rows(
         offset,
         rows,
     })
+}
+
+async fn read_scrollback_page(
+    registry: &Registry,
+    target: &PaneTarget,
+    position: ScrollbackPosition,
+    before: u16,
+    limit: u16,
+) -> Result<Message, Fault> {
+    let entry = lookup_target(registry, target)?;
+    let (reply, rx) = oneshot::channel();
+    send_command(
+        &entry,
+        Command::ReadScrollbackPage {
+            position,
+            before,
+            limit,
+            reply,
+        },
+    )
+    .await?;
+    timeout(IO_TIMEOUT, rx)
+        .await
+        .map_err(|_| Fault::new(ErrorCode::Capacity, "scrollback page timed out"))?
+        .map(Message::ScrollbackPage)
+        .map_err(|_| Fault::gone())
 }
 
 async fn send_pane_input(registry: &Registry, pane_id: u32, input: PaneInput) -> Result<(), Fault> {

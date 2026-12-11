@@ -217,13 +217,16 @@ fn dispatch_egui_events(
     dispatcher: &mut KeyDispatcher,
     events: &mut Vec<Event>,
     now: Instant,
-) -> (Option<Action>, bool) {
-    let mut matched: Option<Action> = None;
+) -> (Vec<Action>, bool) {
+    let mut matched = Vec::new();
     let mut swallow_text = false;
     let mut request_repaint = false;
     let mut remaining = Vec::with_capacity(events.len());
     for event in std::mem::take(events) {
-        if matched.is_some() {
+        if matched
+            .last()
+            .is_some_and(|action| !updates_pane_focus(action))
+        {
             if swallow_text && matches!(event, Event::Text(_)) {
                 swallow_text = false;
                 continue;
@@ -249,7 +252,7 @@ fn dispatch_egui_events(
                     };
                     match dispatcher.handle(stroke, now) {
                         DispatchResult::Action(action) => {
-                            matched = Some(action);
+                            matched.push(action);
                             continue;
                         }
                         DispatchResult::Cancelled => continue,
@@ -284,19 +287,20 @@ fn dispatch_egui_events(
                     continue;
                 }
                 if let Some(stroke) = egui_key_stroke(*key, *modifiers) {
+                    let printable = matches!(stroke.key, KeyCode::Char(_));
                     match dispatcher.handle(stroke, now) {
                         DispatchResult::Action(action) => {
-                            matched = Some(action);
-                            swallow_text = true;
+                            matched.push(action);
+                            swallow_text = printable;
                             continue;
                         }
                         DispatchResult::PendingPrefix(_) => {
-                            swallow_text = true;
+                            swallow_text = printable;
                             request_repaint = true;
                             continue;
                         }
                         DispatchResult::Cancelled => {
-                            swallow_text = true;
+                            swallow_text = printable;
                             continue;
                         }
                         DispatchResult::Passthrough => {}
@@ -315,6 +319,17 @@ fn dispatch_egui_events(
     }
     *events = remaining;
     (matched, request_repaint)
+}
+
+fn updates_pane_focus(action: &Action) -> bool {
+    matches!(
+        action,
+        Action::PaneSplit { .. }
+            | Action::PaneFocus { .. }
+            | Action::PaneFocusNext
+            | Action::PaneFocusPrevious
+            | Action::PaneGoTo { index: Some(_) }
+    )
 }
 
 fn action_hint_key(action: &Action) -> String {
@@ -1108,7 +1123,7 @@ impl App {
         )
     }
 
-    fn consume_keyboard(&mut self, ctx: &egui::Context, window_id: u64) -> Option<Action> {
+    fn consume_keyboard(&mut self, ctx: &egui::Context, window_id: u64) -> Vec<Action> {
         let now = Instant::now();
         // If pane-go-to overlay is open in this window, intercept 1..9 or Escape.
         if self.pane_overlay == Some(window_id) {
@@ -1139,13 +1154,13 @@ impl App {
             });
             if cancel {
                 self.pane_overlay = None;
-                return None;
+                return Vec::new();
             }
             if let Some(idx) = chosen {
                 self.pane_overlay = None;
-                return Some(Action::PaneGoTo { index: Some(idx) });
+                return vec![Action::PaneGoTo { index: Some(idx) }];
             }
-            return None;
+            return Vec::new();
         }
 
         // Do not hijack typing inside modals or the find bar.
@@ -1155,7 +1170,7 @@ impl App {
                 .as_ref()
                 .is_some_and(|find| find.window_id == window_id)
         {
-            return None;
+            return Vec::new();
         }
 
         let prefix_active = self.dispatcher.is_prefix_active(now);
@@ -1175,13 +1190,16 @@ impl App {
         let ctx = ui.ctx().clone();
         let opacity = self.opacity();
         let window_id = self.desktop.windows[index].id;
-        let active = self.active(index);
-        let status = active
-            .as_ref()
-            .and_then(|session| self.terminals.get(session))
-            .map(Terminal::status);
+        let mut key_action = None;
+        for action in self.consume_keyboard(&ctx, window_id) {
+            if updates_pane_focus(&action) {
+                self.dispatch(&ctx, ui, index, action);
+            } else {
+                key_action = Some(action);
+            }
+        }
+        let previous_active = self.active(index);
         let pending_prefix = self.dispatcher.pending_prefix(Instant::now());
-        let key_action = self.consume_keyboard(&ctx, window_id);
 
         let window = &mut self.desktop.windows[index];
         update_geometry(window, &ctx);
@@ -1229,17 +1247,29 @@ impl App {
                 &self.terminals,
                 self.chrome,
                 opacity,
-                active.as_ref(),
+                previous_active.as_ref(),
             );
             match intent {
                 Some(SidebarIntent::Focus(tab_idx, session)) => {
                     window.active = tab_idx;
-                    self.focused.insert(window_id, session);
+                    self.focus_pane(window_id, session);
                 }
                 Some(SidebarIntent::Action(act)) => sidebar_action = Some(act),
                 None => {}
             }
         }
+        let active = self.active(index);
+        if active != previous_active
+            && let Some(terminal) = active
+                .as_ref()
+                .and_then(|session| self.terminals.get_mut(session))
+        {
+            terminal.request_focus();
+        }
+        let status = active
+            .as_ref()
+            .and_then(|session| self.terminals.get(session))
+            .map(Terminal::status);
 
         let mut action = key_action.or(toolbar_action).or(sidebar_action);
         let mut pane_action = None;
@@ -1692,8 +1722,16 @@ impl App {
         self.job = self.job.wrapping_add(1);
     }
 
+    fn focus_pane(&mut self, window_id: u64, session: Session) {
+        if let Some(terminal) = self.terminals.get_mut(&session) {
+            terminal.request_focus();
+        }
+        self.focused.insert(window_id, session);
+    }
+
     fn dispatch(&mut self, ctx: &egui::Context, ui: &Ui, index: usize, action: Action) {
         let window_id = self.desktop.windows[index].id;
+        let previous_active = self.active(index);
         match action {
             Action::TabNew { host } => {
                 if !self.room_for_pane() {
@@ -1805,8 +1843,8 @@ impl App {
                         let session = new_session(target_host, self.serial);
                         tab.zoomed = None;
                         if tab.root.split(&current, session.clone(), axis) {
-                            self.focused.insert(window.id, session.clone());
-                            self.connect(ctx, session, true);
+                            self.connect(ctx, session.clone(), true);
+                            self.focus_pane(window_id, session);
                         }
                     }
                 }
@@ -1819,7 +1857,7 @@ impl App {
                     && tab.zoomed.is_none()
                     && let Some(next) = tab.root.neighbor(&current, direction)
                 {
-                    self.focused.insert(window_id, next);
+                    self.focus_pane(window_id, next);
                 }
             }
             Action::PaneFocusNext => {
@@ -1830,7 +1868,7 @@ impl App {
                     && tab.zoomed.is_none()
                     && let Some(next) = tab.root.focus_next(&current)
                 {
-                    self.focused.insert(window_id, next);
+                    self.focus_pane(window_id, next);
                 }
             }
             Action::PaneFocusPrevious => {
@@ -1841,7 +1879,7 @@ impl App {
                     && tab.zoomed.is_none()
                     && let Some(prev) = tab.root.focus_previous(&current)
                 {
-                    self.focused.insert(window_id, prev);
+                    self.focus_pane(window_id, prev);
                 }
             }
             Action::PaneResize { direction } => {
@@ -1887,7 +1925,7 @@ impl App {
                     && let Some(target) = tab.root.go_to(num)
                 {
                     tab.zoomed = None;
-                    self.focused.insert(window_id, target);
+                    self.focus_pane(window_id, target);
                 }
             }
             Action::PaneGoTo { index: None } => {
@@ -1999,6 +2037,14 @@ impl App {
                     terminal.trigger_paste(ui);
                 }
             }
+        }
+        let active = self.active(index);
+        if active != previous_active
+            && let Some(terminal) = active
+                .as_ref()
+                .and_then(|session| self.terminals.get_mut(session))
+        {
+            terminal.request_focus();
         }
         self.dispatcher.clear_pending();
         ctx.request_repaint();
@@ -3381,10 +3427,7 @@ impl PaneView<'_> {
                         self.config.terminal.mouse_reporting && terminal.mouse_tracking_active();
                     let shift = ui.input(|i| i.modifiers.shift);
                     let response = terminal.show(&mut child, region, &style);
-                    if response.clicked()
-                        || response.secondary_clicked()
-                        || response.drag_started()
-                        || response.has_focus()
+                    if response.clicked() || response.secondary_clicked() || response.drag_started()
                     {
                         self.focused = Some(session.clone());
                     }
@@ -3831,7 +3874,11 @@ mod tests {
                 events.push(Event::Text((*ch).into()));
             }
             let (action, repaint) = dispatch_egui_events(&mut dispatcher, &mut events, now);
-            assert_eq!(action.as_ref(), Some(expected), "failed for {key:?}");
+            assert_eq!(
+                action.as_slice(),
+                std::slice::from_ref(expected),
+                "failed for {key:?}"
+            );
             assert!(!repaint);
             assert!(
                 events.is_empty(),
@@ -3848,7 +3895,34 @@ mod tests {
             modifiers: egui::Modifiers::NONE,
         }];
         let (action, _) = dispatch_egui_events(&mut dispatcher, &mut plain_tab, now);
-        assert_eq!(action, None);
+        assert!(action.is_empty());
         assert_eq!(plain_tab.len(), 1);
+    }
+
+    #[test]
+    fn pane_cycling_consumes_every_bound_press_in_a_frame() {
+        let mut dispatcher = build_dispatcher(&Config::default());
+        let tab = |shift| Event::Key {
+            key: Key::Tab,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers {
+                ctrl: true,
+                shift,
+                ..egui::Modifiers::NONE
+            },
+        };
+        let mut events = vec![tab(false), tab(false), tab(true), Event::Text("x".into())];
+        let (actions, _) = dispatch_egui_events(&mut dispatcher, &mut events, Instant::now());
+        assert_eq!(
+            actions,
+            [
+                Action::PaneFocusNext,
+                Action::PaneFocusNext,
+                Action::PaneFocusPrevious
+            ]
+        );
+        assert_eq!(events, vec![Event::Text("x".into())]);
     }
 }

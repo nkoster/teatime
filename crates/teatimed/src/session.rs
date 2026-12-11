@@ -10,7 +10,10 @@ use std::{
     time::Duration,
 };
 
-use teatime_protocol::{ErrorCode, HyperlinkSpan, Message, PaneInput, Size, pane_key_bytes};
+use teatime_protocol::{
+    ErrorCode, HyperlinkSpan, Message, PaneInput, ScrollbackPage, ScrollbackPosition, Size,
+    pane_key_bytes,
+};
 use tokio::{
     sync::{mpsc, oneshot, watch},
     time::{Instant, sleep_until},
@@ -52,6 +55,12 @@ pub enum Command {
         offset: u32,
         limit: u16,
         reply: oneshot::Sender<(u32, u32, Vec<String>)>,
+    },
+    ReadScrollbackPage {
+        position: ScrollbackPosition,
+        before: u16,
+        limit: u16,
+        reply: oneshot::Sender<ScrollbackPage>,
     },
     SendPaneInput {
         input: PaneInput,
@@ -474,6 +483,11 @@ pub async fn run(
                             RowSource::Capture { history } => session.terminal.capture(offset, limit, history),
                         };
                         let _ = reply.send(rows);
+                    }
+                }
+                Some(Command::ReadScrollbackPage { position, before, limit, reply }) => {
+                    if !reply.is_closed() {
+                        let _ = reply.send(session.terminal.scrollback_page(position, before, limit));
                     }
                 }
                 Some(Command::SendPaneInput { input, reply }) => {
