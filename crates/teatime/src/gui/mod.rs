@@ -400,8 +400,67 @@ fn viewport(
     builder
 }
 
+const MAX_FONT_FILE_BYTES: u64 = 16 * 1024 * 1024;
+
+struct SystemFonts {
+    database: fontdb::Database,
+    families: Vec<String>,
+}
+
+impl SystemFonts {
+    fn load() -> Self {
+        let mut database = fontdb::Database::new();
+        database.load_system_fonts();
+        Self::from_database(database)
+    }
+
+    fn from_database(mut database: fontdb::Database) -> Self {
+        let unsupported = database
+            .faces()
+            .filter(|face| {
+                let fontdb::Source::File(path) = &face.source else {
+                    return true;
+                };
+                !face.monospaced
+                    || !path.is_absolute()
+                    || !path
+                        .metadata()
+                        .is_ok_and(|meta| meta.is_file() && meta.len() <= MAX_FONT_FILE_BYTES)
+            })
+            .map(|face| face.id)
+            .collect::<Vec<_>>();
+        for id in unsupported {
+            database.remove_face(id);
+        }
+
+        let mut families = database
+            .faces()
+            .filter_map(|face| face.families.first())
+            .map(|(name, _)| name)
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .cloned()
+            .collect::<Vec<_>>();
+        families.sort_by_cached_key(|family| family.to_lowercase());
+
+        Self { database, families }
+    }
+
+    fn read(&self, family: &str) -> io::Result<egui::FontData> {
+        let id = self.database.query(&fontdb::Query {
+            families: &[fontdb::Family::Name(family)],
+            ..Default::default()
+        });
+        match id.and_then(|id| self.database.face_source(id)) {
+            Some((fontdb::Source::File(path), index)) => read_font(&path, index),
+            _ => Err(io::Error::other(format!(
+                "No supported font found for {family}."
+            ))),
+        }
+    }
+}
+
 fn read_font(path: &Path, index: u32) -> io::Result<egui::FontData> {
-    const LIMIT: u64 = 16 * 1024 * 1024;
     if !path.is_absolute() {
         return Err(io::Error::other("enter an absolute font path"));
     }
@@ -413,8 +472,8 @@ fn read_font(path: &Path, index: u32) -> io::Result<egui::FontData> {
         return Err(io::Error::other("font must be a regular file"));
     }
     let mut bytes = Vec::new();
-    file.take(LIMIT + 1).read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > LIMIT {
+    file.take(MAX_FONT_FILE_BYTES + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_FONT_FILE_BYTES {
         return Err(io::Error::other("font file exceeds 16 MiB"));
     }
     let font = ttf_parser::Face::parse(&bytes, index)
@@ -527,7 +586,7 @@ struct App {
     chrome: Chrome,
     styled_dark: Option<bool>,
     font_choice: (Option<PathBuf>, Option<String>),
-    fonts: Option<fontdb::Database>,
+    fonts: Option<SystemFonts>,
     transparency: bool,
     last_glass: Option<bool>,
     last_decorations: Option<bool>,
@@ -844,21 +903,9 @@ impl App {
             Some(read_font(path, 0))
         } else {
             self.font_choice.1.as_deref().map(|family| {
-                let database = self.fonts.get_or_insert_with(|| {
-                    let mut database = fontdb::Database::new();
-                    database.load_system_fonts();
-                    database
-                });
-                let id = database.query(&fontdb::Query {
-                    families: &[fontdb::Family::Name(family)],
-                    ..Default::default()
-                });
-                match id.and_then(|id| database.face_source(id)) {
-                    Some((fontdb::Source::File(path), index)) => read_font(&path, index),
-                    _ => Err(io::Error::other(format!(
-                        "No supported font found for {family}."
-                    ))),
-                }
+                self.fonts
+                    .get_or_insert_with(SystemFonts::load)
+                    .read(family)
             })
         };
         if let Some(data) = data {
@@ -1003,6 +1050,7 @@ impl App {
             &self.config,
             self.chrome,
             !self.layer.is_empty(),
+            &mut self.fonts,
             &self.paths,
             self.config_error.as_deref(),
         ) {
@@ -3776,6 +3824,27 @@ impl PaneView<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn system_fonts_list_each_supported_monospace_family_once() {
+        let temp = crate::storage::tests::Temp::new();
+        let bundled = egui::FontDefinitions::default();
+        let mut database = fontdb::Database::new();
+        for (file, font) in [
+            ("mono.ttf", "Hack"),
+            ("duplicate.ttf", "Hack"),
+            ("proportional.ttf", "Ubuntu-Light"),
+        ] {
+            let path = temp.0.join(file);
+            std::fs::write(&path, bundled.font_data[font].font.as_ref()).unwrap();
+            database.load_font_file(&path).unwrap();
+        }
+
+        let fonts = SystemFonts::from_database(database);
+        assert_eq!(fonts.families, ["Hack"]);
+        assert!(fonts.read("Hack").is_ok());
+        assert!(fonts.read("Ubuntu").is_err());
+    }
 
     #[test]
     fn auto_hide_tab_bar_only_hides_single_tab_without_sidebar() {

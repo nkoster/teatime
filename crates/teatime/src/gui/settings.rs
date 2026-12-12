@@ -8,7 +8,7 @@ use eframe::egui::{
 use teatime_config::migration::{Migration, Source};
 
 use super::{
-    integration,
+    SystemFonts, integration,
     terminal::rgb,
     theme::{
         Chrome, RADIUS_LG, RADIUS_MD, RADIUS_SM, destructive_button, draw_hairline_right, mark,
@@ -83,7 +83,7 @@ pub struct Settings {
     remote_label: String,
     remote_host: String,
     socket: String,
-    font: String,
+    font_file: String,
     prefix: String,
     bind_keys: String,
     bind_action: usize,
@@ -105,7 +105,7 @@ impl Settings {
                 .as_ref()
                 .map(|path| path.to_string_lossy().into_owned())
                 .unwrap_or_default(),
-            font: font_label(config),
+            font_file: font_file_text(config),
             prefix: config.keybindings.prefix.clone(),
             bind_keys: String::new(),
             bind_action: 0,
@@ -121,6 +121,7 @@ impl Settings {
         effective: &Config,
         chrome: Chrome,
         has_lua: bool,
+        fonts: &mut Option<SystemFonts>,
         paths: &Paths,
         persistence: Option<&str>,
     ) -> bool {
@@ -215,7 +216,12 @@ impl Settings {
                                 });
                             }
                             Page::Themes => self.themes(ui, config, chrome),
-                            Page::Typography => self.typography(ui, config, chrome),
+                            Page::Typography => self.typography(
+                                ui,
+                                config,
+                                chrome,
+                                fonts.get_or_insert_with(SystemFonts::load),
+                            ),
                             Page::Layout => layout_page(ui, config, chrome),
                             Page::Behavior => behavior_page(ui, config, chrome),
                             Page::Shortcuts => self.shortcuts_page(ui, config, effective, chrome, paths),
@@ -279,55 +285,24 @@ impl Settings {
                 .map(|path| path.to_string_lossy().into_owned())
                 .unwrap_or_default();
         }
-        if previous.terminal.font_file != live.terminal.font_file
-            || previous.terminal.font_family != live.terminal.font_family
-        {
-            self.font = font_label(live);
+        if previous.terminal.font_file != live.terminal.font_file {
+            self.font_file = font_file_text(live);
         }
         if previous.keybindings.prefix != live.keybindings.prefix {
             self.prefix = live.keybindings.prefix.clone();
         }
     }
 
-    fn typography(&mut self, ui: &mut Ui, config: &mut Config, chrome: Chrome) {
+    fn typography(
+        &mut self,
+        ui: &mut Ui,
+        config: &mut Config,
+        chrome: Chrome,
+        fonts: &SystemFonts,
+    ) {
         chrome.card_frame().show(ui, |ui| {
             section_heading(ui, chrome, "Font");
-            ui.label(
-                RichText::new("Monospace font family or absolute font file path")
-                    .size(12.5)
-                    .color(chrome.text_muted),
-            );
-            ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.font)
-                        .hint_text("Built-in monospace font")
-                        .desired_width((ui.available_width() - 104.0).max(180.0)),
-                );
-                if ui
-                    .add(secondary_button(chrome, "Apply font").min_size(vec2(92.0, 28.0)))
-                    .clicked()
-                {
-                    let font = self.font.trim();
-                    let path = PathBuf::from(font);
-                    let mut next = config.clone();
-                    next.terminal.font_file = path.is_absolute().then(|| path.clone());
-                    next.terminal.font_family =
-                        (!font.is_empty() && !path.is_absolute()).then(|| font.to_owned());
-                    match next.validate().and_then(|()| {
-                        next.terminal
-                            .font_file
-                            .as_deref()
-                            .map_or(Ok(()), |path| super::read_font(path, 0).map(|_| ()))
-                    }) {
-                        Ok(()) => {
-                            *config = next;
-                            self.feedback = Some(("Font updated.".into(), false));
-                        }
-                        Err(error) => self.feedback = Some((error.to_string(), true)),
-                    }
-                }
-            });
+            self.font_picker(ui, config, chrome, fonts);
             ui.add_space(12.0);
             setting_row(
                 ui,
@@ -581,6 +556,87 @@ impl Settings {
                 }
             }
         });
+    }
+
+    fn font_picker(
+        &mut self,
+        ui: &mut Ui,
+        config: &mut Config,
+        chrome: Chrome,
+        fonts: &SystemFonts,
+    ) {
+        const BUILT_IN: &str = "Built-in monospace font";
+        const CUSTOM_FILE: &str = "Custom font file";
+        let custom = config.terminal.font_file.is_some();
+        let family = config.terminal.font_family.as_deref();
+        let selected = if custom {
+            CUSTOM_FILE
+        } else {
+            family.unwrap_or(BUILT_IN)
+        };
+        let choice = egui::ComboBox::from_id_salt("terminal-font")
+            .selected_text(selected)
+            .width(ui.available_width())
+            .wrap_mode(egui::TextWrapMode::Truncate)
+            .show_ui(ui, |ui| {
+                if ui
+                    .selectable_label(!custom && family.is_none(), BUILT_IN)
+                    .clicked()
+                {
+                    return Some(None);
+                }
+                for name in &fonts.families {
+                    if ui
+                        .selectable_label(!custom && family == Some(name), name)
+                        .clicked()
+                    {
+                        return Some(Some(name));
+                    }
+                }
+                None
+            })
+            .inner
+            .flatten();
+        if let Some(choice) = choice {
+            let mut next = config.clone();
+            next.terminal.font_family = choice.cloned();
+            next.terminal.font_file = None;
+            let result = next.validate().and_then(|()| match choice {
+                Some(name) => fonts.read(name).map(|_| ()),
+                None => Ok(()),
+            });
+            match result {
+                Ok(()) => {
+                    *config = next;
+                    self.feedback = None;
+                }
+                Err(error) => self.feedback = Some((error.to_string(), true)),
+            }
+        }
+
+        ui.add_space(6.0);
+        egui::CollapsingHeader::new(CUSTOM_FILE)
+            .default_open(custom)
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.font_file)
+                            .hint_text("Absolute font file path")
+                            .desired_width((ui.available_width() - 104.0).max(180.0)),
+                    );
+                    if ui.add(secondary_button(chrome, "Apply file")).clicked() {
+                        let path = PathBuf::from(self.font_file.trim());
+                        match super::read_font(&path, 0) {
+                            Ok(_) => {
+                                config.terminal.font_file = Some(path);
+                                config.terminal.font_family = None;
+                                self.feedback = Some(("Font updated.".into(), false));
+                            }
+                            Err(error) => self.feedback = Some((error.to_string(), true)),
+                        }
+                    }
+                });
+            });
     }
 
     fn themes(&mut self, ui: &mut Ui, config: &mut Config, chrome: Chrome) {
@@ -1156,13 +1212,12 @@ fn behavior_page(ui: &mut Ui, config: &mut Config, chrome: Chrome) {
     });
 }
 
-fn font_label(config: &Config) -> String {
+fn font_file_text(config: &Config) -> String {
     config
         .terminal
         .font_file
         .as_ref()
         .map(|path| path.to_string_lossy().into_owned())
-        .or_else(|| config.terminal.font_family.clone())
         .unwrap_or_default()
 }
 

@@ -6,6 +6,13 @@ fallback. Teatime starts with built-in defaults, overlays the JSON file, then
 applies Lua declarations in order. Settings and `teatime config set` edit
 JSON. `teatime config show` shows the effective configuration.
 
+## Terminal font
+
+Open **Settings → Typography & Cursor** to choose an installed monospace
+family or the built-in font. The selection applies to open panes and saves to
+`config.json`. To load a font from an absolute path, expand **Custom font file**.
+Font settings in `init.lua` take precedence.
+
 ## init.lua
 
 ```lua
