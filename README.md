@@ -82,7 +82,8 @@ Run `teatime skill setup` to install the Codex workflows for session control,
 migration and remote setup. Use `--agent opencode` for OpenCode. See the
 [agent guide](docs/agents.md) for JSON commands, capture and pane input.
 
-On Linux, `make release` installs the binaries under `~/.local/bin`.
+On Linux, `make release` cleans the Cargo release artifacts, builds the full
+workspace from scratch, and installs both binaries under `~/.local/bin`.
 `make install-desktop` installs the launcher and icon under the XDG data
 directory. A headless build is available with
 `cargo build --release -p teatime --no-default-features`. The independent

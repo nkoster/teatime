@@ -1,12 +1,13 @@
 .PHONY: release package install-desktop
 
 DATADIR ?= $(or $(XDG_DATA_HOME),$(HOME)/.local/share)
+RELEASE_TARGET_DIR = $(or $(CARGO_TARGET_DIR),target)
 
 release:
-	cargo build --workspace --release
-	install -d $(HOME)/.local/bin
-	install -m 755 target/release/teatime $(HOME)/.local/bin/
-	install -m 755 target/release/teatimed $(HOME)/.local/bin/
+	cargo clean --release --target-dir "$(RELEASE_TARGET_DIR)"
+	cargo build --workspace --release --target-dir "$(RELEASE_TARGET_DIR)"
+	install -d "$(HOME)/.local/bin"
+	install -m 755 "$(RELEASE_TARGET_DIR)/release/teatime" "$(RELEASE_TARGET_DIR)/release/teatimed" "$(HOME)/.local/bin/"
 
 package:
 	cargo build --workspace --release --locked
