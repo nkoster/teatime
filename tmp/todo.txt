@@ -1,0 +1,1 @@
+- breedte aanpassen aan nieuwe situatie bijv bij ctrl-e
