@@ -426,20 +426,29 @@ pub fn setting_row(
     description: &str,
     control: impl FnOnce(&mut Ui),
 ) {
-    ui.horizontal(|ui| {
-        ui.vertical(|ui| {
-            ui.set_max_width((ui.available_width() - 180.0).max(160.0));
-            ui.label(RichText::new(title).size(13.5).color(chrome.text));
-            if !description.is_empty() {
-                ui.label(
-                    RichText::new(description)
-                        .size(12.0)
-                        .color(chrome.text_muted),
-                );
-            }
+    let label = |ui: &mut Ui| {
+        ui.label(RichText::new(title).size(13.5).color(chrome.text));
+        if !description.is_empty() {
+            ui.label(
+                RichText::new(description)
+                    .size(12.0)
+                    .color(chrome.text_muted),
+            );
+        }
+    };
+    const CONTROL_WIDTH: f32 = 240.0;
+    if ui.available_width() < 160.0 + CONTROL_WIDTH {
+        label(ui);
+        control(ui);
+    } else {
+        ui.horizontal(|ui| {
+            ui.vertical(|ui| {
+                ui.set_max_width(ui.available_width() - CONTROL_WIDTH);
+                label(ui);
+            });
+            ui.with_layout(Layout::right_to_left(Align::Center), control);
         });
-        ui.with_layout(Layout::right_to_left(Align::Center), control);
-    });
+    }
 }
 
 #[cfg(test)]
