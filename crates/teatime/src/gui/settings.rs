@@ -22,6 +22,9 @@ use crate::{
     storage::Paths,
 };
 
+pub(super) const WINDOW_SIZE: [f32; 2] = [960.0, 640.0];
+pub(super) const MIN_WINDOW_SIZE: [f32; 2] = [560.0, 400.0];
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Page {
     General,
@@ -125,8 +128,9 @@ impl Settings {
         paths: &Paths,
         persistence: Option<&str>,
     ) -> bool {
+        let compact = ui.available_width() < 720.0;
         let nav_panel = egui::Panel::left("settings-nav")
-            .exact_size(224.0)
+            .exact_size(if compact { 192.0 } else { 224.0 })
             .resizable(false)
             .frame(
                 Frame::new()
@@ -167,13 +171,13 @@ impl Settings {
             .frame(
                 Frame::new()
                     .fill(chrome.base)
-                    .inner_margin(Margin::symmetric(28, 22)),
+                    .inner_margin(Margin::symmetric(if compact { 16 } else { 28 }, 22)),
             )
             .show(ui, |ui| {
                 egui::ScrollArea::vertical()
                     .id_salt(self.page.title())
                     .show(ui, |ui| {
-                        ui.set_max_width(680.0);
+                        ui.set_max_width(ui.available_width().min(680.0));
                         ui.label(
                             RichText::new(self.page.title())
                                 .size(22.0)
@@ -579,6 +583,7 @@ impl Settings {
             .width(ui.available_width())
             .wrap_mode(egui::TextWrapMode::Truncate)
             .show_ui(ui, |ui| {
+                ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
                 if ui
                     .selectable_label(!custom && family.is_none(), BUILT_IN)
                     .clicked()
@@ -618,24 +623,22 @@ impl Settings {
         egui::CollapsingHeader::new(CUSTOM_FILE)
             .default_open(custom)
             .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.font_file)
-                            .hint_text("Absolute font file path")
-                            .desired_width((ui.available_width() - 104.0).max(180.0)),
-                    );
-                    if ui.add(secondary_button(chrome, "Apply file")).clicked() {
-                        let path = PathBuf::from(self.font_file.trim());
-                        match super::read_font(&path, 0) {
-                            Ok(_) => {
-                                config.terminal.font_file = Some(path);
-                                config.terminal.font_family = None;
-                                self.feedback = Some(("Font updated.".into(), false));
-                            }
-                            Err(error) => self.feedback = Some((error.to_string(), true)),
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.font_file)
+                        .hint_text("Absolute font file path")
+                        .desired_width(f32::INFINITY),
+                );
+                if ui.add(secondary_button(chrome, "Apply file")).clicked() {
+                    let path = PathBuf::from(self.font_file.trim());
+                    match super::read_font(&path, 0) {
+                        Ok(_) => {
+                            config.terminal.font_file = Some(path);
+                            config.terminal.font_family = None;
+                            self.feedback = Some(("Font updated.".into(), false));
                         }
+                        Err(error) => self.feedback = Some((error.to_string(), true)),
                     }
-                });
+                }
             });
     }
 
@@ -1257,7 +1260,7 @@ impl Onboarding {
             )
             .show(ui, |ui| {
                 egui::ScrollArea::vertical().show(ui, |ui| {
-                    ui.set_max_width(880.0);
+                    ui.set_max_width(ui.available_width().min(880.0));
                     ui.horizontal(|ui| {
                         mark(ui, chrome, 30.0);
                         ui.add_space(6.0);
@@ -1857,4 +1860,72 @@ fn selectable_actions() -> Vec<(&'static str, Action)> {
         ("clipboard.copy", Action::ClipboardCopy),
         ("clipboard.paste", Action::ClipboardPaste),
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn typography_controls_fit_the_settings_width() {
+        let paths = Paths {
+            config: PathBuf::new(),
+            state: PathBuf::new(),
+            cache: PathBuf::new(),
+        };
+        let mut effective = Config::default();
+        effective.terminal.font_file = Some(PathBuf::from("/fonts/mono.ttf"));
+        let chrome = Chrome::new(true);
+        let ctx = egui::Context::default();
+        chrome.apply(&ctx);
+        let mut config = effective.clone();
+        let mut settings = Settings::new(&config);
+        settings.page = Page::Typography;
+        let mut fonts = Some(SystemFonts::from_database(fontdb::Database::new()));
+
+        for width in [WINDOW_SIZE[0], MIN_WINDOW_SIZE[0], WINDOW_SIZE[0]] {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    vec2(width, 760.0),
+                )),
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                settings.show(
+                    ui,
+                    &mut config,
+                    &effective,
+                    chrome,
+                    false,
+                    &mut fonts,
+                    &paths,
+                    None,
+                );
+            });
+            output.textures_delta.clear();
+            for label in [
+                "/fonts/mono.ttf",
+                "Apply file",
+                "Block",
+                "Beam",
+                "Underline",
+            ] {
+                let (bounds, clip) = output
+                    .shapes
+                    .iter()
+                    .find_map(|clipped| match &clipped.shape {
+                        egui::Shape::Text(text) if text.galley.text() == label => {
+                            Some((text.visual_bounding_rect(), clipped.clip_rect))
+                        }
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| panic!("missing {label} at width {width}"));
+                assert!(
+                    clip.contains_rect(bounds),
+                    "{label} is clipped at width {width}"
+                );
+            }
+        }
+    }
 }
