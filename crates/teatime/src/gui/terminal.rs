@@ -2216,6 +2216,9 @@ fn key_bytes(screen: &Screen, key: Key, modifiers: Modifiers) -> Option<Vec<u8>>
         );
     }
     let base: &[u8] = match key {
+        // Use the legacy line feed and Meta+Return encodings for modified Enter.
+        Key::Enter if modifiers == Modifiers::SHIFT => b"\n",
+        Key::Enter if modifiers == Modifiers::ALT => b"\x1b\r",
         Key::Enter => b"\r",
         Key::Backspace => b"\x7f",
         Key::Tab if modifiers.shift => b"\x1b[Z",
@@ -2331,6 +2334,23 @@ mod tests {
             })
             .unwrap();
         assert_eq!(model.parser.screen().contents(), "replacement");
+    }
+
+    #[test]
+    fn enter_distinguishes_shift_and_alt_from_plain_enter() {
+        let parser = vt100::Parser::new(Size::DEFAULT.rows(), Size::DEFAULT.cols(), 0);
+        for (modifiers, expected) in [
+            (Modifiers::NONE, b"\r".as_slice()),
+            (Modifiers::SHIFT, b"\n".as_slice()),
+            (Modifiers::ALT, b"\x1b\r".as_slice()),
+            (Modifiers::CTRL, b"\r".as_slice()),
+        ] {
+            assert_eq!(
+                key_bytes(parser.screen(), Key::Enter, modifiers).as_deref(),
+                Some(expected),
+                "{modifiers:?}"
+            );
+        }
     }
 
     #[test]
