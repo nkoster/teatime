@@ -11,7 +11,10 @@ JSON. `teatime config show` shows the effective configuration.
 Open **Settings → Typography & Cursor** to choose an installed monospace
 family or the built-in font. The selection applies to open panes and saves to
 `config.json`. To load a font from an absolute path, expand **Custom font file**.
-Font settings in `init.lua` take precedence.
+Font settings in `init.lua` take precedence. For glyphs missing from the
+selected font and bundled fonts, Teatime loads installed system fonts on
+demand. The selected monospace font determines the terminal grid. If no font
+provides a Braille pattern, Teatime draws it within the cell.
 
 ## init.lua
 
