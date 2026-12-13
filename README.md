@@ -4,8 +4,8 @@
 
 Teatime is a native Rust terminal emulator and multiplexer built around
 persistent sessions. The desktop app arranges named shells into windows,
-tabs and split panes. Each named session has an independent PTY and shell
-managed by the headless daemon.
+tabs and split panes. Each named session has an independent pseudo
+teletypewriter (TTY), aka PTY, and shell managed by the headless daemon.
 
 ## Run locally
 
