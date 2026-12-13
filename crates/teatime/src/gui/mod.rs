@@ -90,7 +90,7 @@ pub fn run(
     let transparency = integration::desktop_transparency();
     let geometry = if settings_only {
         Geometry {
-            size: [800., 620.],
+            size: settings::WINDOW_SIZE,
             ..Geometry::default()
         }
     } else {
@@ -102,8 +102,12 @@ pub fn run(
         "Teatime"
     };
     let icon = integration::icon(config.appearance.icon)?;
+    let mut viewport = viewport(title, &geometry, &config, transparency, icon.clone());
+    if settings_only {
+        viewport = viewport.with_min_inner_size(settings::MIN_WINDOW_SIZE);
+    }
     let options = eframe::NativeOptions {
-        viewport: viewport(title, &geometry, &config, transparency, icon.clone()),
+        viewport,
         renderer: eframe::Renderer::Glow,
         clipboard_shortcuts: false,
         ..Default::default()
@@ -771,8 +775,8 @@ impl App {
             let builder = ViewportBuilder::default()
                 .with_app_id(APP_ID)
                 .with_title("Teatime Settings")
-                .with_inner_size([860., 640.])
-                .with_min_inner_size([560., 400.])
+                .with_inner_size(settings::WINDOW_SIZE)
+                .with_min_inner_size(settings::MIN_WINDOW_SIZE)
                 .with_icon(self.icon.clone());
             children.push((
                 ViewportId::from_hash_of("teatime-settings"),
