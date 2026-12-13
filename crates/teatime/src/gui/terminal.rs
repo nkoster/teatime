@@ -1003,13 +1003,24 @@ impl Terminal {
                                 .cell(cur_row, cur_col)
                                 .filter(|content| content.has_contents())
                             {
-                                painter.text(
-                                    rect.left_center(),
-                                    egui::Align2::LEFT_CENTER,
+                                let foreground = rgb(theme.background);
+                                if !paint_braille_fallback(
+                                    &painter,
+                                    rect,
                                     content.contents(),
-                                    font,
-                                    rgb(theme.background),
-                                );
+                                    &font,
+                                    foreground,
+                                    false,
+                                    false,
+                                ) {
+                                    painter.text(
+                                        rect.left_center(),
+                                        egui::Align2::LEFT_CENTER,
+                                        content.contents(),
+                                        font,
+                                        foreground,
+                                    );
+                                }
                             }
                         }
                     }
@@ -1735,6 +1746,17 @@ fn render_row_batched(
 
     for run in text_runs {
         let left = origin.x + f32::from(run.start_col) * cell.x;
+        let rect = Rect::from_min_size(pos2(left, y), cell);
+        if paint_braille_fallback(painter, rect, &run.text, font, run.fg, run.bold, run.italic) {
+            if run.underline {
+                painter.hline(
+                    rect.x_range(),
+                    rect.bottom() - 1.0,
+                    Stroke::new(1.0, run.fg),
+                );
+            }
+            continue;
+        }
         let galley = if run.italic || run.underline {
             let format = egui::TextFormat {
                 font_id: font.clone(),
@@ -1757,6 +1779,44 @@ fn render_row_batched(
             painter.galley(pos2(left + 0.45, top), galley, run.fg);
         }
     }
+}
+
+fn paint_braille_fallback(
+    painter: &egui::Painter,
+    rect: Rect,
+    text: &str,
+    font: &FontId,
+    color: Color32,
+    bold: bool,
+    italic: bool,
+) -> bool {
+    let mut chars = text.chars();
+    let Some(glyph @ '\u{2800}'..='\u{28ff}') = chars.next() else {
+        return false;
+    };
+    if chars.next().is_some() || painter.fonts_mut(|fonts| fonts.has_glyph(font, glyph)) {
+        return false;
+    }
+
+    let dots = u32::from(glyph) - 0x2800;
+    let pitch = vec2(rect.width() / 2.0, rect.height() / 4.0);
+    let radius = pitch.x.min(pitch.y) * if bold { 0.27 } else { 0.22 };
+    // Unicode numbers the first three dots down each column, then the bottom pair.
+    for (row, masks) in [[1, 8], [2, 16], [4, 32], [64, 128]]
+        .into_iter()
+        .enumerate()
+    {
+        let row = row as f32;
+        let slant = if italic { (1.5 - row) * 0.12 } else { 0.0 };
+        for (col, mask) in masks.into_iter().enumerate() {
+            if dots & mask != 0 {
+                let center =
+                    rect.min + vec2((col as f32 + 0.5 + slant) * pitch.x, (row + 0.5) * pitch.y);
+                painter.circle_filled(center, radius, color);
+            }
+        }
+    }
+    true
 }
 
 fn open_hyperlink(uri: &str) {
@@ -2322,6 +2382,75 @@ mod tests {
         assert_eq!(row.cells[0].fg, Color::Idx(1));
         assert_eq!(row.plain_text_range(0, 11), "hello world");
         assert_eq!(row.plain_text_range(6, 11), "world");
+    }
+
+    #[test]
+    fn terminal_draws_missing_braille_glyphs_inside_their_cells() {
+        use std::num::NonZeroU16;
+
+        let rows = NonZeroU16::new(1).unwrap();
+        let cols = NonZeroU16::new(5).unwrap();
+        let mut parser = vt100::Parser::new(rows, cols, 0);
+        parser.process("\u{2800}\u{2841}\u{2888}\u{28ff}A".as_bytes());
+
+        let ctx = egui::Context::default();
+        let mut fonts = egui::FontDefinitions::default();
+        fonts
+            .families
+            .insert(egui::FontFamily::Monospace, vec!["Hack".into()]);
+        ctx.set_fonts(fonts);
+        let font = FontId::monospace(16.0);
+        let theme = config::fallback_theme(true);
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let painter = ui.painter();
+            assert!(!painter.fonts_mut(|fonts| fonts.has_glyph(&font, '\u{28ff}')));
+            render_row_batched(
+                painter,
+                Pos2::ZERO,
+                vec2(10.0, 20.0),
+                cols.get(),
+                &RowSource::Live(parser.screen(), 0),
+                &RowRenderContext {
+                    vrow: 0,
+                    global_line: 0,
+                    theme,
+                    selection: None,
+                    search: None,
+                    row_links: &[],
+                    hover_link: None,
+                },
+                &font,
+                20.0,
+            );
+        });
+        output.textures_delta.clear();
+        let mut dots = Vec::new();
+        let mut text = Vec::new();
+        for shape in &output.shapes {
+            match &shape.shape {
+                egui::Shape::Circle(circle) => dots.push(circle.center),
+                egui::Shape::Text(glyph) => text.push(glyph.galley.text()),
+                _ => {}
+            }
+        }
+        assert_eq!(
+            dots,
+            [
+                pos2(12.5, 2.5),
+                pos2(12.5, 17.5),
+                pos2(27.5, 2.5),
+                pos2(27.5, 17.5),
+                pos2(32.5, 2.5),
+                pos2(37.5, 2.5),
+                pos2(32.5, 7.5),
+                pos2(37.5, 7.5),
+                pos2(32.5, 12.5),
+                pos2(37.5, 12.5),
+                pos2(32.5, 17.5),
+                pos2(37.5, 17.5),
+            ],
+        );
+        assert_eq!(text, ["A"]);
     }
 
     #[test]
