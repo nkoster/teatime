@@ -9,7 +9,7 @@ default = ["gui"]
 gui = ["dep:eframe", "dep:fontdb", "dep:image", "dep:ttf-parser", "dep:vt100", "dep:x11rb"]
 
 [dependencies]
-eframe = { version = "0.38.0", default-features = false, features = ["clipboard", "default_fonts", "glow", "wayland", "x11"], optional = true }
+eframe = { version = "0.38.0", default-features = false, features = ["clipboard", "default_fonts", "glow", "system_fonts", "wayland", "x11"], optional = true }
 fontdb = { version = "0.24", default-features = false, features = ["fs"], optional = true }
 libc.workspace = true
 teatime-config = { path = "../teatime-config" }
