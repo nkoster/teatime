@@ -8,7 +8,7 @@ use teatime_protocol::{
     ANSI_DISPLAY, ErrorCode, HISTORY, HyperlinkSpan, MAX_COLS, MAX_HISTORY, MAX_INPUT, MAX_ROWS,
     MAX_SCROLLBACK_SLICE, MULTI_ATTACH, Message, Name, PaneTarget, SCROLLBACK, SCROLLBACK_PAGE,
     SEARCH_CASE_SENSITIVE, SEARCH_REGEX, ScrollbackPage, ScrollbackPosition, SearchHit, Size,
-    TERMINAL_META, invalid, validate_hyperlink_uri,
+    TERMINAL_META, WORKING_DIRECTORY, invalid, validate_hyperlink_uri,
 };
 use tokio::{
     runtime::Handle,
@@ -82,6 +82,7 @@ struct Display {
     status: Status,
     generation: u64,
     screen: Option<Arc<Screen>>,
+    pane_id: Option<u32>,
     title: String,
     hyperlinks: Vec<HyperlinkSpan>,
 }
@@ -92,6 +93,11 @@ pub struct Connection {
     pub local_state: PathBuf,
     pub auto_start: bool,
     pub scrollback_lines: u32,
+}
+
+pub enum Launch {
+    Attach,
+    New { source: Option<PaneTarget> },
 }
 
 impl Connection {
@@ -583,12 +589,13 @@ impl Terminal {
         viewport: egui::ViewportId,
         session: &Session,
         connection: Connection,
-        create: bool,
+        launch: Launch,
     ) -> Self {
         let (display_tx, display) = watch::channel(Display {
             status: Status::Connecting,
             generation: 0,
             screen: None,
+            pane_id: None,
             title: String::new(),
             hyperlinks: Vec::new(),
         });
@@ -609,7 +616,7 @@ impl Terminal {
                 ctx: &ctx_attach,
                 viewport,
             };
-            let result = drive(conn_attach, &session_attach, create, sizes, inbox, &updates).await;
+            let result = drive(conn_attach, &session_attach, launch, sizes, inbox, &updates).await;
             display_tx.send_modify(|display| {
                 display.status = match result {
                     Ok(status) => Status::Exited(status),
@@ -654,6 +661,10 @@ impl Terminal {
 
     pub fn status(&self) -> Status {
         self.display.borrow().status.clone()
+    }
+
+    pub fn pane_id(&self) -> Option<u32> {
+        self.display.borrow().pane_id
     }
 
     pub fn request_focus(&mut self) {
@@ -1901,16 +1912,29 @@ async fn drive_scrollback(
 async fn drive(
     connection: Connection,
     session: &Session,
-    create: bool,
+    launch: Launch,
     mut sizes: watch::Receiver<Size>,
     mut input: mpsc::Receiver<(u64, Vec<u8>)>,
     updates: &Updates<'_>,
 ) -> io::Result<i32> {
     let name = session.name.parse::<Name>()?;
     connection.prepare().await?;
-    if create {
-        let mut client = Client::connect(&connection.target).await?;
-        client.send(Message::New(name.clone())).await?;
+    if let Launch::New { source } = launch {
+        let mut client = Client::connect_negotiated(
+            &connection.target,
+            ANSI_DISPLAY,
+            WORKING_DIRECTORY,
+            IO_TIMEOUT,
+        )
+        .await?;
+        let request = match source {
+            Some(source) if client.supports(WORKING_DIRECTORY) => Message::NewFrom {
+                name: name.clone(),
+                source,
+            },
+            _ => Message::New(name.clone()),
+        };
+        client.send(request).await?;
         match client.reply().await? {
             Some(
                 Message::Ok
@@ -1926,7 +1950,7 @@ async fn drive(
         }
     }
     let attachment = AttachTarget::Session(name);
-    let optional = MULTI_ATTACH | TERMINAL_META;
+    let optional = MULTI_ATTACH | TERMINAL_META | WORKING_DIRECTORY;
     let mut client =
         Client::connect_negotiated(&connection.target, ANSI_DISPLAY, optional, IO_TIMEOUT).await?;
     let size = *sizes.borrow_and_update();
@@ -1968,7 +1992,7 @@ async fn drive_attached(
         size: initial.size,
         ansi: initial.ansi,
     })?;
-    let generation = updates.publish_initial(&projection);
+    let generation = updates.publish_initial(&projection, initial.pane_id);
     let latest = *sizes.borrow_and_update();
     if latest != initial.requested {
         client.send(Message::Resize(latest)).await?;
@@ -2022,11 +2046,12 @@ impl Updates<'_> {
         self.ctx.request_repaint_of(self.viewport);
     }
 
-    fn publish_initial(&self, projection: &Projection) -> u64 {
+    fn publish_initial(&self, projection: &Projection, pane_id: Option<u32>) -> u64 {
         self.display.send_modify(|display| {
             display.status = Status::Attached;
             display.generation = display.generation.wrapping_add(1);
             display.screen = Some(Arc::new(projection.parser.screen().clone()));
+            display.pane_id = pane_id;
             display.title.clear();
             display.hyperlinks.clear();
         });
@@ -2658,12 +2683,13 @@ fn terminal_views_transfer_focus_and_route_input_after_repeated_switches() {
                     auto_start: false,
                     scrollback_lines: 100,
                 },
-                false,
+                Launch::Attach,
             );
             let (display_tx, display) = watch::channel(Display {
                 status: Status::Connecting,
                 generation: 0,
                 screen: None,
+                pane_id: None,
                 title: String::new(),
                 hyperlinks: Vec::new(),
             });

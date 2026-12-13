@@ -22,7 +22,7 @@ use eframe::egui::{
     Rect, RichText, Sense, Stroke, StrokeKind, Ui, ViewportBuilder, ViewportCommand, ViewportId,
     pos2, vec2,
 };
-use teatime_protocol::{MAX_SESSIONS, Message, Name, SessionInfo};
+use teatime_protocol::{MAX_SESSIONS, Message, Name, PaneTarget, SessionInfo};
 use tokio::{runtime::Runtime, sync::mpsc};
 
 use teatime_config::lua::Layer;
@@ -41,8 +41,8 @@ use crate::{
 use layout::{Axis, Desktop, Geometry, Pane, RESIZE_STEP, Session, Window, new_session};
 use settings::{Settings, dark, selected_theme};
 use terminal::{
-    Connection, Presentation, SearchMatch, ServerSearchResults, Status, Terminal, egui_key_stroke,
-    with_opacity,
+    Connection, Launch, Presentation, SearchMatch, ServerSearchResults, Status, Terminal,
+    egui_key_stroke, with_opacity,
 };
 use theme::{
     CHROME_HEIGHT, Chrome, RADIUS_MD, RADIUS_SM, SIDEBAR_WIDTH, VERTICAL_CHROME_WIDTH,
@@ -715,7 +715,7 @@ impl App {
                     .cloned()
                     .collect::<Vec<_>>();
                 for session in sessions {
-                    self.connect(&ctx, session, false);
+                    self.connect(&ctx, session, Launch::Attach);
                 }
             }
         }
@@ -1135,7 +1135,7 @@ impl App {
         }
     }
 
-    fn connect(&mut self, ctx: &egui::Context, session: Session, create: bool) {
+    fn connect(&mut self, ctx: &egui::Context, session: Session, launch: Launch) {
         let connection = self.connection(session.host.as_deref());
         let viewport = self
             .desktop
@@ -1152,9 +1152,22 @@ impl App {
                 viewport,
                 &session,
                 connection,
-                create,
+                launch,
             ),
         );
+    }
+
+    fn new_terminal(&mut self, ctx: &egui::Context, session: Session, source: Option<&Session>) {
+        let source = source
+            .filter(|source| source.host == session.host)
+            .and_then(|source| {
+                self.terminals
+                    .get(source)
+                    .and_then(Terminal::pane_id)
+                    .map(PaneTarget::Pane)
+                    .or_else(|| source.name.parse().ok().map(PaneTarget::Session))
+            });
+        self.connect(ctx, session, Launch::New { source });
     }
 
     fn active(&self, index: usize) -> Option<Session> {
@@ -1860,7 +1873,7 @@ impl App {
                 let session = new_session(host, self.serial);
                 self.desktop.windows[index].add(session.clone());
                 self.focused.insert(window_id, session.clone());
-                self.connect(ctx, session, true);
+                self.new_terminal(ctx, session, previous_active.as_ref());
             }
             Action::TabGoto { index: one_based } => {
                 if let Some(zero_based) = one_based.checked_sub(1) {
@@ -1916,7 +1929,7 @@ impl App {
                 let session = new_session(None, self.serial);
                 window.add(session.clone());
                 self.desktop.windows.push(window);
-                self.connect(ctx, session, true);
+                self.new_terminal(ctx, session, previous_active.as_ref());
             }
             Action::SessionsPick { host } => {
                 let connection = self.connection(host.as_deref());
@@ -1940,7 +1953,7 @@ impl App {
                 });
             }
             Action::PaneSplit { direction, host } => {
-                if let Some(current) = self.active(index)
+                if let Some(current) = &previous_active
                     && self.room_for_pane()
                 {
                     let canvas = self
@@ -1954,15 +1967,15 @@ impl App {
                             SplitDirection::Right => Axis::Horizontal,
                             SplitDirection::Down => Axis::Vertical,
                             SplitDirection::Auto => {
-                                tab.root.auto_split_axis(&current, canvas[0], canvas[1])
+                                tab.root.auto_split_axis(current, canvas[0], canvas[1])
                             }
                         };
                         self.serial += 1;
                         let target_host = host.or_else(|| current.host.clone());
                         let session = new_session(target_host, self.serial);
                         tab.zoomed = None;
-                        if tab.root.split(&current, session.clone(), axis) {
-                            self.connect(ctx, session.clone(), true);
+                        if tab.root.split(current, session.clone(), axis) {
+                            self.new_terminal(ctx, session.clone(), Some(current));
                             self.focus_pane(window_id, session);
                         }
                     }
@@ -2091,7 +2104,7 @@ impl App {
             }
             Action::PaneReconnect => {
                 if let Some(session) = self.active(index) {
-                    self.connect(ctx, session, false);
+                    self.connect(ctx, session, Launch::Attach);
                 }
             }
             Action::PaneHistory => {
@@ -2520,7 +2533,7 @@ impl App {
                 && let Some(window) = self.desktop.windows.get_mut(index)
             {
                 window.add(session.clone());
-                self.connect(ctx, session, false);
+                self.connect(ctx, session, Launch::Attach);
             }
         }
         if let Some((session, index)) = end {

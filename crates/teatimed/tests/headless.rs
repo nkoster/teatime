@@ -8,6 +8,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[cfg(target_os = "linux")]
+use teatime_protocol::WORKING_DIRECTORY;
 use teatime_protocol::{
     ANSI_DISPLAY, ErrorCode, FrameReader, HISTORY, Incoming, LayoutNode, MAX_INPUT, MAX_REQUEST,
     MAX_SESSIONS, MULTI_ATTACH, MULTIPLEX, Message, Name, PaneTarget, SCROLLBACK_PAGE,
@@ -215,13 +217,22 @@ impl Peer {
     }
 
     async fn connect(path: &Path) -> Self {
+        Self::connect_with(path, ANSI_DISPLAY).await
+    }
+
+    async fn connect_with(path: &Path, capabilities: u32) -> Self {
         let mut peer = Self::open(path).await;
-        peer.send(Message::hello()).await;
+        peer.send(Message::Hello {
+            min: VERSION,
+            max: VERSION,
+            capabilities,
+        })
+        .await;
         assert_eq!(
             peer.receive().await,
             Message::Welcome {
                 version: VERSION,
-                capabilities: ANSI_DISPLAY
+                capabilities,
             }
         );
         peer
@@ -319,6 +330,101 @@ fn assert_error(message: Message, expected: ErrorCode) {
         matches!(message, Message::Error { code, .. } if code == expected),
         "{message:?}"
     );
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn new_terminals_inherit_the_source_shell_working_directory() {
+    let daemon = Daemon::start().await;
+    let name = "source".parse::<Name>().unwrap();
+    daemon.create(&name).await;
+    fs::create_dir(daemon.directory.join("work dir")).unwrap();
+    fs::create_dir(daemon.directory.join("other")).unwrap();
+    let capabilities = ANSI_DISPLAY | MULTIPLEX | WORKING_DIRECTORY;
+
+    let mut origin = Peer::connect_with(&daemon.socket, capabilities).await;
+    origin
+        .send(Message::Attach {
+            name: name.clone(),
+            size: Size::DEFAULT,
+        })
+        .await;
+    let Message::AttachedPane(source_id) = origin.receive().await else {
+        panic!("expected attached pane ID");
+    };
+    assert!(matches!(
+        origin.receive().await,
+        Message::Snapshot { seq: 0, .. }
+    ));
+    origin
+        .input(b"cd 'work dir' && : > ../source-ready\r")
+        .await;
+    daemon.wait_for_file("source-ready").await;
+
+    let mut split = Peer::connect_with(&daemon.socket, capabilities).await;
+    split
+        .send(Message::SplitPane {
+            session: name.clone(),
+            pane_id: source_id,
+            axis: SplitAxis::Horizontal,
+        })
+        .await;
+    assert!(matches!(split.receive().await, Message::PaneCreated { .. }));
+    let (_, mut selected) = Display::attach(&daemon, &name, Size::DEFAULT).await;
+    selected
+        .input(b": > split-cwd && cd ../other && : > ../other-ready\r")
+        .await;
+    daemon.wait_for_file("other-ready").await;
+    assert!(daemon.directory.join("work dir/split-cwd").is_file());
+
+    let mut window = Peer::connect_with(&daemon.socket, capabilities).await;
+    window
+        .send(Message::NewWindow {
+            session: name.clone(),
+            title: "new window".into(),
+        })
+        .await;
+    assert!(matches!(
+        window.receive().await,
+        Message::PaneCreated { .. }
+    ));
+    let (_, mut new_window) = Display::attach(&daemon, &name, Size::DEFAULT).await;
+    new_window.input(b": > window-cwd\r").await;
+    daemon.wait_for_file("other/window-cwd").await;
+
+    // The session now selects another pane. The original attachment ID still
+    // refers to the same shell and follows any subsequent cd in that shell.
+    fs::create_dir(daemon.directory.join("work dir/deeper")).unwrap();
+    origin.input(b"cd deeper && : > ../../deeper-ready\r").await;
+    daemon.wait_for_file("deeper-ready").await;
+    let inherited = "inherited".parse::<Name>().unwrap();
+    let new_from = || Message::NewFrom {
+        name: inherited.clone(),
+        source: PaneTarget::Pane(source_id),
+    };
+    assert_error(daemon.request(new_from()).await, ErrorCode::Invalid);
+    let mut create = Peer::connect_with(&daemon.socket, capabilities).await;
+    create.send(new_from()).await;
+    assert_eq!(create.receive().await, Message::Ok);
+    let (_, mut pane) = Display::attach(&daemon, &inherited, Size::DEFAULT).await;
+    pane.input(b": > inherited-cwd\r").await;
+    daemon.wait_for_file("work dir/deeper/inherited-cwd").await;
+
+    fs::remove_dir_all(daemon.directory.join("work dir/deeper")).unwrap();
+    for (name, id) in [("missing-source", u32::MAX), ("deleted-dir", source_id)] {
+        let fallback = name.parse::<Name>().unwrap();
+        let mut create = Peer::connect_with(&daemon.socket, capabilities).await;
+        create
+            .send(Message::NewFrom {
+                name: fallback.clone(),
+                source: PaneTarget::Pane(id),
+            })
+            .await;
+        assert_eq!(create.receive().await, Message::Ok);
+        let (_, mut pane) = Display::attach(&daemon, &fallback, Size::DEFAULT).await;
+        pane.input(format!(": > {name}\r").as_bytes()).await;
+        daemon.wait_for_file(name).await;
+    }
 }
 
 #[tokio::test]

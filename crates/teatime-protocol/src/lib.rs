@@ -17,6 +17,7 @@ pub const SCROLLBACK: u32 = 32;
 pub const TERMINAL_META: u32 = 64;
 pub const AGENT_IO: u32 = 128;
 pub const SCROLLBACK_PAGE: u32 = 256;
+pub const WORKING_DIRECTORY: u32 = 512;
 pub const MAX_ROWS: u16 = 500;
 pub const MAX_COLS: u16 = 1000;
 pub const MAX_HISTORY: u16 = 128;
@@ -684,6 +685,11 @@ pub enum Message {
         limit: u16,
     },
     ScrollbackPage(ScrollbackPage),
+    NewFrom {
+        name: Name,
+        source: PaneTarget,
+    },
+    AttachedPane(u32),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -731,6 +737,14 @@ impl Message {
             Self::Hello { .. } => (1, 8),
             Self::Welcome { .. } => (2, 6),
             Self::New(name) => (3, name.0.len()),
+            Self::NewFrom { name, source } => {
+                if matches!(source, PaneTarget::Pane(0)) {
+                    return Err(invalid("pane_id must be non-zero"));
+                }
+                (40, 1 + name.0.len() + source.encoded_len())
+            }
+            Self::AttachedPane(0) => return Err(invalid("pane_id must be non-zero")),
+            Self::AttachedPane(_) => (41, 4),
             Self::List => (4, 0),
             Self::Attach { name, .. } => (5, 4 + name.0.len()),
             Self::Kill(name) => (6, name.0.len()),
@@ -992,7 +1006,7 @@ impl Message {
                 return frame_from_payload(35, payload, MAX_RESPONSE);
             }
         };
-        let limit = if matches!(tag, 1 | 3..=9 | 16 | 18 | 20 | 21 | 23 | 25..=31 | 33) {
+        let limit = if matches!(tag, 1 | 3..=9 | 16 | 18 | 20 | 21 | 23 | 25..=31 | 33 | 40) {
             MAX_REQUEST
         } else {
             MAX_RESPONSE
@@ -1024,6 +1038,12 @@ impl Message {
             Self::New(name) | Self::Kill(name) | Self::LayoutQuery(name) => {
                 out.extend(name.0.as_bytes())
             }
+            Self::NewFrom { name, source } => {
+                out.push(name.0.len() as u8);
+                out.extend(name.0.as_bytes());
+                source.encode(&mut out)?;
+            }
+            Self::AttachedPane(pane_id) => out.extend(pane_id.to_be_bytes()),
             Self::List | Self::Detach | Self::Ok | Self::Status | Self::Shutdown => {}
             Self::Attach { name, size } => {
                 size.encode(&mut out);
@@ -1595,6 +1615,19 @@ impl Message {
                 page.validate()?;
                 Self::ScrollbackPage(page)
             }
+            40 => {
+                let len = usize::from(take::<1>(&mut fields)?[0]);
+                let name = text(take_slice(&mut fields, len)?)?.parse()?;
+                let source = PaneTarget::decode(&mut fields)?;
+                Self::NewFrom { name, source }
+            }
+            41 => {
+                let pane_id = u32::from_be_bytes(take(&mut fields)?);
+                if pane_id == 0 {
+                    return Err(invalid("pane_id must be non-zero"));
+                }
+                Self::AttachedPane(pane_id)
+            }
             _ => return Err(invalid("unknown message tag or invalid payload")),
         };
         if !fields.is_empty() {
@@ -1724,6 +1757,8 @@ impl Incoming {
             (Self::Requests, 37) => 7..=6 + MAX_PANE_TEXT,
             (Self::Requests, 38) => 17..=16 + MAX_NAME,
             (Self::Responses, 39) => 27..=MAX_RESPONSE,
+            (Self::Requests, 40) => 6..=4 + 2 * MAX_NAME,
+            (Self::Responses, 41) => 5..=5,
             _ => return false,
         };
         sizes.contains(&size)
@@ -1919,6 +1954,14 @@ mod tests {
                 before: 12,
                 limit: 32,
             },
+            Message::NewFrom {
+                name: name.clone(),
+                source: PaneTarget::Pane(3),
+            },
+            Message::NewFrom {
+                name: "x".repeat(MAX_NAME).parse().unwrap(),
+                source: PaneTarget::Session("y".repeat(MAX_NAME).parse().unwrap()),
+            },
         ];
         let responses = [
             Message::Welcome {
@@ -2020,6 +2063,7 @@ mod tests {
                     uri: "https://example.com/docs".into(),
                 }],
             },
+            Message::AttachedPane(3),
         ];
         assert_eq!(
             Message::hello().encode().unwrap(),
@@ -2072,6 +2116,18 @@ mod tests {
         assert!(Message::decode(&wire[4..], Incoming::Responses).is_err());
         wire[12] = 2; // The retained range cannot start after live output.
         assert!(Message::decode(&wire[4..], Incoming::Responses).is_err());
+    }
+
+    #[test]
+    fn new_from_rejects_malformed_sources() {
+        for body in [
+            &[40, 1, b'n', 1, 0, 0, 0, 0][..],
+            &[40, 1, b'n', 0, 2, b's'],
+            &[40, 1, b'n', 0, 1, b's', 0],
+        ] {
+            assert!(Message::decode(body, Incoming::Requests).is_err());
+        }
+        assert!(Message::decode(&[41, 0, 0, 0, 0], Incoming::Responses).is_err());
     }
 
     #[test]

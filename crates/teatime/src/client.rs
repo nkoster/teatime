@@ -9,7 +9,7 @@ use std::{
 
 use teatime_protocol::{
     ANSI_DISPLAY, ErrorCode, FrameReader, Incoming, MULTI_ATTACH, Message, Name, SERVER_CONTROL,
-    ServerStatus, Size, VERSION, invalid, write_frame,
+    ServerStatus, Size, VERSION, WORKING_DIRECTORY, invalid, write_frame,
 };
 use teatime_unix::{default_socket, verify_peer};
 use tokio::{
@@ -143,11 +143,6 @@ pub struct Client {
 }
 
 impl Client {
-    #[cfg_attr(not(feature = "gui"), allow(dead_code))]
-    pub async fn connect(target: &Target) -> io::Result<Self> {
-        Self::connect_with_timeout(target, ANSI_DISPLAY, IO_TIMEOUT).await
-    }
-
     pub async fn connect_with_timeout(
         target: &Target,
         capabilities: u32,
@@ -272,6 +267,16 @@ impl Client {
             },
         };
         self.send(request).await?;
+        let pane_id = if self.supports(WORKING_DIRECTORY) {
+            match self.receive().await? {
+                Message::AttachedPane(pane_id) if !matches!(target, AttachTarget::Pane(expected) if *expected != pane_id) => {
+                    Some(pane_id)
+                }
+                _ => return Err(invalid("expected attached pane ID")),
+            }
+        } else {
+            None
+        };
         match self.receive().await? {
             Message::Snapshot { seq: 0, size, ansi }
                 if size == requested
@@ -283,6 +288,7 @@ impl Client {
                     requested,
                     size,
                     ansi,
+                    pane_id,
                 })
             }
             _ => Err(invalid(
@@ -390,6 +396,8 @@ pub struct Snapshot {
     pub requested: Size,
     pub size: Size,
     pub ansi: String,
+    #[cfg_attr(not(feature = "gui"), allow(dead_code))]
+    pub pane_id: Option<u32>,
 }
 
 pub struct Reconnect {

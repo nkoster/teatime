@@ -1,5 +1,6 @@
 use std::{
     collections::VecDeque,
+    fs::File,
     future::pending,
     io,
     process::ExitStatus,
@@ -49,6 +50,7 @@ pub enum Command {
     Resize(u64, Size),
     Detach(u64, oneshot::Sender<()>),
     Disconnected(u64),
+    WorkingDirectory(oneshot::Sender<Option<File>>),
     History(u16, oneshot::Sender<String>),
     ReadRows {
         source: RowSource,
@@ -470,6 +472,11 @@ pub async fn run(
                 }
                 Some(Command::Disconnected(id)) => {
                     session.detach_client(id, &pty);
+                }
+                Some(Command::WorkingDirectory(reply)) => {
+                    if closing.is_none() && !reply.is_closed() {
+                        let _ = reply.send(pty.working_directory());
+                    }
                 }
                 Some(Command::History(lines, reply)) => {
                     if !reply.is_closed() {

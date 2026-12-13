@@ -1,5 +1,6 @@
 use std::{
     collections::BTreeMap,
+    fs::File,
     future::{pending, poll_fn},
     io,
     path::Path,
@@ -16,8 +17,8 @@ use teatime_protocol::{
     AGENT_IO, ANSI_DISPLAY, DEFAULT_SCROLLBACK_LINES, ErrorCode, FrameReader, HISTORY, Incoming,
     MAX_PANES, MAX_SCROLLBACK_LINES, MAX_SESSIONS, MULTI_ATTACH, MULTIPLEX, Message, Name,
     PaneInput, PaneTarget, SCROLLBACK, SCROLLBACK_PAGE, SERVER_CONTROL, ScrollbackPosition,
-    ServerStatus, SessionInfo, SessionLayout, Size, SplitAxis, TERMINAL_META, VERSION, invalid,
-    write_frame,
+    ServerStatus, SessionInfo, SessionLayout, Size, SplitAxis, TERMINAL_META, VERSION,
+    WORKING_DIRECTORY, invalid, write_frame,
 };
 use teatime_unix::verify_peer;
 use tokio::{
@@ -42,10 +43,12 @@ const MAX_CONNECTIONS: usize = 64;
 const COMMAND_QUEUE: usize = 16;
 const DISPLAY_QUEUE: usize = 16;
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
+const DIRECTORY_TIMEOUT: Duration = Duration::from_millis(250);
 
 #[derive(Clone)]
 struct PaneEntry {
     session: Name,
+    pane_id: u32,
     pid: u32,
     task: Id,
     commands: mpsc::Sender<Command>,
@@ -95,6 +98,17 @@ impl Sessions {
         let session = self.sessions.get(name).ok_or_else(Fault::gone)?;
         let pane_id = session.active_pane_id().ok_or_else(Fault::gone)?;
         self.panes.get(&pane_id).cloned().ok_or_else(Fault::gone)
+    }
+
+    fn target(&self, target: &PaneTarget) -> Result<PaneEntry, Fault> {
+        match target {
+            PaneTarget::Session(name) => self.active_pane(name),
+            PaneTarget::Pane(pane_id) => self
+                .panes
+                .get(pane_id)
+                .cloned()
+                .ok_or_else(|| Fault::new(ErrorCode::Missing, "pane no longer exists")),
+        }
     }
 
     fn session_layout(&self, name: &Name) -> Result<SessionLayout, Fault> {
@@ -309,7 +323,7 @@ async fn spawn_pty<'a>(
     registry: &'a Registry,
     shutdown: &mut watch::Receiver<bool>,
     session_name: &Name,
-    precheck: impl FnOnce(&Sessions) -> Result<(), Fault>,
+    precheck: impl FnOnce(&Sessions) -> Result<Option<PaneEntry>, Fault>,
 ) -> Result<(tokio::sync::MutexGuard<'a, ()>, Pty), Fault> {
     let spawn_guard = tokio::select! {
         biased;
@@ -321,14 +335,22 @@ async fn spawn_pty<'a>(
     if *shutdown.borrow() {
         return Err(Fault::new(ErrorCode::System, "daemon is shutting down"));
     }
-    {
+    let source = {
         let state = registry.lock();
         if state.panes.len() >= MAX_PANES {
             return Err(Fault::new(ErrorCode::Capacity, "pane limit reached"));
         }
-        precheck(&state)?;
-    }
-    let spawned = tokio::task::spawn_blocking(|| Pty::spawn(Size::DEFAULT)).await;
+        precheck(&state)?
+    };
+    let directory = match source {
+        Some(entry) => tokio::select! {
+            biased;
+            _ = shutdown.changed() => return Err(Fault::new(ErrorCode::System, "daemon is shutting down")),
+            directory = working_directory(entry) => directory,
+        },
+        None => None,
+    };
+    let spawned = tokio::task::spawn_blocking(move || Pty::spawn(Size::DEFAULT, directory)).await;
     let pty = match spawned {
         Ok(Ok(pty)) => pty,
         Ok(Err(error)) => {
@@ -341,6 +363,15 @@ async fn spawn_pty<'a>(
         }
     };
     Ok((spawn_guard, pty))
+}
+
+async fn working_directory(entry: PaneEntry) -> Option<File> {
+    let (reply, result) = oneshot::channel();
+    entry
+        .commands
+        .try_send(Command::WorkingDirectory(reply))
+        .ok()?;
+    timeout(DIRECTORY_TIMEOUT, result).await.ok()?.ok()?
 }
 
 fn publish_pane(
@@ -371,6 +402,7 @@ fn publish_pane(
         pane_id,
         PaneEntry {
             session: session_name.clone(),
+            pane_id,
             pid,
             task,
             commands,
@@ -384,6 +416,7 @@ fn publish_pane(
 
 async fn create(
     name: Name,
+    source: Option<PaneTarget>,
     registry: Shared,
     mut shutdown: watch::Receiver<bool>,
 ) -> Result<(), Fault> {
@@ -394,7 +427,7 @@ async fn create(
         if state.sessions.len() >= MAX_SESSIONS {
             return Err(Fault::new(ErrorCode::Capacity, "session limit reached"));
         }
-        Ok(())
+        Ok(source.as_ref().and_then(|target| state.target(target).ok()))
     })
     .await?;
 
@@ -423,7 +456,7 @@ async fn split_pane(
     let (_spawn_guard, pty) = spawn_pty(&registry, &mut shutdown, &session_name, |state| {
         let session = state.sessions.get(&session_name).ok_or_else(Fault::gone)?;
         session.can_split(target_pane_id)?;
-        Ok(())
+        Ok(state.panes.get(&target_pane_id).cloned())
     })
     .await?;
 
@@ -480,7 +513,7 @@ async fn new_window(
     let (_spawn_guard, pty) = spawn_pty(&registry, &mut shutdown, &session_name, |state| {
         let session = state.sessions.get(&session_name).ok_or_else(Fault::gone)?;
         session.can_add_window()?;
-        Ok(())
+        Ok(state.active_pane(&session_name).ok())
     })
     .await?;
 
@@ -534,12 +567,7 @@ fn lookup_session_pane(registry: &Registry, name: &Name) -> Result<PaneEntry, Fa
 }
 
 fn lookup_pane(registry: &Registry, pane_id: u32) -> Result<PaneEntry, Fault> {
-    registry
-        .lock()
-        .panes
-        .get(&pane_id)
-        .cloned()
-        .ok_or_else(|| Fault::new(ErrorCode::Missing, "pane no longer exists"))
+    registry.lock().target(&PaneTarget::Pane(pane_id))
 }
 
 async fn send_command(entry: &PaneEntry, command: Command) -> Result<(), Fault> {
@@ -634,7 +662,8 @@ async fn connection(
         | SCROLLBACK
         | TERMINAL_META
         | AGENT_IO
-        | SCROLLBACK_PAGE;
+        | SCROLLBACK_PAGE
+        | WORKING_DIRECTORY;
     let capabilities = match hello {
         Message::Hello {
             min,
@@ -669,12 +698,17 @@ async fn connection(
     let Some(request) = request else {
         return Ok(());
     };
-    let shared_attach = capabilities & MULTI_ATTACH != 0;
     let multiplex = capabilities & MULTIPLEX != 0;
     let scrollback_cap = capabilities & SCROLLBACK != 0;
-    let meta_cap = capabilities & TERMINAL_META != 0;
     let response = match request {
-        Message::New(name) => create(name, registry, shutdown).await.map(|()| Message::Ok),
+        Message::New(name) => create(name, None, registry, shutdown)
+            .await
+            .map(|()| Message::Ok),
+        Message::NewFrom { name, source } if capabilities & WORKING_DIRECTORY != 0 => {
+            create(name, Some(source), registry, shutdown)
+                .await
+                .map(|()| Message::Ok)
+        }
         Message::List => {
             let state = registry.lock();
             Ok(Message::Sessions(
@@ -838,7 +872,7 @@ async fn connection(
                 return tokio::select! {
                     biased;
                     _ = shutdown.changed() => Ok(()),
-                    result = attach(id, size, shared_attach, meta_cap, entry, &mut reader, &mut writer) => result,
+                    result = attach(id, size, capabilities, entry, &mut reader, &mut writer) => result,
                 };
             }
             Err(fault) => Err(fault),
@@ -849,7 +883,7 @@ async fn connection(
                 return tokio::select! {
                     biased;
                     _ = shutdown.changed() => Ok(()),
-                    result = attach(id, size, shared_attach, meta_cap, entry, &mut reader, &mut writer) => result,
+                    result = attach(id, size, capabilities, entry, &mut reader, &mut writer) => result,
                 };
             }
             Err(fault) => Err(fault),
@@ -863,10 +897,7 @@ async fn connection(
 }
 
 fn lookup_target(registry: &Registry, target: &PaneTarget) -> Result<PaneEntry, Fault> {
-    match target {
-        PaneTarget::Session(name) => lookup_session_pane(registry, name),
-        PaneTarget::Pane(pane_id) => lookup_pane(registry, *pane_id),
-    }
+    registry.lock().target(target)
 }
 
 async fn history(registry: &Registry, name: &Name, lines: u16) -> Result<String, Fault> {
@@ -973,8 +1004,7 @@ async fn search_pane(
 async fn attach(
     id: u64,
     size: Size,
-    shared: bool,
-    meta: bool,
+    capabilities: u32,
     entry: PaneEntry,
     reader: &mut FrameReader<tokio::net::unix::OwnedReadHalf>,
     writer: &mut tokio::net::unix::OwnedWriteHalf,
@@ -988,8 +1018,8 @@ async fn attach(
             Command::Attach {
                 id,
                 size,
-                shared,
-                meta,
+                shared: capabilities & MULTI_ATTACH != 0,
+                meta: capabilities & TERMINAL_META != 0,
                 events,
                 done,
                 lagging,
@@ -1009,6 +1039,9 @@ async fn attach(
             .recv()
             .await
             .ok_or_else(|| invalid("missing snapshot"))?;
+        if capabilities & WORKING_DIRECTORY != 0 {
+            send(writer, Message::AttachedPane(entry.pane_id)).await?;
+        }
         send(writer, first).await?;
         let mut deadline = None;
         loop {
@@ -1099,6 +1132,7 @@ mod tests {
                 pane_id,
                 PaneEntry {
                     session: name.clone(),
+                    pane_id,
                     pid: 1,
                     task,
                     commands,

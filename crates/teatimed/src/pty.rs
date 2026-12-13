@@ -4,7 +4,7 @@ use std::{
     io,
     os::{
         fd::{AsRawFd, FromRawFd, RawFd},
-        unix::process::ExitStatusExt,
+        unix::{fs::MetadataExt, process::ExitStatusExt},
     },
     path::Path,
     process::{ExitStatus, Stdio},
@@ -23,7 +23,9 @@ pub struct Pty {
 
 impl Pty {
     // Call on the blocking pool with the server's spawn lock held.
-    pub fn spawn(size: Size) -> io::Result<Self> {
+    pub fn spawn(size: Size, directory: Option<File>) -> io::Result<Self> {
+        let directory =
+            directory.filter(|file| file.metadata().is_ok_and(|meta| meta.nlink() != 0));
         let (master, slave) = open(size)?;
         let master = Master(PollFile::new(master)?);
         let shell = env::var_os("SHELL")
@@ -39,9 +41,15 @@ impl Pty {
             .stderr(Stdio::from(slave))
             .kill_on_drop(true);
         // SAFETY: The callback uses only async-signal-safe operations and errno
-        // access. fd 0 already belongs to the slave by the time it is invoked.
+        // access. The directory descriptor stays open through the callback and
+        // fd 0 already belongs to the slave by the time it is invoked.
         unsafe {
-            command.pre_exec(|| {
+            command.pre_exec(move || {
+                if let Some(directory) = &directory {
+                    // Enter the directory through its open descriptor. If it has
+                    // become inaccessible, the child keeps the daemon's cwd.
+                    libc::fchdir(directory.as_raw_fd());
+                }
                 cvt(libc::setsid())?;
                 cvt(libc::ioctl(libc::STDIN_FILENO, set_ctty_request(), 0))?;
                 reset_signals()?;
@@ -55,6 +63,24 @@ impl Pty {
             .filter(|pid| *pid > 0)
             .ok_or_else(|| io::Error::other("spawned shell has no usable process ID"))?;
         Ok(Self { master, child, pid })
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn working_directory(&self) -> Option<File> {
+        use std::{fs::OpenOptions, os::unix::fs::OpenOptionsExt};
+
+        // The pane actor owns the child and does not reap it during this lookup.
+        // O_PATH preserves directory identity and needs no directory read access.
+        OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_PATH | libc::O_DIRECTORY)
+            .open(format!("/proc/{}/cwd", self.child.id()?))
+            .ok()
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub fn working_directory(&self) -> Option<File> {
+        None
     }
 
     pub fn resize(&self, size: Size) -> io::Result<()> {

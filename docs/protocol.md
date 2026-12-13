@@ -49,6 +49,8 @@ values, rows then columns, with limits of 500 rows and 1000 columns.
 | 37 | C → S | SendPaneInput: nonzero pane_id u32, kind u8 (0 named key, 1 literal text), then the UTF-8 key name or text |
 | 38 | C → S | ScrollbackPageQuery: position kind u8 (0 lines above live, 1 absolute line), position u64 (fits u32 for kind 0), prefetch rows before the requested line u16, limit u16 (1–512, greater than prefetch), PaneTarget |
 | 39 | S → C | ScrollbackPage: oldest retained line u64, first live line u64, first returned line u64, row_count u16 (0–512), then rows (len u16, UTF-8 ANSI display stream to render on an independent single-row grid) |
+| 40 | C → S | NewFrom: name_len u8, name, source PaneTarget |
+| 41 | S → C | AttachedPane: nonzero pane_id u32 |
 
 Hello and Welcome are required on every connection. The client must advertise
 bit 0, the ANSI display format. A client can additionally advertise:
@@ -59,7 +61,8 @@ bit 0, the ANSI display format. A client can additionally advertise:
 - bit 5 (`SCROLLBACK`) for deep paginated styled scrollback and server-side search (tags 31–34),
 - bit 6 (`TERMINAL_META`) for out-of-band sanitized OSC 2 titles and OSC 8 hyperlinks (tag 35),
 - bit 7 (`AGENT_IO`) for attached or detached pane capture and one-shot input (tags 36–37),
-- bit 8 (`SCROLLBACK_PAGE`) for anchored scrollback pages (tags 38–39).
+- bit 8 (`SCROLLBACK_PAGE`) for anchored scrollback pages (tags 38–39),
+- bit 9 (`WORKING_DIRECTORY`) for session creation from a source pane and attachment pane IDs (tags 40–41).
 
 Welcome advertises supported requested bits. Unknown bits are
 ignored. Error codes are 1 invalid request, 2 incompatible version or
@@ -76,6 +79,20 @@ send Exit after any final display frames. A successful Kill acknowledges that
 the corresponding shell leader has been reaped and the session name released.
 A New operation already spawning a shell can complete after its requester
 disconnects.
+
+`NewFrom` uses a single-request connection and requires bit 9. It creates a
+named session and returns `Ok` like `New`. The source identifies a pane on the
+same daemon by ID or by the active pane of a named session. The daemon tries
+to start the new shell in the source shell's current working directory. It
+uses the default directory if the source is missing or the directory is
+unavailable. Working-directory lookup currently uses Linux procfs. On other
+platforms the daemon uses its default directory.
+
+On a successful `Attach` or `AttachPane` with bit 9 negotiated, the daemon
+sends `AttachedPane` immediately before the initial `Snapshot`. Its ID refers
+to the pane selected when the attachment opened, even if the session later
+selects a different pane. The snapshot sequence still starts at zero.
+Clients can use `New` with older daemons.
 
 History also uses a single-request connection and requires the scrollback
 capability. It returns up to the requested number of rows above the live
@@ -101,7 +118,9 @@ without interrupting healthy peers or the PTY. Clients that do not advertise
 Multiplexing requests (tags 21, 23, 25–30) require bit 4 (`MULTIPLEX`). Each
 named session owns up to 16 windows and each window owns a binary split tree of
 up to 16 panes (capped globally at 64 panes per daemon). `SplitPane` and
-`NewWindow` spawn real PTY panes and return `PaneCreated`. `ClosePane` reaps
+`NewWindow` spawn real PTY panes and return `PaneCreated`. Their source
+directories are the target pane's and the active pane's, respectively, with
+the same fallback as `NewFrom`. `ClosePane` reaps
 the targeted pane leader and prunes empty windows or sessions. `Kill(name)`
 terminates and reaps every pane across all windows of that session before
 acknowledging `Ok`.

@@ -6,6 +6,11 @@ requests for TTY and GUI clients, with an independent renderer that consumes
 the ANSI projection. Arrange named sessions into graphical tabs and split
 panes. Store window geometry and layouts as client state.
 
+On Linux, splitting a pane or opening a new tab or window on the same host
+starts the shell in the focused pane's current working directory when the
+daemon can resolve it. Cross-host actions use the destination's default
+working directory.
+
 | Increment | Changes | Acceptance criteria |
 | --- | --- | --- |
 | Configuration and entry points | Extend `teatime` with typed XDG storage, configuration commands and server dispatch. | CLI and settings read the same schema. Validation, migration, concurrent writes and atomic replacement have tests. |
