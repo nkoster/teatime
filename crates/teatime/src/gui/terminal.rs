@@ -33,6 +33,7 @@ use crate::{
 const INPUT_QUEUE: usize = 32;
 const MAX_PASTE: usize = 64 * 1024;
 const SCROLL_WHEEL_LINES: f32 = 3.0;
+const INACTIVE_PANE_TINT: Color32 = Color32::from_rgba_unmultiplied_const(128, 128, 128, 40);
 const TERMINAL_FOCUS_FILTER: EventFilter = EventFilter {
     tab: true,
     horizontal_arrows: true,
@@ -806,6 +807,11 @@ impl Terminal {
         let theme = style.theme;
         let chrome = style.chrome;
         let painter = ui.painter().with_clip_rect(region);
+        let paint_inactive_tint = || {
+            if !style.active || !style.accept_input || !response.has_focus() {
+                painter.rect_filled(region, 0, INACTIVE_PANE_TINT);
+            }
+        };
         painter.rect_filled(
             region,
             0,
@@ -826,6 +832,7 @@ impl Terminal {
                 FontId::proportional(13.5),
                 rgb(theme.foreground).gamma_multiply(0.7),
             );
+            paint_inactive_tint();
             if self.paste.is_none()
                 && style.accept_input
                 && ui.memory(|memory| memory.has_focus(response.id))
@@ -1038,6 +1045,8 @@ impl Terminal {
                 }
             }
         }
+
+        paint_inactive_tint();
 
         if matches!(display.status, Status::Reconnecting) {
             let badge = painter.layout_no_wrap(
@@ -2679,7 +2688,7 @@ fn scrollback_keeps_visible_page_until_new_anchor_and_confirms_live_edge() {
 }
 
 #[test]
-fn terminal_views_transfer_focus_and_route_input_after_repeated_switches() {
+fn terminal_views_route_input_and_tint_unfocused_panes() {
     let ctx = egui::Context::default();
     let runtime = tokio::runtime::Builder::new_current_thread()
         .build()
@@ -2722,19 +2731,22 @@ fn terminal_views_transfer_focus_and_route_input_after_repeated_switches() {
     let config = Config::default();
     let theme = config::fallback_theme(true);
     let mut ids = [egui::Id::NULL; 3];
+    let pane_rects =
+        [0.0, 200.0, 400.0].map(|x| Rect::from_min_size(pos2(x, 0.0), vec2(200.0, 300.0)));
     let frame = |panes: &mut Vec<(Terminal, watch::Sender<Display>, mpsc::Receiver<_>)>,
                  ids: &mut [egui::Id; 3],
                  active,
+                 window_focused,
                  events| {
         let input = egui::RawInput {
-            focused: true,
+            focused: window_focused,
             events,
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(600.0, 300.0))),
             ..Default::default()
         };
         let mut output = ctx.run_ui(input, |ui| {
             for (i, (terminal, _, _)) in panes.iter_mut().enumerate() {
-                let rect = Rect::from_min_size(pos2(i as f32 * 200.0, 0.0), vec2(200.0, 300.0));
+                let rect = pane_rects[i];
                 let mut child = ui.new_child(egui::UiBuilder::new().id_salt(i).max_rect(rect));
                 let style = Presentation {
                     config: &config,
@@ -2752,12 +2764,28 @@ fn terminal_views_transfer_focus_and_route_input_after_repeated_switches() {
             }
         });
         output.textures_delta.clear();
-        assert!(ctx.memory(|memory| memory.has_focus(ids[active])));
+        if window_focused {
+            assert!(ctx.memory(|memory| memory.has_focus(ids[active])));
+        }
+        let tinted: Vec<_> = output
+            .shapes
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                egui::Shape::Rect(rect) if rect.fill == INACTIVE_PANE_TINT => Some(rect.rect),
+                _ => None,
+            })
+            .collect();
+        let expected: Vec<_> = pane_rects
+            .into_iter()
+            .enumerate()
+            .filter_map(|(i, rect)| (i != active || !window_focused).then_some(rect))
+            .collect();
+        assert_eq!(tinted, expected);
     };
     for (index, active) in [0, 1, 2, 0, 1, 2, 1, 0, 2].into_iter().enumerate() {
         panes[active].0.request_focus();
         if matches!(panes[active].0.status(), Status::Connecting) {
-            frame(&mut panes, &mut ids, active, Vec::new());
+            frame(&mut panes, &mut ids, active, true, Vec::new());
             panes[active].1.send_modify(|display| {
                 display.screen = Some(Arc::clone(&screen));
                 display.status = Status::Attached;
@@ -2768,6 +2796,7 @@ fn terminal_views_transfer_focus_and_route_input_after_repeated_switches() {
             &mut panes,
             &mut ids,
             active,
+            true,
             vec![Event::Text(marker.clone())],
         );
         for (i, (_, _, receiver)) in panes.iter_mut().enumerate() {
@@ -2777,4 +2806,6 @@ fn terminal_views_transfer_focus_and_route_input_after_repeated_switches() {
             assert!(receiver.try_recv().is_err());
         }
     }
+    frame(&mut panes, &mut ids, 2, false, Vec::new());
+    frame(&mut panes, &mut ids, 2, true, Vec::new());
 }

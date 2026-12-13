@@ -11,6 +11,9 @@ starts the shell in the focused pane's current working directory when the
 daemon can resolve it. Cross-host actions use the destination's default
 working directory.
 
+Visible terminal panes without keyboard focus use a subtle gray tint, including
+panes in inactive native windows.
+
 | Increment | Changes | Acceptance criteria |
 | --- | --- | --- |
 | Configuration and entry points | Extend `teatime` with typed XDG storage, configuration commands and server dispatch. | CLI and settings read the same schema. Validation, migration, concurrent writes and atomic replacement have tests. |
