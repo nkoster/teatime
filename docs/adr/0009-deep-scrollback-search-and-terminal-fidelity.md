@@ -41,6 +41,11 @@ would make `Screen::clone()` inside `Terminal::advance` clone 10,000 rows
      `file://` only; control chars rejected) to clients that negotiate bit 6,
      preserving the security invariant that raw OSC sequences (including OSC 52)
      never enter the ANSI display stream.
+     The daemon records the linked cells when an OSC 8 span closes and checks
+     them against the live screen after processing PTY output. When any cell in
+     a span changes, it drops the span and publishes the updated metadata.
+     Metadata shares the display queue and its lag policy so a client cannot
+     miss a hyperlink removal and continue receiving display updates.
    - Raise safe `Size` bounds to `500 × 1000` with a plain-text fallback guard
      in `Terminal::snapshot()` so even adversarial colorful grids never exceed
      `MAX_RESPONSE` (4 MiB).

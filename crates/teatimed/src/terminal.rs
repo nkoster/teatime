@@ -104,12 +104,14 @@ impl Terminal {
         let previous_alt = self.0.screen().alternate_screen();
         let previous = attached.then(|| self.0.screen().clone());
         self.0.process(bytes);
-        let current_alt = self.0.screen().alternate_screen();
+        let (current, state) = self.0.screen_and_callbacks_mut();
+        let current_alt = current.alternate_screen();
         if previous_alt != current_alt {
-            self.0.callbacks_mut().clear_hyperlinks();
+            state.clear_hyperlinks();
+        } else {
+            state.prune_changed_hyperlinks(current);
         }
         let previous = previous?;
-        let current = self.0.screen();
         if previous_alt != current_alt {
             return Some((true, self.snapshot()));
         }
@@ -129,17 +131,14 @@ impl Terminal {
 
     pub fn meta(&self) -> (String, Vec<HyperlinkSpan>) {
         let cb = self.0.callbacks();
-        (cb.title.clone(), cb.hyperlinks.clone())
+        (
+            cb.title.clone(),
+            cb.hyperlinks.iter().map(|link| link.span.clone()).collect(),
+        )
     }
 
     pub fn take_meta_if_dirty(&mut self) -> Option<(String, Vec<HyperlinkSpan>)> {
-        let cb = self.0.callbacks_mut();
-        if cb.meta_dirty {
-            cb.meta_dirty = false;
-            Some((cb.title.clone(), cb.hyperlinks.clone()))
-        } else {
-            None
-        }
+        std::mem::take(&mut self.0.callbacks_mut().meta_dirty).then(|| self.meta())
     }
 
     pub fn scrollback_len(&self) -> usize {
@@ -577,11 +576,16 @@ impl ScrollbackBuffer {
     }
 }
 
+struct TrackedHyperlink {
+    span: HyperlinkSpan,
+    cells: Box<[vt100::Cell]>,
+}
+
 struct State {
     replies: String,
     scrollback: ScrollbackBuffer,
     title: String,
-    hyperlinks: Vec<HyperlinkSpan>,
+    hyperlinks: Vec<TrackedHyperlink>,
     active_link: Option<(u16, u16, String)>,
     meta_dirty: bool,
     sync_output: bool,
@@ -608,6 +612,18 @@ impl State {
             self.hyperlinks.clear();
             self.meta_dirty = true;
         }
+    }
+
+    fn prune_changed_hyperlinks(&mut self, screen: &vt100::Screen) {
+        // vt100 reports OSC and scroll events but does not attach links to cells.
+        // Keep a span only while its recorded cells still match the live grid.
+        let before = self.hyperlinks.len();
+        self.hyperlinks.retain(|link| {
+            (link.span.start_col..link.span.end_col)
+                .zip(&link.cells)
+                .all(|(col, cell)| screen.cell(link.span.row, col) == Some(cell))
+        });
+        self.meta_dirty |= self.hyperlinks.len() != before;
     }
 
     fn push_reply(&mut self, text: &str) {
@@ -639,10 +655,10 @@ impl vt100::Callbacks for State {
         }
         if !self.hyperlinks.is_empty() {
             self.hyperlinks.retain_mut(|link| {
-                if link.row == 0 {
+                if link.span.row == 0 {
                     false
                 } else {
-                    link.row -= 1;
+                    link.span.row -= 1;
                     true
                 }
             });
@@ -663,20 +679,28 @@ impl vt100::Callbacks for State {
                 if uri_bytes.is_empty() {
                     if let Some((start_row, start_col, uri)) = self.active_link.take() {
                         let (cur_row, cur_col) = screen.cursor_position();
-                        if cur_row == start_row && cur_col > start_col {
+                        if cur_row == start_row
+                            && cur_col > start_col
+                            && let Some(cells) = (start_col..cur_col)
+                                .map(|col| screen.cell(start_row, col).cloned())
+                                .collect::<Option<Box<[_]>>>()
+                        {
                             self.hyperlinks.retain(|existing| {
-                                existing.row != start_row
-                                    || existing.end_col <= start_col
-                                    || existing.start_col >= cur_col
+                                existing.span.row != start_row
+                                    || existing.span.end_col <= start_col
+                                    || existing.span.start_col >= cur_col
                             });
                             if self.hyperlinks.len() >= MAX_HYPERLINKS {
                                 self.hyperlinks.remove(0);
                             }
-                            self.hyperlinks.push(HyperlinkSpan {
-                                row: start_row,
-                                start_col,
-                                end_col: cur_col,
-                                uri,
+                            self.hyperlinks.push(TrackedHyperlink {
+                                span: HyperlinkSpan {
+                                    row: start_row,
+                                    start_col,
+                                    end_col: cur_col,
+                                    uri,
+                                },
+                                cells,
                             });
                             self.meta_dirty = true;
                         }
@@ -919,6 +943,45 @@ mod tests {
             }
         );
         assert!(terminal.take_meta_if_dirty().is_none());
+    }
+
+    #[test]
+    fn drops_hyperlinks_when_their_cells_change() {
+        for rewrite in [
+            &b"\rplain!"[..],
+            b"\r      ",
+            b"\r\x1b[2K",
+            b"\r\x1b[31mlinked\x1b[0m",
+        ] {
+            let mut terminal = Terminal::new(Size::DEFAULT);
+            terminal.advance(
+                b"\x1b]8;;https://example.com/first\x07linked\x1b]8;;\x07\r\n\x1b]8;;https://example.com/second\x07other\x1b]8;;\x07",
+                false,
+            );
+            assert_eq!(terminal.take_meta_if_dirty().unwrap().1.len(), 2);
+
+            terminal.advance(b"\x1b[1;1H", false);
+            assert!(terminal.take_meta_if_dirty().is_none());
+            terminal.advance(rewrite, false);
+            let (_, links) = terminal.take_meta_if_dirty().expect("link removal");
+            assert_eq!(links.len(), 1);
+            assert_eq!(links[0].uri, "https://example.com/second");
+        }
+    }
+
+    #[test]
+    fn validates_links_written_and_replaced_in_the_same_read() {
+        let mut terminal = Terminal::new(Size::DEFAULT);
+        terminal.advance(
+            b"\x1b]8;;https://example.com/old\x07linked\x1b]8;;\x07\rplain!\x1b[10G\x1b]8;;https://example.com/new\x07new\x1b]8;;\x07",
+            true,
+        );
+        let (_, links) = terminal.take_meta_if_dirty().unwrap();
+        assert_eq!(links.len(), 1);
+        assert_eq!(links[0].uri, "https://example.com/new");
+
+        terminal.advance(b"\x1b[2J", true);
+        assert!(terminal.take_meta_if_dirty().unwrap().1.is_empty());
     }
 
     #[test]

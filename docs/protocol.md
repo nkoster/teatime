@@ -150,6 +150,8 @@ line. Clients can fall back to `ScrollbackQuery` on older servers.
 Clients negotiating bit 6 (`TERMINAL_META`) during an attachment may receive
 out-of-band `TerminalMeta` frames (tag 35) after the initial `Snapshot` and
 whenever the pane's OSC 2 title or active OSC 8 hyperlink spans change.
+The daemon removes a span when the terminal cells it covers no longer match
+the linked text and styling. An empty span list clears any prior hyperlinks.
 `TerminalMeta` does not advance the display sequence counter. Raw OSC payloads
 (including OSC 2, OSC 8, and OSC 52) are never injected into `Snapshot` or
 `Update` display streams, and OSC 8 URIs are restricted to `https://`,

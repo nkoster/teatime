@@ -454,6 +454,29 @@ async fn osc2_titles_and_osc8_hyperlinks_flow_via_terminal_meta_without_raw_osc_
     .await
     .unwrap();
 
+    with_meta
+        .send(Message::Input(
+            b"printf '\\033[2J\\033[Hrewritten-%s\\n' screen\n".to_vec(),
+        ))
+        .await;
+    timeout(WAIT, async {
+        let mut links_cleared = false;
+        while !(links_cleared && parser.screen().contents().contains("rewritten-screen")) {
+            match with_meta.receive().await {
+                Message::Snapshot { ansi, .. } | Message::Update { ansi, .. } => {
+                    parser.process(ansi.as_bytes());
+                }
+                Message::TerminalMeta { title, hyperlinks } => {
+                    assert_eq!(title, "Teatime-Title");
+                    links_cleared = hyperlinks.is_empty();
+                }
+                other => panic!("unexpected frame: {other:?}"),
+            }
+        }
+    })
+    .await
+    .expect("erasing a linked screen clears its hyperlink metadata");
+
     daemon.shutdown().await;
 }
 
