@@ -547,16 +547,21 @@ pub async fn request_shutdown(target: &Target, io_timeout: Duration) -> io::Resu
     match target {
         Target::Local(path) => {
             drop(client);
-            let deadline = Instant::now() + io_timeout;
-            while available(path).await? {
-                if Instant::now() >= deadline {
-                    return Err(io::Error::new(
-                        io::ErrorKind::TimedOut,
-                        "server did not finish shutting down before timeout",
-                    ));
+            // The daemon removes its socket after joining connections and reaping shells.
+            // A new connection can be reset while the listener closes.
+            timeout(io_timeout, async {
+                while tokio::fs::try_exists(path).await? {
+                    sleep(Duration::from_millis(25)).await;
                 }
-                sleep(Duration::from_millis(25)).await;
-            }
+                Ok::<(), io::Error>(())
+            })
+            .await
+            .map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "server did not finish shutting down before timeout",
+                )
+            })??;
         }
         Target::Ssh(_) | Target::Tailscale(_) => {
             // Wait for the remote proxy stream to close once the remote daemon stops.

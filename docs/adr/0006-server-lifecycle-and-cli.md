@@ -24,7 +24,9 @@ and remote hosts exposed several operational gaps:
    compatibility with v1 clients and preserving checked frame sizes before
    allocation. `Shutdown` replies `Ok` before triggering the same graceful
    shutdown loop as `SIGTERM`, ensuring deterministic shell reaping and socket
-   cleanup.
+   cleanup. After `Ok`, local `server stop` waits for the daemon to remove its
+   socket within the configured timeout. A connection probe can be reset as the
+   listener closes.
 
 2. **Connect-first auto-start without probe connections.**
    CLI commands that honor `--autostart` attempt a normal connection first and

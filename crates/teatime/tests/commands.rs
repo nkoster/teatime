@@ -7,7 +7,9 @@ use std::{
     time::Duration,
 };
 
-use teatime_protocol::{ANSI_DISPLAY, FrameReader, Incoming, Message, Size, VERSION, write_frame};
+use teatime_protocol::{
+    ANSI_DISPLAY, FrameReader, Incoming, Message, SERVER_CONTROL, Size, VERSION, write_frame,
+};
 use tokio::{
     net::UnixStream,
     time::{sleep, timeout},
@@ -317,6 +319,7 @@ fn server_lifecycle_autostart_logs_json_and_service_install() {
     assert!(stop.status.success(), "{stop:?}");
     let stop_json: serde_json::Value = serde_json::from_slice(&stop.stdout).unwrap();
     assert_eq!(stop_json["status"], "stopped");
+    assert!(!fixture.0.join("teatime/control.sock").exists());
     assert_eq!(fixture.call(&["server", "status"]).status.code(), Some(3));
 
     // CLI session commands auto-start a missing local daemon when enabled.
@@ -329,7 +332,10 @@ fn server_lifecycle_autostart_logs_json_and_service_install() {
     let auto_list = fixture.call(&["list"]);
     assert!(auto_list.status.success());
     assert!(auto_list.stdout.starts_with(b"auto\t"));
-    assert!(fixture.call(&["server", "stop"]).status.success());
+    let alias = fixture.0.join("alias.sock");
+    std::os::unix::fs::symlink("teatime/control.sock", &alias).unwrap();
+    let stop = fixture.call(&["--socket", alias.to_str().unwrap(), "server", "stop"]);
+    assert!(stop.status.success(), "{stop:?}");
 
     // User service install/uninstall works cleanly inside isolated XDG_CONFIG_HOME.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -359,6 +365,66 @@ fn server_lifecycle_autostart_logs_json_and_service_install() {
         assert_eq!(uninstall_json["state"], "removed");
         assert!(!unit_path.exists());
     }
+}
+
+#[tokio::test]
+async fn local_server_stop_waits_for_socket_cleanup_without_reconnecting() {
+    let fixture = Fixture::new();
+    let socket = fixture.0.join("control.sock");
+    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    let child = tokio::process::Command::from(fixture.command(&[
+        "--socket",
+        socket.to_str().unwrap(),
+        "server",
+        "stop",
+        "--timeout",
+        "1s",
+    ]))
+    .stderr(Stdio::piped())
+    .kill_on_drop(true)
+    .spawn()
+    .unwrap();
+
+    let output = timeout(WAIT, async {
+        let (stream, _) = listener.accept().await.unwrap();
+        let (reader, mut writer) = stream.into_split();
+        let mut reader = FrameReader::new(reader, Incoming::Requests);
+        let capabilities = ANSI_DISPLAY | SERVER_CONTROL;
+        assert_eq!(
+            reader.read().await.unwrap(),
+            Some(Message::Hello {
+                min: VERSION,
+                max: VERSION,
+                capabilities,
+            })
+        );
+        write_frame(
+            &mut writer,
+            &Message::Welcome {
+                version: VERSION,
+                capabilities,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(reader.read().await.unwrap(), Some(Message::Shutdown));
+        write_frame(&mut writer, &Message::Ok).await.unwrap();
+        drop((reader, writer));
+
+        // A daemon can retain its socket while it stops accepting and reaps shells.
+        tokio::select! {
+            result = listener.accept() => panic!("unexpected shutdown probe: {result:?}"),
+            result = child.wait_with_output() => result.unwrap(),
+        }
+    })
+    .await
+    .unwrap();
+    assert!(!output.status.success(), "{output:?}");
+    assert!(
+        String::from_utf8_lossy(&output.stderr)
+            .contains("server did not finish shutting down before timeout"),
+        "{output:?}"
+    );
 }
 
 #[test]
