@@ -86,6 +86,20 @@ struct Attachment {
     lagging: oneshot::Sender<()>,
 }
 
+impl Attachment {
+    fn enqueue(self, message: Message) -> Option<Self> {
+        match self.events.try_send(message) {
+            Ok(()) => Some(self),
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                tracing::debug!(connection = self.id, "attachment display queue is full");
+                let _ = self.lagging.send(());
+                None
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => None,
+        }
+    }
+}
+
 struct Session {
     terminal: Terminal,
     size: Size,
@@ -244,17 +258,13 @@ impl Session {
 
     fn display(&mut self, full: bool, ansi: String) {
         self.prune_closed();
-        if self.attachments.is_empty() {
-            return;
-        }
-        let mut kept = Vec::with_capacity(self.attachments.len());
-        let mut evicted = false;
+        let before = self.attachments.len();
+        let mut kept = Vec::with_capacity(before);
         for mut client in std::mem::take(&mut self.attachments) {
             let Some(seq) = client.seq.checked_add(1) else {
                 let _ = client.events.try_send(
                     Fault::new(ErrorCode::System, "display sequence exhausted").message(),
                 );
-                evicted = true;
                 continue;
             };
             client.seq = seq;
@@ -270,20 +280,10 @@ impl Session {
                     ansi: ansi.clone(),
                 }
             };
-            match client.events.try_send(message) {
-                Ok(()) => kept.push(client),
-                Err(mpsc::error::TrySendError::Full(_)) => {
-                    tracing::debug!(connection = client.id, "attachment display queue is full");
-                    let _ = client.lagging.send(());
-                    evicted = true;
-                }
-                Err(mpsc::error::TrySendError::Closed(_)) => {
-                    evicted = true;
-                }
-            }
+            kept.extend(client.enqueue(message));
         }
         self.attachments = kept;
-        if evicted {
+        if self.attachments.len() != before {
             self.sync_count();
         }
     }
@@ -306,13 +306,21 @@ impl Session {
 
     fn broadcast_meta(&mut self, title: String, hyperlinks: Vec<HyperlinkSpan>) {
         self.prune_closed();
-        for client in &self.attachments {
+        let before = self.attachments.len();
+        let mut kept = Vec::with_capacity(before);
+        for client in std::mem::take(&mut self.attachments) {
             if client.meta {
-                let _ = client.events.try_send(Message::TerminalMeta {
+                kept.extend(client.enqueue(Message::TerminalMeta {
                     title: title.clone(),
                     hyperlinks: hyperlinks.clone(),
-                });
+                }));
+            } else {
+                kept.push(client);
             }
+        }
+        self.attachments = kept;
+        if self.attachments.len() != before {
+            self.sync_count();
         }
     }
 
