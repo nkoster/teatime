@@ -20,10 +20,11 @@ jobs:
             runner: ubuntu-24.04
           - platform: linux-aarch64
             runner: ubuntu-24.04-arm
-          - platform: macos-x86_64
-            runner: macos-15-intel
-          - platform: macos-aarch64
-            runner: macos-15
+          # Temporarily disabled: macOS builds are currently unsupported.
+          # - platform: macos-x86_64
+          #   runner: macos-15-intel
+          # - platform: macos-aarch64
+          #   runner: macos-15
     steps:
       - uses: actions/checkout@v7
         with:
