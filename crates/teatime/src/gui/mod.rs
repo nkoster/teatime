@@ -2649,6 +2649,7 @@ impl App {
             if let Some(window) = self.desktop.windows.get_mut(index) {
                 window.detach(&session);
                 self.terminals.remove(&session);
+                ctx.request_repaint_of(window_viewport(window.id));
             }
             self.spawn(ctx, async move {
                 let result = async {
