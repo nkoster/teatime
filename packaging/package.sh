@@ -38,12 +38,24 @@ package_unix() {
 
 case "$(uname -s)" in
     Linux)
-        package_unix linux
         case "$machine" in
             x86_64) deb_arch=amd64 ;;
             aarch64) deb_arch=arm64 ;;
             *) printf 'Unsupported package architecture: %s\n' "$machine" >&2; exit 1 ;;
         esac
+        # Version needs include weak references, which may only produce a loader warning.
+        version_needs=$(LC_ALL=C readelf --wide --version-info "$binaries/teatime" "$binaries/teatimed")
+        glibc_min=$(printf '%s\n' "$version_needs" | sed -n \
+            -e 's/.*Name: GLIBC_\([0-9][0-9.]*\) .*/\1/p' \
+            -e '/Name: GLIBC_ABI_DT_RELR /s/.*/2.36/p' | sort -V | tail -n 1)
+        if [ -z "$glibc_min" ]; then
+            printf 'Could not determine glibc requirements for the Linux binaries\n' >&2
+            exit 1
+        fi
+        if dpkg --compare-versions "$glibc_min" lt 2.35; then
+            glibc_min=2.35
+        fi
+        package_unix linux
         root="$stage/deb"
         install -d "$root/DEBIAN"
         mv "$stage/$name" "$root/usr"
@@ -54,7 +66,7 @@ Section: utils
 Priority: optional
 Architecture: $deb_arch
 Maintainer: Teatime contributors <nkoster@users.noreply.github.com>
-Depends: libc6 (>= 2.39), libgcc-s1, libegl1, libgl1, libfontconfig1, libwayland-client0, libx11-6, libxcursor1, libxi6, libxkbcommon0, libxkbcommon-x11-0, libxrandr2
+Depends: libc6 (>= $glibc_min), libgcc-s1, libegl1, libgl1, libfontconfig1, libwayland-client0, libx11-6, libxcursor1, libxi6, libxkbcommon0, libxkbcommon-x11-0, libxrandr2
 Recommends: openssh-client
 Homepage: https://github.com/nkoster/teatime
 Description: Native terminal emulator and persistent session multiplexer
