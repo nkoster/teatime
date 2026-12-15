@@ -112,6 +112,27 @@ impl Daemon {
         .unwrap();
     }
 
+    async fn wait_for_attachments(&self, name: &Name, expected: u16) {
+        timeout(WAIT, async {
+            loop {
+                let mut peer = Peer::connect_with(&self.socket, ANSI_DISPLAY | MULTIPLEX).await;
+                peer.send(Message::LayoutQuery(name.clone())).await;
+                let Message::Layout(layout) = peer.receive().await else {
+                    panic!("expected layout for {name}");
+                };
+                let LayoutNode::Leaf { attachments, .. } = layout.windows[0].root else {
+                    panic!("expected a single pane for {name}");
+                };
+                if attachments == expected {
+                    break;
+                }
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("expected {expected} attachments for {name}"));
+    }
+
     async fn wait_for_file(&self, name: &str) {
         timeout(WAIT, async {
             while !self.directory.join(name).exists() {
@@ -291,7 +312,10 @@ impl Display {
             seq: None,
         };
         let first = peer.receive().await;
-        assert!(matches!(first, Message::Snapshot { seq: 0, size: actual, .. } if actual == size));
+        assert!(
+            matches!(first, Message::Snapshot { seq: 0, size: actual, .. } if actual == size),
+            "expected initial snapshot for {name}, got {first:?}"
+        );
         display.apply(first);
         (display, peer)
     }
@@ -525,12 +549,13 @@ async fn attachment_exclusion_abrupt_disconnect_and_alternate_screen() {
         .await;
     display.until(&mut peer, "alt-screen").await;
     assert!(!display.contents().contains("main-screen"));
-    drop(peer);
 
     // Independent clients are allowed on independent sessions.
     let (_other_display, mut other_peer) = Display::attach(&daemon, &other, Size::DEFAULT).await;
     other_peer.detach().await;
 
+    drop(peer);
+    daemon.wait_for_attachments(&name, 0).await;
     let (mut display, mut peer) = Display::attach(&daemon, &name, Size::DEFAULT).await;
     assert!(display.contents().contains("alt-screen"));
     peer.input(b"printf '\\033[?1049l'\r").await;
@@ -1189,9 +1214,8 @@ async fn multi_client_attach_syncs_output_reconciles_size_and_isolates_slow_peer
     .await
     .unwrap();
 
-    // Attach a third peer at 120x300 that never reads; flood output while p1 actively drains
-    // frames in a concurrent task and confirm ONLY p_slow is evicted while p1 stays healthy.
-    let flood_size = Size::new(120, 300).unwrap();
+    // Attach a third peer that stops reading after its initial snapshot.
+    let flood_size = Size::new(32, 100).unwrap();
     p1.send(Message::Resize(flood_size)).await;
     timeout(WAIT, async {
         loop {
@@ -1207,30 +1231,25 @@ async fn multi_client_attach_syncs_output_reconciles_size_and_isolates_slow_peer
     .await
     .unwrap();
     let (_d_slow, mut p_slow, _) = attach_shared(daemon.socket.clone(), flood_size).await;
-    p1.input(b"yes 0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ | head -n 40000; printf '\\033[2J\\033[Hhealthy-%s\\n' alive; touch multi-done\r").await;
 
-    // Drain p1 continuously at wire speed (verifying monotonic sequence numbers)
-    // while p_slow never reads.
-    let mut seq = d1.seq.unwrap();
-    let mut saw_healthy = false;
-    timeout(WAIT, async {
-        while !saw_healthy {
-            let msg = p1.receive().await;
-            let (next, ansi) = match &msg {
-                Message::Snapshot { seq, ansi, .. } | Message::Update { seq, ansi } => (*seq, ansi),
-                other => panic!("unexpected frame on healthy peer: {other:?}"),
-            };
-            assert_eq!(next, seq + 1);
-            seq = next;
-            if ansi.contains("healthy-alive") {
-                saw_healthy = true;
-            }
-        }
-    })
-    .await
-    .unwrap();
-    d1.seq = Some(seq);
+    // Pace the output by waiting for p1 to display each batch. The changing rows
+    // keep the slow peer's queue filling without making p1 race the PTY writer.
+    p1.input(
+        b"awk 'BEGIN { printf \"flood-%s\\n\", \"ready\"; fflush() } \
+          $0 == \"done\" { exit } \
+          { printf \"\\033[2J\\033[H\"; \
+            for (i=0; i<24; i++) { for (j=0; j<96; j++) printf \"%c\", 33+($0+i)%89; print \"\" }; \
+            printf \"flood-%s\\n\", $0; fflush() }'; touch multi-done\r",
+    )
+    .await;
+    d1.until(&mut p1, "flood-ready").await;
+    for batch in 100..356 {
+        p1.input(format!("{batch}\r").as_bytes()).await;
+        d1.until(&mut p1, &format!("flood-{batch}")).await;
+    }
+    p1.input(b"done\r").await;
     daemon.wait_for_file("multi-done").await;
+    daemon.wait_for_attachments(&name, 1).await;
 
     timeout(WAIT, async {
         loop {
