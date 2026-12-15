@@ -75,7 +75,10 @@ pub enum Status {
     Reconnecting,
     Attached,
     Exited(i32),
-    Failed(String),
+    Failed {
+        message: String,
+        missing_on_attach: bool,
+    },
 }
 
 #[derive(Clone)]
@@ -618,13 +621,24 @@ impl Terminal {
                 viewport,
             };
             let result = drive(conn_attach, &session_attach, launch, sizes, inbox, &updates).await;
+            let mut missing_on_attach = false;
             display_tx.send_modify(|display| {
                 display.status = match result {
                     Ok(status) => Status::Exited(status),
-                    Err(error) => Status::Failed(error.to_string()),
+                    Err(error) => {
+                        missing_on_attach = display.screen.is_none()
+                            && client::daemon_error_code(&error) == Some(ErrorCode::Missing);
+                        Status::Failed {
+                            message: error.to_string(),
+                            missing_on_attach,
+                        }
+                    }
                 };
             });
             ctx_attach.request_repaint_of(viewport);
+            if missing_on_attach && viewport != egui::ViewportId::ROOT {
+                ctx_attach.request_repaint_of(egui::ViewportId::ROOT);
+            }
         });
 
         let session_scroll = session.clone();
@@ -822,7 +836,7 @@ impl Terminal {
                 Status::Connecting => "Connecting to Teatime…",
                 Status::Reconnecting => "Reconnecting to Teatime…",
                 Status::Exited(_) => "Shell exited",
-                Status::Failed(_) => "Terminal unavailable",
+                Status::Failed { .. } => "Terminal unavailable",
                 Status::Attached => "Loading terminal…",
             };
             painter.text(

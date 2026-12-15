@@ -6,6 +6,10 @@ requests for TTY and GUI clients, with an independent renderer that consumes
 the ANSI projection. Arrange named sessions into graphical tabs and split
 panes. Store window geometry and layouts as client state.
 
+When every saved session is confirmed missing on startup, open one fresh local
+shell in the main window. Connection failures keep the saved layout available
+for reconnecting.
+
 On Linux, splitting a pane or opening a new tab or window on the same host
 starts the shell in the focused pane's current working directory when the
 daemon can resolve it. Cross-host actions use the destination's default

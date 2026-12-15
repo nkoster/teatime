@@ -166,6 +166,7 @@ pub fn run(
         settings_only,
         settings,
         initialized: false,
+        restoring_layout: false,
         icon,
         selected_icon: None,
         onboarding: settings::Onboarding::default(),
@@ -599,6 +600,7 @@ struct App {
     settings_only: bool,
     settings: Settings,
     initialized: bool,
+    restoring_layout: bool,
     icon: Arc<egui::IconData>,
     selected_icon: Option<Icon>,
     onboarding: settings::Onboarding,
@@ -718,6 +720,7 @@ impl App {
                     .into_iter()
                     .cloned()
                     .collect::<Vec<_>>();
+                self.restoring_layout = true;
                 for session in sessions {
                     self.connect(&ctx, session, Launch::Attach);
                 }
@@ -725,6 +728,27 @@ impl App {
         }
         self.poll_results();
         self.poll_control_commands(&ctx, ui);
+        if self.restoring_layout {
+            match restore_outcome(self.terminals.values().map(Terminal::status)) {
+                RestoreOutcome::Pending => {}
+                RestoreOutcome::Keep => self.restoring_layout = false,
+                RestoreOutcome::Replace => {
+                    self.restoring_layout = false;
+                    while self.desktop.windows.len() > 1 {
+                        self.close_window(self.desktop.windows.len() - 1);
+                    }
+                    let root = &mut self.desktop.windows[0];
+                    root.tabs.clear();
+                    root.active = 0;
+                    self.terminals.clear();
+                    self.focused.clear();
+                    self.pane_overlay = None;
+                    self.find = None;
+                    self.popup = None;
+                    self.dispatch(&ctx, ui, 0, Action::TabNew { host: None });
+                }
+            }
+        }
         if self.reap_exited_terminals(&ctx) {
             return;
         }
@@ -1782,6 +1806,7 @@ impl App {
         if exited.is_empty() {
             return false;
         }
+        self.restoring_layout = false;
         for (session, _) in &exited {
             self.terminals.remove(session);
             if matches!(&self.popup, Some(Popup::End { session: target, .. }) if target == session)
@@ -2564,6 +2589,32 @@ impl App {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum RestoreOutcome {
+    Pending,
+    Keep,
+    Replace,
+}
+
+fn restore_outcome(statuses: impl Iterator<Item = Status>) -> RestoreOutcome {
+    let mut outcome = RestoreOutcome::Keep;
+    for status in statuses {
+        match status {
+            Status::Connecting => outcome = RestoreOutcome::Pending,
+            Status::Failed {
+                missing_on_attach: true,
+                ..
+            } => {
+                if outcome != RestoreOutcome::Pending {
+                    outcome = RestoreOutcome::Replace;
+                }
+            }
+            _ => return RestoreOutcome::Keep,
+        }
+    }
+    outcome
+}
+
 #[derive(Debug, Default, PartialEq, Eq)]
 struct ExitedReapOutcome {
     closed_windows: Vec<u64>,
@@ -2767,7 +2818,7 @@ fn tab_status_color(
         Some(Status::Attached) => None,
         Some(Status::Connecting | Status::Reconnecting) => Some(chrome.status_warn),
         Some(Status::Exited(_)) => Some(chrome.text_faint),
-        Some(Status::Failed(_)) => Some(chrome.status_danger),
+        Some(Status::Failed { .. }) => Some(chrome.status_danger),
         None => None,
     }
 }
@@ -3229,7 +3280,7 @@ fn floating_status_pills(
             Some((format!("Shell exited ({code})"), chrome.text_muted, true))
         }
         Status::Exited(_) => None,
-        Status::Failed(err) => Some((err.clone(), chrome.status_danger, true)),
+        Status::Failed { message, .. } => Some((message.clone(), chrome.status_danger, true)),
     });
     if pending_prefix.is_none() && status_info.is_none() {
         return None;
@@ -3504,7 +3555,7 @@ fn sidebar_entry(
         Some(Status::Attached) => chrome.status_ok,
         Some(Status::Connecting | Status::Reconnecting) => chrome.status_warn,
         Some(Status::Exited(_)) => chrome.text_faint,
-        Some(Status::Failed(_)) | None => chrome.status_danger,
+        Some(Status::Failed { .. }) | None => chrome.status_danger,
     };
     let short = if session.name.starts_with("shell-") {
         format!(
@@ -4126,6 +4177,40 @@ mod tests {
             ]
         );
         assert_eq!(events, vec![Event::Text("x".into())]);
+    }
+
+    #[test]
+    fn startup_replaces_layout_only_when_every_session_is_missing() {
+        let missing = Status::Failed {
+            message: "session no longer exists".into(),
+            missing_on_attach: true,
+        };
+        let offline = Status::Failed {
+            message: "could not connect to daemon".into(),
+            missing_on_attach: false,
+        };
+
+        assert_eq!(
+            restore_outcome([missing.clone(), missing.clone()].into_iter()),
+            RestoreOutcome::Replace
+        );
+        assert_eq!(
+            restore_outcome([Status::Connecting, missing.clone()].into_iter()),
+            RestoreOutcome::Pending
+        );
+        assert_eq!(
+            restore_outcome([missing.clone(), Status::Attached].into_iter()),
+            RestoreOutcome::Keep
+        );
+        assert_eq!(
+            restore_outcome([missing.clone(), offline].into_iter()),
+            RestoreOutcome::Keep
+        );
+        assert_eq!(
+            restore_outcome([missing, Status::Exited(0)].into_iter()),
+            RestoreOutcome::Keep
+        );
+        assert_eq!(restore_outcome(std::iter::empty()), RestoreOutcome::Keep);
     }
 
     #[test]

@@ -332,10 +332,7 @@ impl Client {
     }
 
     async fn enrich_error(&mut self, error: io::Error) -> io::Error {
-        if error
-            .get_ref()
-            .is_some_and(|inner| inner.is::<DaemonError>())
-        {
+        if daemon_error_code(&error).is_some() {
             return error;
         }
         let Some(mut handle) = self.stderr.take() else {
@@ -385,6 +382,13 @@ impl fmt::Display for DaemonError {
 }
 
 impl std::error::Error for DaemonError {}
+
+pub(crate) fn daemon_error_code(error: &io::Error) -> Option<ErrorCode> {
+    error
+        .get_ref()
+        .and_then(|inner| inner.downcast_ref::<DaemonError>())
+        .map(|error| error.code)
+}
 
 #[derive(Clone)]
 pub enum AttachTarget {
@@ -459,12 +463,10 @@ impl Reconnect {
                 match attempt {
                     Err(ref error)
                         if Self::transport_lost(error)
-                            || error
-                                .get_ref()
-                                .and_then(|error| error.downcast_ref::<DaemonError>())
-                                .is_some_and(|error| {
-                                    matches!(error.code, ErrorCode::Attached | ErrorCode::Capacity)
-                                }) => {}
+                            || matches!(
+                                daemon_error_code(error),
+                                Some(ErrorCode::Attached | ErrorCode::Capacity)
+                            ) => {}
                     result => return result,
                 }
             }
