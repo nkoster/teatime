@@ -125,7 +125,8 @@ const TAILSCALE_USAGE: &str = "Usage: teatime server tailscale <status|enable|di
 
 const GUI_USAGE: &str = "Usage: teatime gui [--socket PATH]
 
-Open the native graphical Teatime desktop application.";
+Restore the desktop for the selected local server, or open a new window
+with a fresh shell in its running graphical client.";
 
 const NEW_USAGE: &str =
     "Usage: teatime new NAME [-S TARGET] [--autostart | --no-autostart] [--timeout DURATION] [--json]

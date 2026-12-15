@@ -126,6 +126,7 @@ impl Settings {
         has_lua: bool,
         fonts: &mut Option<SystemFonts>,
         paths: &Paths,
+        desktop_file: &Path,
         persistence: Option<&str>,
     ) -> bool {
         let compact = ui.available_width() < 720.0;
@@ -232,7 +233,7 @@ impl Settings {
                             Page::Remote => self.remotes(ui, config, chrome),
                             Page::Server => self.server_page(ui, config, chrome),
                             Page::Advanced => {
-                                reload |= self.advanced_page(ui, config, chrome, paths);
+                                reload |= self.advanced_page(ui, config, chrome, paths, desktop_file);
                             }
                         }
 
@@ -942,8 +943,7 @@ impl Settings {
                     let path = PathBuf::from(trimmed);
                     if trimmed.is_empty() || path.is_absolute() {
                         config.server.socket = (!trimmed.is_empty()).then_some(path);
-                        self.feedback =
-                            Some(("Socket updated for new views and reconnects.".into(), false));
+                        self.feedback = Some(("Socket updated for future launches.".into(), false));
                     } else {
                         self.feedback = Some(("Enter an absolute socket path.".into(), true));
                     }
@@ -958,6 +958,7 @@ impl Settings {
         config: &Config,
         chrome: Chrome,
         paths: &Paths,
+        desktop_file: &Path,
     ) -> bool {
         let mut reload = false;
         chrome.card_frame().show(ui, |ui| {
@@ -965,7 +966,7 @@ impl Settings {
             for (label, path) in [
                 ("Preferences (JSON)", paths.config_file()),
                 ("Lua overrides", paths.lua_file()),
-                ("Desktop layout state", paths.desktop_file()),
+                ("Desktop layout state", desktop_file.to_owned()),
             ] {
                 let text = path.display().to_string();
                 ui.horizontal(|ui| {
@@ -1900,6 +1901,7 @@ mod tests {
                     false,
                     &mut fonts,
                     &paths,
+                    &paths.desktop_file(),
                     None,
                 );
             });

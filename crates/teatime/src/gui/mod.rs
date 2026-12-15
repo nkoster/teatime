@@ -1,3 +1,4 @@
+mod instance;
 mod integration;
 mod layout;
 mod settings;
@@ -22,7 +23,7 @@ use eframe::egui::{
     Rect, RichText, Sense, Stroke, StrokeKind, Ui, ViewportBuilder, ViewportCommand, ViewportId,
     pos2, vec2,
 };
-use teatime_protocol::{MAX_SESSIONS, Message, Name, PaneTarget, SessionInfo};
+use teatime_protocol::{MAX_SESSIONS, Message, PaneTarget, SessionInfo};
 use tokio::{runtime::Runtime, sync::mpsc};
 
 use teatime_config::lua::Layer;
@@ -59,6 +60,7 @@ pub fn run(
     socket: Option<PathBuf>,
     settings_only: bool,
     client_label: Option<String>,
+    timeout: Duration,
 ) -> io::Result<()> {
     let paths = Paths::discover()?;
     let preferences_modified = preference_stamps(&paths);
@@ -75,8 +77,29 @@ pub fn run(
                 Some(error.to_string()),
             ),
         };
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()?;
+    let default_server = socket_for(None, &config);
+    let server = socket.unwrap_or_else(|| default_server.clone());
+    let instance = instance::Instance::new(&paths, &clients_dir(), &server);
+    let _desktop_lease = if settings_only {
+        None
+    } else {
+        let Some(lease) = runtime.block_on(instance.claim_or_open_window(timeout))? else {
+            return Ok(());
+        };
+        Some(lease)
+    };
     let (desktop, desktop_error) = if config.window.restore_layout && !settings_only {
-        match Desktop::load(&paths) {
+        let loaded = (|| {
+            if instance::resolved_path(&server) == instance::resolved_path(&default_server) {
+                instance.migrate_layout(&paths.desktop_file())?;
+            }
+            Desktop::load(&instance.desktop_file)
+        })();
+        match loaded {
             Ok(desktop) => (desktop, None),
             Err(error) => (
                 None,
@@ -112,26 +135,21 @@ pub fn run(
         clipboard_shortcuts: false,
         ..Default::default()
     };
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
-        .enable_all()
-        .build()?;
     let (events, inbox) = mpsc::channel(8);
     let (control_tx, control_rx) = mpsc::channel(16);
     let settings = Settings::new(&preferences);
     let dispatcher = build_dispatcher(&config);
     let shortcut_hints = build_shortcut_hints(&config);
     let label = client_label.or_else(|| std::env::var("TEATIME_CLIENT_LABEL").ok());
-    let client_id: Name = format!("gui-{}", std::process::id()).parse()?;
-    let control_socket = clients_dir().join(format!("{client_id}.sock"));
     let control_meta = Arc::new(ClientMeta {
-        id: client_id.to_string(),
-        label: label.clone(),
+        id: format!("gui-{}", std::process::id()),
+        label,
         windows: AtomicUsize::new(desktop.windows.len()),
-        socket: control_socket,
+        socket: instance.control_socket,
     });
     let mut app = App {
-        socket,
+        socket: server,
+        desktop_file: instance.desktop_file,
         paths,
         saved_config: preferences.clone(),
         preferences,
@@ -190,17 +208,12 @@ pub fn run(
             if !settings_only {
                 let wake_ctx = creation.egui_ctx.clone();
                 let wake = Arc::new(move || wake_ctx.request_repaint_of(ViewportId::ROOT));
-                match ControlServer::start(
+                app.control_server = Some(ControlServer::start(
                     app.runtime.handle(),
-                    &client_id,
-                    label,
                     control_meta,
                     control_tx,
                     wake,
-                ) {
-                    Ok(server) => app.control_server = Some(server),
-                    Err(error) => eprintln!("teatime: client control IPC unavailable: {error}"),
-                }
+                )?);
             }
             Ok(Box::new(DesktopApp(Arc::new(Mutex::new(app)))))
         }),
@@ -566,7 +579,8 @@ enum SidebarIntent {
 
 struct App {
     paths: Paths,
-    socket: Option<PathBuf>,
+    socket: PathBuf,
+    desktop_file: PathBuf,
     config: Config,
     preferences: Config,
     layer: Layer,
@@ -636,6 +650,15 @@ enum ChildView {
 }
 
 impl eframe::App for DesktopApp {
+    fn logic(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+        if ctx.input(|input| input.viewport().visible() == Some(false))
+            && !lock_app(&self.0).control_rx.is_empty()
+        {
+            // The action dispatcher and native viewport creation run in the UI pass.
+            ctx.send_viewport_cmd(ViewportCommand::RequestPaintWhileHidden);
+        }
+    }
+
     fn ui(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         let children = {
@@ -727,7 +750,6 @@ impl App {
             }
         }
         self.poll_results();
-        self.poll_control_commands(&ctx, ui);
         if self.restoring_layout {
             match restore_outcome(self.terminals.values().map(Terminal::status)) {
                 RestoreOutcome::Pending => {}
@@ -749,6 +771,9 @@ impl App {
                 }
             }
         }
+        if !self.restoring_layout {
+            self.poll_control_commands(&ctx, ui);
+        }
         if self.reap_exited_terminals(&ctx) {
             return;
         }
@@ -765,8 +790,17 @@ impl App {
 
     fn poll_control_commands(&mut self, ctx: &egui::Context, ui: &Ui) {
         while let Ok(cmd) = self.control_rx.try_recv() {
-            self.dispatch(ctx, ui, 0, cmd.action);
-            let _ = cmd.reply.send(Ok(()));
+            if cmd.reply.is_closed() {
+                continue;
+            }
+            let result = if cmd.action == Action::WindowNew {
+                self.open_window(ctx, self.active(0).as_ref())
+                    .map_err(str::to_owned)
+            } else {
+                self.dispatch(ctx, ui, 0, cmd.action);
+                Ok(())
+            };
+            let _ = cmd.reply.send(result);
         }
     }
 
@@ -889,7 +923,7 @@ impl App {
         if self.initialized
             && self.config.window.restore_layout
             && self.desktop != self.saved_desktop
-            && let Err(error) = self.desktop.save(&self.paths)
+            && let Err(error) = self.desktop.save(&self.desktop_file)
         {
             eprintln!("teatime: could not save desktop state: {error}");
         }
@@ -1080,6 +1114,7 @@ impl App {
             !self.layer.is_empty(),
             &mut self.fonts,
             &self.paths,
+            &self.desktop_file,
             self.config_error.as_deref(),
         ) {
             self.reload_config_now(ui.ctx());
@@ -1131,7 +1166,7 @@ impl App {
                 .get_or_insert_with(Instant::now)
                 .elapsed();
             if elapsed >= PERSIST_DELAY {
-                match self.desktop.save(&self.paths) {
+                match self.desktop.save(&self.desktop_file) {
                     Ok(()) => {
                         self.saved_desktop = self.desktop.clone();
                         self.desktop_error = None;
@@ -1153,7 +1188,7 @@ impl App {
     fn connection(&self, host: Option<&str>) -> Connection {
         let target = match host {
             Some(host) => Target::remote(host),
-            None => Target::Local(socket_for(self.socket.clone(), &self.config)),
+            None => Target::Local(self.socket.clone()),
         };
         Connection {
             target,
@@ -1890,6 +1925,32 @@ impl App {
         self.focused.insert(window_id, session);
     }
 
+    fn open_window(
+        &mut self,
+        ctx: &egui::Context,
+        source: Option<&Session>,
+    ) -> Result<(), &'static str> {
+        if self.desktop.windows.len() >= layout::MAX_WINDOWS {
+            return Err("the graphical Teatime has reached its window limit");
+        }
+        let Some(id) = (1..=layout::MAX_WINDOWS as u64)
+            .find(|id| self.desktop.windows.iter().all(|window| window.id != *id))
+        else {
+            return Err("the graphical Teatime has reached its window limit");
+        };
+        if !self.room_for_pane() {
+            return Err("the graphical Teatime has reached its terminal view limit");
+        }
+        self.serial += 1;
+        let mut window = Window::new(id);
+        let session = new_session(None, self.serial);
+        window.add(session.clone());
+        self.desktop.windows.push(window);
+        self.new_terminal(ctx, session, source);
+        ctx.request_repaint_of(ViewportId::ROOT);
+        Ok(())
+    }
+
     fn dispatch(&mut self, ctx: &egui::Context, ui: &Ui, index: usize, action: Action) {
         let window_id = self.desktop.windows[index].id;
         let previous_active = self.active(index);
@@ -1945,20 +2006,7 @@ impl App {
                 }
             }
             Action::WindowNew => {
-                if self.desktop.windows.len() >= layout::MAX_WINDOWS || !self.room_for_pane() {
-                    return;
-                }
-                self.serial += 1;
-                let Some(id) = (1..=layout::MAX_WINDOWS as u64)
-                    .find(|id| self.desktop.windows.iter().all(|window| window.id != *id))
-                else {
-                    return;
-                };
-                let mut window = Window::new(id);
-                let session = new_session(None, self.serial);
-                window.add(session.clone());
-                self.desktop.windows.push(window);
-                self.new_terminal(ctx, session, previous_active.as_ref());
+                let _ = self.open_window(ctx, previous_active.as_ref());
             }
             Action::SessionsPick { host } => {
                 let connection = self.connection(host.as_deref());

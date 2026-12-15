@@ -12,8 +12,6 @@ use std::{
 };
 
 use serde::{Deserialize, Serialize};
-#[cfg(feature = "gui")]
-use teatime_protocol::Name;
 use teatime_protocol::invalid;
 use teatime_unix::{effective_uid, paths::runtime_dir, verify_peer};
 use tokio::{
@@ -94,20 +92,21 @@ pub struct ControlServer {
 impl ControlServer {
     pub fn start(
         runtime: &tokio::runtime::Handle,
-        id: &Name,
-        label: Option<String>,
         meta: Arc<ClientMeta>,
         commands: mpsc::Sender<ControlCommand>,
         on_wake: Arc<dyn Fn() + Send + Sync>,
     ) -> io::Result<Self> {
-        let dir = clients_dir();
-        ensure_private_dir(&dir)?;
-        let path = dir.join(format!("{id}.sock"));
+        let path = meta.socket.clone();
+        let dir = path
+            .parent()
+            .ok_or_else(|| invalid("client socket needs a parent"))?;
+        ensure_private_dir(dir)?;
+        // The desktop lease serializes replacement of this endpoint.
         if let Ok(existing) = fs::symlink_metadata(&path)
             && existing.file_type().is_socket()
             && existing.uid() == effective_uid()
         {
-            let _ = fs::remove_file(&path);
+            fs::remove_file(&path)?;
         }
         let _guard = runtime.enter();
         let listener = UnixListener::bind(&path)?;
@@ -115,8 +114,6 @@ impl ControlServer {
         let stat = fs::symlink_metadata(&path)?;
         let identity = (stat.dev(), stat.ino());
         let (shutdown, mut stopping) = watch::channel(false);
-        let _ = label;
-
         let task = runtime.spawn(async move {
             let mut conns = JoinSet::new();
             loop {
@@ -258,7 +255,15 @@ pub async fn list_clients(io_timeout: Duration) -> io::Result<Vec<ClientInfo>> {
         }
         match query_client(&path, io_timeout).await {
             Ok(info) => clients.push(info),
-            Err(error) if error.kind() == io::ErrorKind::ConnectionRefused => {
+            Err(error)
+                if error.kind() == io::ErrorKind::ConnectionRefused
+                    && path
+                        .file_stem()
+                        .and_then(|stem| stem.to_str())
+                        .is_some_and(|stem| stem.starts_with("gui-")) =>
+            {
+                // Older clients used process-specific paths. The current endpoint
+                // is cleaned by the desktop lease holder.
                 let _ = fs::remove_file(&path);
             }
             Err(_) => {}
@@ -326,8 +331,16 @@ pub async fn dispatch_to_client(
     action: Action,
     io_timeout: Duration,
 ) -> io::Result<()> {
+    let stream = timeout(io_timeout, UnixStream::connect(&client.socket)).await??;
+    dispatch_on_stream(stream, action, io_timeout).await
+}
+
+pub async fn dispatch_on_stream(
+    mut stream: UnixStream,
+    action: Action,
+    io_timeout: Duration,
+) -> io::Result<()> {
     action.validate()?;
-    let mut stream = timeout(io_timeout, UnixStream::connect(&client.socket)).await??;
     verify_peer(&stream)?;
     timeout(
         io_timeout,

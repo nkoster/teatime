@@ -1,6 +1,7 @@
 use std::{
     collections::BTreeSet,
     io,
+    path::Path,
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -10,7 +11,7 @@ use teatime_protocol::{MAX_SESSIONS, Name, invalid};
 
 use crate::{
     action::{Direction, TabMoveDirection},
-    storage::{self, Paths},
+    storage,
 };
 
 pub const MAX_WINDOWS: usize = 6;
@@ -697,8 +698,8 @@ impl Default for Desktop {
 }
 
 impl Desktop {
-    pub fn load(paths: &Paths) -> io::Result<Option<Self>> {
-        let Some(mut value) = storage::read::<Value>(&paths.desktop_file())? else {
+    pub fn load(path: &Path) -> io::Result<Option<Self>> {
+        let Some(mut value) = storage::read::<Value>(path)? else {
             return Ok(None);
         };
         let object = value
@@ -718,9 +719,9 @@ impl Desktop {
         Ok(Some(desktop))
     }
 
-    pub fn save(&self, paths: &Paths) -> io::Result<()> {
+    pub fn save(&self, path: &Path) -> io::Result<()> {
         self.validate()?;
-        storage::write(&paths.desktop_file(), self)
+        storage::write(path, self)
     }
 
     pub fn sessions(&self) -> Vec<&Session> {
@@ -838,7 +839,7 @@ mod tests {
                 .display_title(0)
                 .contains("Mixed")
         );
-        desktop.save(&paths).unwrap();
+        desktop.save(&paths.desktop_file()).unwrap();
         let mut config = Config::default();
         for toolbar in [
             Toolbar::Right,
@@ -849,7 +850,10 @@ mod tests {
             let previous = config.clone();
             config.appearance.toolbar = toolbar;
             config.save(&paths, &previous).unwrap();
-            assert_eq!(Desktop::load(&paths).unwrap(), Some(desktop.clone()));
+            assert_eq!(
+                Desktop::load(&paths.desktop_file()).unwrap(),
+                Some(desktop.clone())
+            );
         }
         desktop.windows[0].detach(&local);
         assert_eq!(desktop.sessions(), vec![&remote]);
@@ -939,7 +943,7 @@ mod tests {
             }),
         )
         .unwrap();
-        let loaded = Desktop::load(&paths).unwrap().unwrap();
+        let loaded = Desktop::load(&paths.desktop_file()).unwrap().unwrap();
         assert_eq!(loaded.version, DESKTOP_VERSION);
         assert_eq!(loaded.windows[0].tabs.len(), 1);
         assert_eq!(loaded.windows[0].tabs[0].root.first().name, "dev");

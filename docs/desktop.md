@@ -10,6 +10,14 @@ When every saved session is confirmed missing on startup, open one fresh local
 shell in the main window. Connection failures keep the saved layout available
 for reconnecting.
 
+The first `teatime` or `teatime gui` launch for a local server socket owns and
+restores its saved desktop. Later launches for the same socket open one native
+window with a fresh shell in that client. A different socket has a separate
+desktop. Changing the local socket in Settings applies to future app launches.
+On the first launch with layout restoration on the configured default server,
+Teatime moves a legacy `desktop.json` to that server's layout file if that layout
+does not exist yet.
+
 On Linux, splitting a pane or opening a new tab or window on the same host
 starts the shell in the focused pane's current working directory when the
 daemon can resolve it. Cross-host actions use the destination's default

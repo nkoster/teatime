@@ -140,7 +140,13 @@ fn graphical(options: &GlobalOptions, settings: bool) -> io::Result<u8> {
     };
     #[cfg(feature = "gui")]
     {
-        gui::run(socket, settings, options.client_label.clone()).map(|()| 0)
+        gui::run(
+            socket,
+            settings,
+            options.client_label.clone(),
+            options.timeout,
+        )
+        .map(|()| 0)
     }
     #[cfg(not(feature = "gui"))]
     {

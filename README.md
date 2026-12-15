@@ -17,9 +17,13 @@ target/debug/teatime
 ```
 
 The first-run wizard offers appearance, terminal themes, toolbar placement,
-icon variants, import previews and optional desktop and CLI setup. On launch Teatime discovers or starts the local server. Close the
-app and reopen it to resume the saved layout and shell sessions. Open Settings
-from the toolbar, with **Ctrl+,**, or with `teatime config`. Use the collapsible
+icon variants, import previews and optional desktop and CLI setup. On launch,
+Teatime discovers or starts the local server and restores the saved layout and
+shell sessions. Launch Teatime again while the app is running to open a new
+window with a fresh shell. A different local server socket has its own
+graphical client and saved layout.
+
+Open Settings from the toolbar, with **Ctrl+,**, or with `teatime config`. Use the collapsible
 **Sidebar** (`Ctrl+Shift+B` or `Prefix S`) to browse local and remote hosts,
 right-click panes or tabs for context actions, or run `teatime config bindings`
 to inspect all active keybindings and prefix sequences (default prefix `Ctrl+B`).
@@ -94,8 +98,9 @@ Run `make package` for host-specific distribution artifacts. See the
 [packaging guide](docs/packaging.md) for Linux, macOS and FreeBSD.
 
 `teatime config paths` shows the XDG storage locations. Preferences live in
-`config.json` and desktop layout lives in `desktop.json` under the state
-directory. Automatically started servers log under the state directory's
+`config.json` and each server socket has a `desktop-*.json` layout under the
+state directory. Settings → Advanced shows the current layout file.
+Automatically started servers log under the state directory's
 `logs` subdirectory. For scripted changes use `teatime config set KEY JSON`.
 Themes are versioned JSON documents supported by the settings window and
 `teatime config import-theme` and `export-theme`. Add an optional `init.lua`
