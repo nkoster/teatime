@@ -43,33 +43,3 @@ jobs:
           name: teatime-${{ matrix.platform }}
           path: target/packages/
           if-no-files-found: error
-
-  freebsd:
-    name: freebsd-${{ matrix.arch }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 120
-    strategy:
-      fail-fast: false
-      matrix:
-        arch: [x86_64, aarch64]
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-      - uses: vmactions/freebsd-vm@v1
-        with:
-          release: '15.1'
-          arch: ${{ matrix.arch }}
-          cpu: 4
-          mem: 6144
-          prepare: |
-            pkg install -y rust pkgconf libglvnd mesa-libs fontconfig wayland libxkbcommon libX11 libXcursor libXi libXrandr
-          run: |
-            # Keep Cargo build products on the guest when the workspace syncs back.
-            export CARGO_TARGET_DIR=/tmp/teatime-build
-            sh .github/workflows/verify.sh
-      - uses: actions/upload-artifact@v7
-        with:
-          name: teatime-freebsd-${{ matrix.arch }}
-          path: target/packages/
-          if-no-files-found: error

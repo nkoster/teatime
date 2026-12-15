@@ -30,4 +30,4 @@ service installation is available through systemd on Linux and LaunchAgents
 on macOS.
 
 The [platform workflow](../.github/workflows/platforms.yml) builds and tests
-each architecture and uploads the resulting archives as CI artifacts.
+Linux on x86_64 and aarch64 and uploads the packages as CI artifacts.
