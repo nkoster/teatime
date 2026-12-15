@@ -1,13 +1,16 @@
-.PHONY: release package install-desktop
+.PHONY: release static-release package install-desktop
 
 DATADIR ?= $(or $(XDG_DATA_HOME),$(HOME)/.local/share)
 RELEASE_TARGET_DIR = $(or $(CARGO_TARGET_DIR),target)
+STATIC_TARGET ?= $(shell uname -m)-unknown-linux-musl
 
 release:
-	cargo clean --release --target-dir "$(RELEASE_TARGET_DIR)"
 	cargo build --workspace --release --target-dir "$(RELEASE_TARGET_DIR)"
 	install -d "$(HOME)/.local/bin"
 	install -m 755 "$(RELEASE_TARGET_DIR)/release/teatime" "$(RELEASE_TARGET_DIR)/release/teatimed" "$(HOME)/.local/bin/"
+
+static-release:
+	cargo build --workspace --release --no-default-features --target "$(STATIC_TARGET)" --target-dir "$(RELEASE_TARGET_DIR)"
 
 package:
 	cargo build --workspace --release --locked
