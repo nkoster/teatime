@@ -53,6 +53,7 @@ use theme::{
 };
 
 const APP_ID: &str = "io.teatime.Terminal";
+const APP_TITLE: &str = "Teatime";
 const PERSIST_DELAY: Duration = Duration::from_millis(450);
 const PREFERENCES_POLL: Duration = Duration::from_millis(500);
 
@@ -122,7 +123,7 @@ pub fn run(
     let title = if settings_only {
         "Teatime Settings"
     } else {
-        "Teatime"
+        APP_TITLE
     };
     let icon = integration::icon(config.appearance.icon)?;
     let mut viewport = viewport(title, &geometry, &config, transparency, icon.clone());
@@ -170,6 +171,7 @@ pub fn run(
         inbox,
         terminals: BTreeMap::new(),
         focused: BTreeMap::new(),
+        window_titles: BTreeMap::new(),
         canvas_sizes: BTreeMap::new(),
         serial: 0,
         chrome: Chrome::new(true),
@@ -600,6 +602,7 @@ struct App {
     inbox: mpsc::Receiver<ResultEvent>,
     terminals: BTreeMap<Session, Terminal>,
     focused: BTreeMap<u64, Session>,
+    window_titles: BTreeMap<u64, String>,
     canvas_sizes: BTreeMap<u64, [f32; 2]>,
     serial: u64,
     chrome: Chrome,
@@ -785,6 +788,7 @@ impl App {
             self.dispatch(&ctx, ui, 0, action);
         }
         self.show_popup(&ctx);
+        self.update_window_title(&ctx, 0);
         self.persist(&ctx, false);
     }
 
@@ -815,7 +819,7 @@ impl App {
         for window in self.desktop.windows.iter().skip(1) {
             let id = window_viewport(window.id);
             let mut builder = viewport(
-                "Teatime",
+                APP_TITLE,
                 &window.geometry,
                 &self.config,
                 self.transparency,
@@ -887,10 +891,14 @@ impl App {
                     0,
                     with_opacity(self.chrome.base, base_alpha),
                 );
-                match self.show_window(ui, index) {
-                    Some(Action::WindowClose) => self.close_window(index),
-                    Some(action) => self.dispatch(&ctx, ui, index, action),
-                    None => {}
+                let action = self.show_window(ui, index);
+                if action == Some(Action::WindowClose) {
+                    self.close_window(index);
+                } else {
+                    if let Some(action) = action {
+                        self.dispatch(&ctx, ui, index, action);
+                    }
+                    self.update_window_title(&ctx, index);
                 }
                 if self.desktop != self.saved_desktop {
                     ctx.request_repaint_of(ViewportId::ROOT);
@@ -1248,6 +1256,26 @@ impl App {
                 .unwrap_or_else(|| tab.root.first())
                 .clone(),
         )
+    }
+
+    fn update_window_title(&mut self, ctx: &egui::Context, index: usize) {
+        let window_id = self.desktop.windows[index].id;
+        let title = if let Some(session) = self.active(index) {
+            let terminal_title = self.terminals.get(&session).and_then(Terminal::title);
+            let label = terminal_title
+                .as_deref()
+                .map(str::trim)
+                .filter(|title| !title.is_empty())
+                .unwrap_or(&session.name);
+            format!("{APP_TITLE} - {label}")
+        } else {
+            APP_TITLE.to_owned()
+        };
+        // Winit does not report the current native title on X11.
+        if self.window_titles.get(&window_id) != Some(&title) {
+            self.window_titles.insert(window_id, title.clone());
+            ctx.send_viewport_cmd(ViewportCommand::Title(title));
+        }
     }
 
     fn consume_keyboard(&mut self, ctx: &egui::Context, window_id: u64) -> Vec<Action> {
@@ -1851,6 +1879,7 @@ impl App {
         }
         let outcome = reap_exited_from_desktop(&mut self.desktop, &mut self.focused, &exited);
         for win_id in &outcome.closed_windows {
+            self.window_titles.remove(win_id);
             if self.pane_overlay == Some(*win_id) {
                 self.pane_overlay = None;
             }
@@ -1901,6 +1930,7 @@ impl App {
     fn close_window(&mut self, index: usize) {
         let window = self.desktop.windows.remove(index);
         self.focused.remove(&window.id);
+        self.window_titles.remove(&window.id);
         if self.pane_overlay == Some(window.id) {
             self.pane_overlay = None;
         }
