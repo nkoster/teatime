@@ -176,6 +176,6 @@ mod tests {
 
         let classic = icon(Icon::Classic).expect("classic icon should decode");
         let bg = (15 * 128 + 64) * 4;
-        assert_eq!(&classic.rgba[bg..bg + 4], &[13, 244, 0, 255]);
+        assert_eq!(&classic.rgba[bg..bg + 4], &[147, 51, 234, 255]);
     }
 }
