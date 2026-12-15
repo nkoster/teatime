@@ -2,7 +2,7 @@ use std::{io, path::PathBuf, process::Stdio, sync::Arc, time::Duration};
 
 use eframe::egui::{
     self, Color32, Event, EventFilter, FontId, Key, Modifiers, MouseWheelUnit, PointerButton, Pos2,
-    Rect, Response, Sense, Stroke, Ui, Vec2, pos2, text::LayoutJob, vec2,
+    Rect, Response, Sense, Stroke, Ui, Vec2, emath::GuiRounding as _, pos2, text::LayoutJob, vec2,
 };
 use teatime_protocol::{
     ANSI_DISPLAY, ErrorCode, HISTORY, HyperlinkSpan, MAX_COLS, MAX_HISTORY, MAX_INPUT, MAX_ROWS,
@@ -990,7 +990,6 @@ impl Terminal {
                 &row_source,
                 &row_ctx,
                 &font,
-                height,
             );
         }
 
@@ -1008,7 +1007,7 @@ impl Terminal {
                     ui.ctx().request_repaint_after(Duration::from_millis(240));
                 }
                 if visible {
-                    let rect = cell_rect(grid.min, cell, draw_row, cur_col, false);
+                    let rect = cell_span_rect(grid.min, cell, draw_row, cur_col, cur_col + 1);
                     let color = rgb(theme.cursor);
                     match (style.config.terminal.cursor, focused) {
                         (_, false) => {
@@ -1036,7 +1035,7 @@ impl Terminal {
                                 .filter(|content| content.has_contents())
                             {
                                 let foreground = rgb(theme.background);
-                                if !paint_braille_fallback(
+                                if !paint_cell_graphic(
                                     &painter,
                                     rect,
                                     content.contents(),
@@ -1749,7 +1748,6 @@ fn build_row_runs<'a>(cells: &[Option<ResolvedCell<'a>>]) -> (Vec<BgRun>, Vec<Te
     (bg_runs, text_runs)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn render_row_batched(
     painter: &egui::Painter,
     origin: Pos2,
@@ -1758,30 +1756,20 @@ fn render_row_batched(
     source: &RowSource<'_>,
     ctx: &RowRenderContext<'_>,
     font: &FontId,
-    height: f32,
 ) {
     let mut resolved = Vec::with_capacity(usize::from(cols));
     for col in 0..cols {
         resolved.push(resolve_cell(source, col, ctx));
     }
     let (bg_runs, text_runs) = build_row_runs(&resolved);
-    let y = origin.y + f32::from(ctx.vrow) * cell.y;
-
     for bg in bg_runs {
-        let rect = Rect::from_min_size(
-            pos2(origin.x + f32::from(bg.start_col) * cell.x, y),
-            vec2(
-                f32::from(bg.end_col.saturating_sub(bg.start_col)) * cell.x,
-                cell.y,
-            ),
-        );
+        let rect = cell_span_rect(origin, cell, ctx.vrow, bg.start_col, bg.end_col);
         painter.rect_filled(rect, 0, bg.color);
     }
 
     for run in text_runs {
-        let left = origin.x + f32::from(run.start_col) * cell.x;
-        let rect = Rect::from_min_size(pos2(left, y), cell);
-        if paint_braille_fallback(painter, rect, &run.text, font, run.fg, run.bold, run.italic) {
+        let rect = cell_span_rect(origin, cell, ctx.vrow, run.start_col, run.start_col + 1);
+        if paint_cell_graphic(painter, rect, &run.text, font, run.fg, run.bold, run.italic) {
             if run.underline {
                 painter.hline(
                     rect.x_range(),
@@ -1791,28 +1779,111 @@ fn render_row_batched(
             }
             continue;
         }
-        let galley = if run.italic || run.underline {
-            let format = egui::TextFormat {
-                font_id: font.clone(),
-                color: run.fg,
-                italics: run.italic,
-                underline: if run.underline {
-                    Stroke::new(1.0_f32, run.fg)
-                } else {
-                    Stroke::NONE
-                },
-                ..Default::default()
-            };
-            painter.layout_job(LayoutJob::single_section(run.text, format))
-        } else {
-            painter.layout_no_wrap(run.text, font.clone(), run.fg)
-        };
-        let top = y + ((height - galley.size().y) / 2.0).max(0.0);
-        painter.galley(pos2(left, top), galley.clone(), run.fg);
+        let galley = layout_terminal_text(
+            painter,
+            run.text,
+            font.clone(),
+            run.fg,
+            run.italic,
+            run.underline,
+        );
+        let top = rect.top() + ((cell.y - galley.size().y) / 2.0).max(0.0);
+        let pos = pos2(rect.left(), top);
+        painter.galley(pos, galley.clone(), run.fg);
         if run.bold {
-            painter.galley(pos2(left + 0.45, top), galley, run.fg);
+            painter.galley(pos + vec2(0.45, 0.0), galley, run.fg);
         }
     }
+}
+
+fn layout_terminal_text(
+    painter: &egui::Painter,
+    text: String,
+    font: FontId,
+    color: Color32,
+    italic: bool,
+    underline: bool,
+) -> Arc<egui::Galley> {
+    if italic || underline {
+        let format = egui::TextFormat {
+            font_id: font,
+            color,
+            italics: italic,
+            underline: if underline {
+                Stroke::new(1.0, color)
+            } else {
+                Stroke::NONE
+            },
+            ..Default::default()
+        };
+        painter.layout_job(LayoutJob::single_section(text, format))
+    } else {
+        painter.layout_no_wrap(text, font, color)
+    }
+}
+
+fn paint_cell_graphic(
+    painter: &egui::Painter,
+    rect: Rect,
+    text: &str,
+    font: &FontId,
+    color: Color32,
+    bold: bool,
+    italic: bool,
+) -> bool {
+    let scale = painter.pixels_per_point();
+    match text {
+        "▀" | "▄" | "█" => {
+            let middle = rect.center().y.round_to_pixels(scale);
+            let mut block = rect.round_to_pixels(scale);
+            match text {
+                "▀" => block.max.y = middle,
+                "▄" => block.min.y = middle,
+                _ => {}
+            }
+            painter.rect_filled(block, 0, color);
+        }
+        "\u{e0b0}" | "\u{e0b2}" => {
+            let rect = rect.round_to_pixels(scale);
+            let points = if text == "\u{e0b0}" {
+                [rect.left_top(), rect.right_center(), rect.left_bottom()]
+            } else {
+                [rect.right_top(), rect.right_bottom(), rect.left_center()]
+            };
+            painter
+                .with_clip_rect(rect)
+                .add(egui::Shape::convex_polygon(
+                    points.into(),
+                    color,
+                    Stroke::NONE,
+                ));
+        }
+        "\u{e0a0}" | "\u{e0a1}" | "\u{e0a2}" | "\u{e0a3}" => {
+            // Powerline icons can inherit a taller line box from the chosen font.
+            let rect = rect.round_to_pixels(scale);
+            let mut galley =
+                layout_terminal_text(painter, text.into(), font.clone(), color, italic, false);
+            if galley.mesh_bounds.height() > rect.height() {
+                let mut fitted = font.clone();
+                fitted.size *= rect.height() / galley.mesh_bounds.height();
+                galley = layout_terminal_text(painter, text.into(), fitted, color, italic, false);
+            }
+            if galley.mesh_bounds.is_positive() {
+                let x = rect.left() + (rect.width() - galley.size().x) / 2.0;
+                let y = rect.center().y - galley.mesh_bounds.center().y;
+                let painter = painter.with_clip_rect(Rect::from_min_max(
+                    pos2(painter.clip_rect().left(), rect.top()),
+                    pos2(painter.clip_rect().right(), rect.bottom()),
+                ));
+                painter.galley(pos2(x, y), galley.clone(), color);
+                if bold {
+                    painter.galley(pos2(x + 0.45, y), galley, color);
+                }
+            }
+        }
+        _ => return paint_braille_fallback(painter, rect, text, font, color, bold, italic),
+    }
+    true
 }
 
 fn paint_braille_fallback(
@@ -2127,10 +2198,10 @@ fn terminal_color(color: Color, default: config::Rgb, theme: &Theme) -> Color32 
     }
 }
 
-fn cell_rect(origin: Pos2, cell: Vec2, row: u16, col: u16, wide: bool) -> Rect {
-    Rect::from_min_size(
-        origin + vec2(f32::from(col) * cell.x, f32::from(row) * cell.y),
-        vec2(if wide { cell.x * 2.0 } else { cell.x }, cell.y),
+fn cell_span_rect(origin: Pos2, cell: Vec2, row: u16, start_col: u16, end_col: u16) -> Rect {
+    Rect::from_min_max(
+        origin + vec2(f32::from(start_col) * cell.x, f32::from(row) * cell.y),
+        origin + vec2(f32::from(end_col) * cell.x, (f32::from(row) + 1.0) * cell.y),
     )
 }
 
@@ -2453,6 +2524,88 @@ mod tests {
     }
 
     #[test]
+    fn terminal_graphics_tile_the_cell_background_at_fractional_scale() {
+        use std::num::NonZeroU16;
+
+        let rows = NonZeroU16::new(2).unwrap();
+        let cols = NonZeroU16::new(5).unwrap();
+        let mut parser = vt100::Parser::new(rows, cols, 0);
+        parser.process("\x1b[31;44m\u{e0b0}\u{e0b2}▀▄█\r\n▀▄".as_bytes());
+
+        let ctx = egui::Context::default();
+        let scale = 1.25;
+        ctx.set_pixels_per_point(scale);
+        let theme = config::fallback_theme(true);
+        let origin = pos2(7.5, 5.5);
+        let cell = vec2(10.6, 21.6);
+        let font = FontId::monospace(17.0);
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            for vrow in 0..rows.get() {
+                render_row_batched(
+                    ui.painter(),
+                    origin,
+                    cell,
+                    cols.get(),
+                    &RowSource::Live(parser.screen(), vrow),
+                    &RowRenderContext {
+                        vrow,
+                        global_line: u32::from(vrow),
+                        theme,
+                        selection: None,
+                        search: None,
+                        row_links: &[],
+                        hover_link: None,
+                    },
+                    &font,
+                );
+            }
+        });
+        assert_eq!(output.pixels_per_point, scale);
+        output.textures_delta.clear();
+
+        let rect_in_pixels = |rect: Rect| {
+            [rect.left(), rect.top(), rect.right(), rect.bottom()]
+                .map(|coordinate| (coordinate * scale).round() as i32)
+        };
+        let foreground = rgb(theme.palette[1]);
+        let background = rgb(theme.palette[4]);
+        let mut blocks = Vec::new();
+        let mut arrows = Vec::new();
+        let mut backgrounds = Vec::new();
+        for shape in output.shapes {
+            match shape.shape {
+                egui::Shape::Rect(rect) if rect.fill == foreground => {
+                    assert_eq!(rect.rect, rect.rect.round_to_pixels(scale));
+                    blocks.push(rect_in_pixels(rect.rect));
+                }
+                egui::Shape::Rect(rect) if rect.fill == background => {
+                    backgrounds.push(rect_in_pixels(rect.rect));
+                }
+                egui::Shape::Path(path) if path.fill == foreground => {
+                    assert_eq!(path.visual_bounding_rect(), shape.clip_rect);
+                    arrows.push(rect_in_pixels(shape.clip_rect));
+                }
+                egui::Shape::Text(glyph) => {
+                    panic!("cell graphic used font glyph {}", glyph.galley.text())
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(backgrounds, [[9, 7, 76, 34], [9, 34, 36, 61]]);
+        assert_eq!(arrows, [[9, 7, 23, 34], [23, 7, 36, 34]]);
+        assert_eq!(
+            blocks,
+            [
+                [36, 7, 49, 20],
+                [49, 20, 62, 34],
+                [62, 7, 76, 34],
+                [9, 34, 23, 47],
+                [23, 47, 36, 61]
+            ]
+        );
+    }
+
+    #[test]
     fn terminal_draws_missing_braille_glyphs_inside_their_cells() {
         use std::num::NonZeroU16;
 
@@ -2488,7 +2641,6 @@ mod tests {
                     hover_link: None,
                 },
                 &font,
-                20.0,
             );
         });
         output.textures_delta.clear();
