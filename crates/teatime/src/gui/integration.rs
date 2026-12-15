@@ -160,3 +160,22 @@ pub fn install_desktop(variant: Icon) -> io::Result<String> {
         launcher.display()
     ))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn window_icons_decode_with_expected_dimensions_and_colors() {
+        for variant in [Icon::Classic, Icon::Midnight, Icon::Porcelain] {
+            let decoded = icon(variant).expect("embedded icon should decode");
+            assert_eq!((decoded.width, decoded.height), (128, 128));
+            assert_eq!(decoded.rgba.len(), 128 * 128 * 4);
+            assert_eq!(decoded.rgba[3], 0, "corners should remain transparent");
+        }
+
+        let classic = icon(Icon::Classic).expect("classic icon should decode");
+        let bg = (15 * 128 + 64) * 4;
+        assert_eq!(&classic.rgba[bg..bg + 4], &[13, 244, 0, 255]);
+    }
+}
