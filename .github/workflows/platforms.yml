@@ -17,9 +17,9 @@ jobs:
       matrix:
         include:
           - platform: linux-x86_64
-            runner: ubuntu-24.04
+            runner: ubuntu-22.04
           - platform: linux-aarch64
-            runner: ubuntu-24.04-arm
+            runner: ubuntu-22.04-arm
           # Temporarily disabled: macOS builds are currently unsupported.
           # - platform: macos-x86_64
           #   runner: macos-15-intel
@@ -34,7 +34,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y pkg-config libegl1-mesa-dev libgl1-mesa-dev libfontconfig1-dev libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev libx11-dev libxcursor-dev libxi-dev libxrandr-dev
+          sudo apt-get install -y binutils pkg-config libegl1-mesa-dev libgl1-mesa-dev libfontconfig1-dev libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev libx11-dev libxcursor-dev libxi-dev libxrandr-dev
       - run: sh .github/workflows/verify.sh
         env:
           RUSTUP_TOOLCHAIN: stable

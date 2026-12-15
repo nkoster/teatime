@@ -12,12 +12,15 @@ script expects a GUI-enabled build of `teatime` alongside `teatimed`.
 | macOS Intel or Apple Silicon | ZIP containing an ad-hoc-signed `Teatime.app` with both executables |
 | FreeBSD amd64 or aarch64 | Binary tarball with desktop files, source distfile, and ports collection metadata |
 
-The Linux Debian package targets distributions with glibc 2.39 or newer and
-the listed X11 and Wayland runtime libraries. Build it on Ubuntu 24.04 to
-use the CI baseline. Install it with `apt install ./teatime_VERSION_ARCH.deb`.
-The tarball layout can be copied into a user or system prefix. The macOS
-bundle is architecture-specific and uses ad-hoc signing. Public macOS
-distribution can use an Apple Developer ID and notarization separately.
+The Linux CI packages are built on Ubuntu 22.04 and target glibc 2.35 or
+newer with the required X11 and Wayland runtime libraries. Linux packaging
+uses `readelf` from `binutils` to read the requirements of both binaries.
+The Debian package declares glibc 2.35 as its minimum and raises it if the
+binaries require a newer version. Install it with
+`apt install ./teatime_VERSION_ARCH.deb`. The tarball layout can be copied
+into a user or system prefix. The macOS bundle is architecture-specific and
+uses ad-hoc signing. Public macOS distribution can use an Apple Developer
+ID and notarization separately.
 
 The FreeBSD port archive contains `Makefile`, `pkg-descr`, `pkg-plist`,
 and a crate list generated from the same `Cargo.lock` as the source distfile.
