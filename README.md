@@ -1,5 +1,11 @@
 # Teatime
 
+[![Platform validation](https://github.com/nkoster/teatime/actions/workflows/platforms.yml/badge.svg)](https://github.com/nkoster/teatime/actions/workflows/platforms.yml)
+[![Fuzz smoke](https://github.com/nkoster/teatime/actions/workflows/fuzz-smoke.yml/badge.svg)](https://github.com/nkoster/teatime/actions/workflows/fuzz-smoke.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![Rust Edition 2024](https://img.shields.io/badge/Rust-edition%202024-orange?logo=rust)](Cargo.toml)
+[![Platform: Linux](https://img.shields.io/badge/platform-Linux%20%28x86__64%20%7C%20aarch64%29-lightgrey?logo=linux&logoColor=white)](.github/workflows/platforms.yml)
+
 **It's Terminal o'clock!**
 
 Teatime is a native Rust terminal emulator and multiplexer built around
