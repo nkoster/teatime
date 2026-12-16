@@ -157,6 +157,13 @@ the linked text and styling. An empty span list clears any prior hyperlinks.
 `Update` display streams, and OSC 8 URIs are restricted to `https://`,
 `http://`, `mailto:`, and `file://` without control characters.
 
+The daemon handles synchronized PTY output (`CSI ? 2026 h` / `CSI ? 2026 l`).
+While a redraw is in progress, attachments and scrollback pages use the
+screen from the start of the redraw, and terminal metadata follows that
+screen. The daemon publishes the new screen on completion or at the 250 ms
+deadline, whichever comes first. A resize or shell exit also releases pending output.
+Clients receive the usual ANSI projection and metadata frames.
+
 Capture and SendPaneInput require `AGENT_IO` and use single-request connections.
 Capture returns `ScrollbackSlice` with plain rows from the active viewport,
 optionally preceded by retained scrollback. `total_lines` includes the live

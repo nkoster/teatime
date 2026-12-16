@@ -30,6 +30,7 @@ const MAX_PENDING_INPUT: usize = 32 * 1024;
 const MAX_ATTACHMENTS: usize = 8;
 const PTY_CHUNK: usize = 8192;
 const PTY_CLOSE_GRACE: Duration = Duration::from_millis(250);
+const SYNCHRONIZED_OUTPUT_TIMEOUT: Duration = Duration::from_millis(250);
 
 pub enum RowSource {
     Scrollback,
@@ -298,9 +299,7 @@ impl Session {
         })?;
         self.terminal.resize(size);
         self.size = size;
-        if let Some((title, hyperlinks)) = self.terminal.take_meta_if_dirty() {
-            self.broadcast_meta(title, hyperlinks);
-        }
+        self.display_terminal_meta();
         Ok(true)
     }
 
@@ -332,14 +331,26 @@ impl Session {
         } else {
             false
         };
-        if let Some((title, hyperlinks)) = self.terminal.take_meta_if_dirty() {
-            self.broadcast_meta(title, hyperlinks);
-        }
+        self.display_terminal_meta();
         let replies = self.terminal.replies();
         if self.input.len() + replies.len() <= MAX_PENDING_INPUT {
             self.input.extend(replies.bytes());
         }
         emitted
+    }
+
+    fn display_terminal_meta(&mut self) {
+        if let Some((title, hyperlinks)) = self.terminal.take_meta_if_dirty() {
+            self.broadcast_meta(title, hyperlinks);
+        }
+    }
+
+    fn flush_synchronized_output(&mut self) {
+        let attached = self.attached();
+        if let Some((full, ansi)) = self.terminal.flush_synchronized_output(attached) {
+            self.display(full, ansi);
+        }
+        self.display_terminal_meta();
     }
 
     fn disconnect_client(&mut self, id: u64, fault: Fault, pty: &Pty) {
@@ -412,6 +423,12 @@ pub async fn run(
                     None => pending().await,
                 }
             } => break Err(io::Error::new(io::ErrorKind::BrokenPipe, "PTY closed before shell exit")),
+            _ = async {
+                match session.terminal.synchronized_output_started() {
+                    Some(started) => sleep_until(Instant::from_std(started) + SYNCHRONIZED_OUTPUT_TIMEOUT).await,
+                    None => pending().await,
+                }
+            } => session.flush_synchronized_output(),
             result = pty.master.read(&mut buffer), if readable => match result {
                 Ok(0) => {
                     readable = false;
@@ -548,8 +565,12 @@ pub async fn run(
                     _ => break,
                 }
             }
-            if final_output && session.attached() {
+            if (final_output || session.terminal.synchronized_output_started().is_some())
+                && session.attached()
+            {
+                session.terminal.flush_synchronized_output(false);
                 session.display(true, session.terminal.snapshot());
+                session.display_terminal_meta();
             }
             status
         }

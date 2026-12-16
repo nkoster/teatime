@@ -481,6 +481,41 @@ async fn osc2_titles_and_osc8_hyperlinks_flow_via_terminal_meta_without_raw_osc_
 }
 
 #[tokio::test]
+async fn synchronized_output_flushes_when_the_pty_is_idle() {
+    let mut daemon = Daemon::start(Path::new("/bin/sh"), 512).await;
+    let name: Name = "sync-output".parse().unwrap();
+    daemon.create(&name).await;
+    fs::write(
+        daemon.directory.join("sync.sh"),
+        r"stty -echo
+printf '\033[2J\033[HSYNC_READY'
+IFS= read -r line
+printf '\033[?2026h\r\033[2KSYNC_VISIBLE'
+IFS= read -r line
+printf '\r\033[2KSTILL_RUNNING'
+IFS= read -r line
+",
+    )
+    .unwrap();
+
+    let size = Size::new(12, 80).unwrap();
+    let mut peer = Peer::connect(&daemon.socket, ANSI_DISPLAY).await;
+    peer.send(Message::Attach { name, size }).await;
+    let mut parser = vt100::Parser::new(size.rows(), size.cols(), 0);
+    peer.send(Message::Input(b"sh sync.sh\n".to_vec())).await;
+    wait_for_screen(&mut peer, &mut parser, "SYNC_READY").await;
+
+    let start = Instant::now();
+    peer.send(Message::Input(b"\n".to_vec())).await;
+    wait_for_screen(&mut peer, &mut parser, "SYNC_VISIBLE").await;
+    assert!(start.elapsed() >= Duration::from_millis(250));
+
+    peer.send(Message::Input(b"\n".to_vec())).await;
+    wait_for_screen(&mut peer, &mut parser, "STILL_RUNNING").await;
+    daemon.shutdown().await;
+}
+
+#[tokio::test]
 async fn interactive_pty_device_queries_round_trip_to_shell() {
     if Command::new("python3")
         .arg("--version")

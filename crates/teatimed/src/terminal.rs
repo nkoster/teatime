@@ -1,4 +1,4 @@
-use std::{collections::VecDeque, fmt::Write as _};
+use std::{collections::VecDeque, fmt::Write as _, time::Instant};
 
 use regex::RegexBuilder;
 use teatime_protocol::{
@@ -44,6 +44,8 @@ impl Terminal {
     }
 
     pub fn resize(&mut self, size: Size) {
+        // The resize snapshot establishes a new display baseline for every client.
+        self.0.callbacks_mut().finish_synchronized_output();
         // Clear vt100's internal unbounded scrollback counter before resizing so
         // growing height never injects phantom blank rows; scrollback is owned
         // in State::scrollback via on_scroll.
@@ -53,7 +55,8 @@ impl Terminal {
     }
 
     pub fn snapshot(&self) -> String {
-        let formatted = self.0.screen().state_formatted();
+        let screen = self.display_screen();
+        let formatted = screen.state_formatted();
         let needed = RESET_ANSI_MODES.len().saturating_add(formatted.len());
         if needed <= MAX_SNAPSHOT_ANSI {
             let mut ansi = String::with_capacity(needed);
@@ -61,11 +64,10 @@ impl Terminal {
             ansi.push_str(&formatted);
             return ansi;
         }
-        self.plain_fallback_snapshot()
+        Self::plain_fallback_snapshot(screen)
     }
 
-    fn plain_fallback_snapshot(&self) -> String {
-        let screen = self.0.screen();
+    fn plain_fallback_snapshot(screen: &vt100::Screen) -> String {
         let (rows, cols) = screen.size();
         let mut ansi = String::new();
         ansi.push_str(RESET_ANSI_MODES);
@@ -102,7 +104,8 @@ impl Terminal {
     /// The boolean indicates a full redraw after a buffer switch or oversized diff.
     pub fn advance(&mut self, bytes: &[u8], attached: bool) -> Option<(bool, String)> {
         let previous_alt = self.0.screen().alternate_screen();
-        let previous = attached.then(|| self.0.screen().clone());
+        let previous_frame = self.0.callbacks_mut().frozen_display.take();
+        let previous = (attached && previous_frame.is_none()).then(|| self.0.screen().clone());
         self.0.process(bytes);
         let (current, state) = self.0.screen_and_callbacks_mut();
         let current_alt = current.alternate_screen();
@@ -111,11 +114,56 @@ impl Terminal {
         } else {
             state.prune_changed_hyperlinks(current);
         }
-        let previous = previous?;
-        if previous_alt != current_alt {
+        if state.sync_output && state.frozen_display.is_none() {
+            state.frozen_display = previous_frame;
+            return None;
+        }
+        let previous = previous_frame
+            .map(|frame| {
+                *state.display_meta_dirty() |= frame.meta_dirty;
+                frame.screen
+            })
+            .or(previous);
+        if !state.sync_output {
+            state.finish_synchronized_output();
+        }
+        if !attached {
+            return None;
+        }
+        self.display_update(&previous?)
+    }
+
+    pub fn synchronized_output_started(&self) -> Option<Instant> {
+        self.0
+            .callbacks()
+            .frozen_display
+            .as_ref()
+            .map(|frame| frame.started)
+    }
+
+    pub fn flush_synchronized_output(&mut self, attached: bool) -> Option<(bool, String)> {
+        let frozen = self.0.callbacks_mut().finish_synchronized_output()?;
+        if attached {
+            self.display_update(&frozen.screen)
+        } else {
+            None
+        }
+    }
+
+    fn display_screen(&self) -> &vt100::Screen {
+        self.0
+            .callbacks()
+            .frozen_display
+            .as_ref()
+            .map_or_else(|| self.0.screen(), |frame| &frame.screen)
+    }
+
+    fn display_update(&self, previous: &vt100::Screen) -> Option<(bool, String)> {
+        let current = self.display_screen();
+        if previous.alternate_screen() != current.alternate_screen() {
             return Some((true, self.snapshot()));
         }
-        let diff = current.state_diff(&previous);
+        let diff = current.state_diff(previous);
         if diff.is_empty() {
             None
         } else if diff.len() > MAX_SNAPSHOT_ANSI {
@@ -130,15 +178,15 @@ impl Terminal {
     }
 
     pub fn meta(&self) -> (String, Vec<HyperlinkSpan>) {
-        let cb = self.0.callbacks();
-        (
-            cb.title.clone(),
-            cb.hyperlinks.iter().map(|link| link.span.clone()).collect(),
-        )
+        let state = self.0.callbacks();
+        state
+            .frozen_display
+            .as_ref()
+            .map_or_else(|| state.meta(), |frame| frame.meta.clone())
     }
 
     pub fn take_meta_if_dirty(&mut self) -> Option<(String, Vec<HyperlinkSpan>)> {
-        std::mem::take(&mut self.0.callbacks_mut().meta_dirty).then(|| self.meta())
+        std::mem::take(self.0.callbacks_mut().display_meta_dirty()).then(|| self.meta())
     }
 
     pub fn scrollback_len(&self) -> usize {
@@ -173,9 +221,13 @@ impl Terminal {
         before: u16,
         limit: u16,
     ) -> ScrollbackPage {
-        let screen = self.0.screen();
-        let history = &self.0.callbacks().scrollback;
-        let live = history.next_line;
+        let screen = self.display_screen();
+        let state = self.0.callbacks();
+        let history = &state.scrollback;
+        let live = state
+            .frozen_display
+            .as_ref()
+            .map_or(history.next_line, |frame| frame.live_line);
         if screen.alternate_screen() {
             return ScrollbackPage {
                 first: live,
@@ -184,7 +236,8 @@ impl Terminal {
                 rows: Vec::new(),
             };
         }
-        let first = live - history.len() as u64;
+        let history_first = history.next_line - history.len() as u64;
+        let first = history_first.min(live);
         let line = match position {
             ScrollbackPosition::BeforeLive(offset) => live.saturating_sub(u64::from(offset)),
             ScrollbackPosition::Line(line) => line,
@@ -195,8 +248,8 @@ impl Terminal {
         let end = start
             .saturating_add(u64::from(limit))
             .min(live.saturating_add(u64::from(height.get())));
-        let from = (start - first) as usize;
-        let to = (end.min(live) - first) as usize;
+        let from = start.saturating_sub(history_first) as usize;
+        let to = end.min(live).saturating_sub(history_first) as usize;
         let mut rows: Vec<String> = history.rows.range(from..to).cloned().collect();
         let history_rows = rows.len();
         let live_rows = end.saturating_sub(live) as usize;
@@ -581,6 +634,14 @@ struct TrackedHyperlink {
     cells: Box<[vt100::Cell]>,
 }
 
+struct FrozenDisplay {
+    screen: vt100::Screen,
+    started: Instant,
+    live_line: u64,
+    meta: (String, Vec<HyperlinkSpan>),
+    meta_dirty: bool,
+}
+
 struct State {
     replies: String,
     scrollback: ScrollbackBuffer,
@@ -589,6 +650,7 @@ struct State {
     active_link: Option<(u16, u16, String)>,
     meta_dirty: bool,
     sync_output: bool,
+    frozen_display: Option<FrozenDisplay>,
     focus_events: bool,
 }
 
@@ -602,8 +664,47 @@ impl State {
             active_link: None,
             meta_dirty: false,
             sync_output: false,
+            frozen_display: None,
             focus_events: false,
         }
+    }
+
+    fn meta(&self) -> (String, Vec<HyperlinkSpan>) {
+        (
+            self.title.clone(),
+            self.hyperlinks
+                .iter()
+                .map(|link| link.span.clone())
+                .collect(),
+        )
+    }
+
+    fn display_meta_dirty(&mut self) -> &mut bool {
+        self.frozen_display
+            .as_mut()
+            .map_or(&mut self.meta_dirty, |frame| &mut frame.meta_dirty)
+    }
+
+    fn begin_synchronized_output(&mut self, screen: &vt100::Screen) {
+        // Keep one frozen screen even when a PTY read contains several start/end pairs.
+        if !self.sync_output && self.frozen_display.is_none() {
+            self.prune_changed_hyperlinks(screen);
+            self.frozen_display = Some(FrozenDisplay {
+                screen: screen.clone(),
+                started: Instant::now(),
+                live_line: self.scrollback.next_line,
+                meta: self.meta(),
+                meta_dirty: std::mem::take(&mut self.meta_dirty),
+            });
+        }
+        self.sync_output = true;
+    }
+
+    fn finish_synchronized_output(&mut self) -> Option<FrozenDisplay> {
+        self.sync_output = false;
+        let frame = self.frozen_display.take()?;
+        self.meta_dirty |= frame.meta_dirty;
+        Some(frame)
     }
 
     fn clear_hyperlinks(&mut self) {
@@ -730,10 +831,19 @@ impl vt100::Callbacks for State {
         params: &[&[u16]],
         command: char,
     ) {
-        if self.replies.len() > MAX_REPLY_BYTES - 48 {
-            return;
-        }
         match (first, second, params, command) {
+            (Some(b'?'), None, list, 'h' | 'l') => {
+                let enabled = command == 'h';
+                for item in list {
+                    match item.first().copied() {
+                        Some(1004) => self.focus_events = enabled,
+                        Some(2026) if enabled => self.begin_synchronized_output(screen),
+                        Some(2026) => self.sync_output = false,
+                        _ => {}
+                    }
+                }
+            }
+            _ if self.replies.len() > MAX_REPLY_BYTES - 48 => {}
             (None, None, [[5]], 'n') => self.replies.push_str("\x1b[0n"),
             (None, None, [[6]], 'n') => {
                 let (row, col) = screen.cursor_position();
@@ -761,25 +871,6 @@ impl vt100::Callbacks for State {
             }
             // Kitty keyboard protocol query: report 0 flags explicitly so apps don't hang.
             (Some(b'?'), None, [] | [[0]], 'u') => self.replies.push_str("\x1b[?0u"),
-            // Track DECSET/DECRST private modes not natively tracked by vt100.
-            (Some(b'?'), None, list, 'h') => {
-                for item in list {
-                    match item.first().copied() {
-                        Some(1004) => self.focus_events = true,
-                        Some(2026) => self.sync_output = true,
-                        _ => {}
-                    }
-                }
-            }
-            (Some(b'?'), None, list, 'l') => {
-                for item in list {
-                    match item.first().copied() {
-                        Some(1004) => self.focus_events = false,
-                        Some(2026) => self.sync_output = false,
-                        _ => {}
-                    }
-                }
-            }
             // DECRQM: request DEC private mode status.
             (Some(b'?'), Some(b'$'), [[mode]], 'p') => {
                 let status = match *mode {
@@ -921,6 +1012,98 @@ mod tests {
             terminal.replies(),
             "\x1b]10;rgb:dcdc/e9e9/e1e1\x1b\\\x1b]11;rgb:1010/1919/1818\x1b\\"
         );
+    }
+
+    #[test]
+    fn synchronized_redraw_keeps_text_and_links_at_the_last_visible_state() {
+        let size = Size::DEFAULT;
+        let mut terminal = Terminal::new(size);
+        terminal.advance(
+            b"\x1b]2;Old title\x07See \x1b]8;;file:///old\x07old.txt\x1b]8;;\x07 here",
+            false,
+        );
+        let old_meta = terminal.take_meta_if_dirty().unwrap();
+        let mut client = vt100::Parser::new(size.rows(), size.cols(), 0);
+        client.process(terminal.snapshot().as_bytes());
+
+        assert!(terminal.advance(b"\x1b[?20", true).is_none());
+        assert!(
+            terminal
+                .advance(b"26h\x1b[5G\x1b[7X\x1b[5n", true)
+                .is_none()
+        );
+        assert_eq!(terminal.replies(), "\x1b[0n");
+        let began = terminal.synchronized_output_started().unwrap();
+        assert!(
+            terminal
+                .advance(b"\x1b[?2026h\x1b]2;New title\x07", true)
+                .is_none()
+        );
+        assert_eq!(terminal.synchronized_output_started(), Some(began));
+        assert_eq!(terminal.meta(), old_meta);
+        assert!(terminal.take_meta_if_dirty().is_none());
+        let mut late_client = vt100::Parser::new(size.rows(), size.cols(), 0);
+        late_client.process(terminal.snapshot().as_bytes());
+        assert_eq!(late_client.screen().contents(), "See old.txt here");
+
+        assert!(
+            terminal
+                .advance(
+                    b"\x1b]8;;file:///new\x07new.txt\x1b]8;;\x07\x1b[?2026",
+                    true
+                )
+                .is_none()
+        );
+        let (full, update) = terminal.advance(b"l", true).unwrap();
+        assert!(!full);
+        for projection in [&mut client, &mut late_client] {
+            projection.process(update.as_bytes());
+            assert_eq!(projection.screen().contents(), "See new.txt here");
+        }
+        assert!(terminal.synchronized_output_started().is_none());
+        let (title, links) = terminal.take_meta_if_dirty().unwrap();
+        assert_eq!(title, "New title");
+        assert_eq!(links.len(), 1);
+        assert_eq!(links[0].uri, "file:///new");
+    }
+
+    #[test]
+    fn synchronized_redraw_publishes_completed_output_before_the_next_batch() {
+        let size = Size::DEFAULT;
+        let mut terminal = Terminal::new(size);
+        let mut client = vt100::Parser::new(size.rows(), size.cols(), 0);
+        let (_, update) = terminal
+            .advance(b"before\x1b[?2026h\rfirst!", true)
+            .unwrap();
+        client.process(update.as_bytes());
+        assert_eq!(client.screen().contents(), "before");
+
+        let (_, update) = terminal
+            .advance(b"\x1b[?2026l\x1b[?2026h\rsecond", true)
+            .unwrap();
+        client.process(update.as_bytes());
+        assert_eq!(client.screen().contents(), "first!");
+
+        let (_, update) = terminal.flush_synchronized_output(true).unwrap();
+        client.process(update.as_bytes());
+        assert_eq!(client.screen().contents(), "second");
+        assert!(terminal.synchronized_output_started().is_none());
+    }
+
+    #[test]
+    fn synchronized_redraw_holds_live_scrollback_rows_when_history_advances() {
+        let mut terminal = Terminal::with_scrollback(Size::new(2, 20).unwrap(), 1);
+        terminal.advance(b"old\r\nvisible", false);
+        terminal.advance(b"\x1b[?2026h\r\npartial\r\nmore\r\nlast", false);
+        let page = terminal.scrollback_page(ScrollbackPosition::BeforeLive(0), 1, 4);
+        assert_eq!((page.first, page.live, page.start), (0, 0, 0));
+        assert_eq!(page.rows, ["old", "visible"]);
+
+        terminal.resize(Size::new(2, 30).unwrap());
+        assert!(terminal.synchronized_output_started().is_none());
+        let page = terminal.scrollback_page(ScrollbackPosition::BeforeLive(0), 1, 4);
+        assert_eq!((page.first, page.live, page.start), (2, 3, 2));
+        assert_eq!(page.rows, ["partial", "more", "last"]);
     }
 
     #[test]

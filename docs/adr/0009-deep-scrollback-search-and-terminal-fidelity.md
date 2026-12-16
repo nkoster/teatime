@@ -58,6 +58,14 @@ would make `Screen::clone()` inside `Terminal::advance` clone 10,000 rows
    and `OSC 10/11` color queries so modern interactive TUIs (Neovim, Vim, less,
    htop, Zsh) start cleanly without query timeouts.
 
+   For mode `2026`, retain the screen and metadata from the beginning of a
+   synchronized redraw while continuing to parse PTY output, answer queries,
+   and retain history. Diff the completed redraw against the retained screen.
+   The frozen screen also serves attachment snapshots and scrollback pages.
+   Keeping a bounded screen copy avoids buffering raw PTY output and preserves
+   query replies during the redraw. The 250 ms deadline starts at the first
+   start marker in the batch. Resize and shell exit also flush the batch.
+
 4. **GUI inline scrollback, deep search and row-run batched rendering.**
    - Add an asynchronous per-pane scrollback fetch worker and cache in
      `crates/teatime/src/gui/terminal.rs` supporting smooth mouse-wheel and
