@@ -26,6 +26,17 @@ working directory.
 Visible terminal panes without keyboard focus use a subtle gray tint, including
 panes in inactive native windows.
 
+Hover over an HTTP or HTTPS address on a terminal row to underline it.
+Right-click for **Open link** and **Copy link address**, or Ctrl-click to open
+it directly (Command-click also works on macOS). Use Shift-right-click when an
+application has enabled terminal mouse reporting. Plain-text recognition works
+on individual visible rows, including scrollback. For OSC 8 links, the
+context menu uses the configured destination even when the displayed text
+differs. Opening is available for HTTP and HTTPS destinations.
+On Linux, opening a link asks the desktop to bring the default browser to
+the foreground. Window managers and compositors decide whether to grant
+the activation request.
+
 | Increment | Changes | Acceptance criteria |
 | --- | --- | --- |
 | Configuration and entry points | Extend `teatime` with typed XDG storage, configuration commands and server dispatch. | CLI and settings read the same schema. Validation, migration, concurrent writes and atomic replacement have tests. |

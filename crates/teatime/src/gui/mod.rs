@@ -169,6 +169,7 @@ pub fn run(
         runtime,
         events,
         inbox,
+        browser: integration::Browser::default(),
         terminals: BTreeMap::new(),
         focused: BTreeMap::new(),
         window_titles: BTreeMap::new(),
@@ -600,6 +601,7 @@ struct App {
     runtime: Runtime,
     events: mpsc::Sender<ResultEvent>,
     inbox: mpsc::Receiver<ResultEvent>,
+    browser: integration::Browser,
     terminals: BTreeMap<Session, Terminal>,
     focused: BTreeMap<u64, Session>,
     window_titles: BTreeMap<u64, String>,
@@ -653,9 +655,14 @@ enum ChildView {
 }
 
 impl eframe::App for DesktopApp {
-    fn logic(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+    fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        let mut app = lock_app(&self.0);
+        let App {
+            browser, runtime, ..
+        } = &mut *app;
+        browser.update(ctx, frame, runtime.handle());
         if ctx.input(|input| input.viewport().visible() == Some(false))
-            && !lock_app(&self.0).control_rx.is_empty()
+            && !app.control_rx.is_empty()
         {
             // The action dispatcher and native viewport creation run in the UI pass.
             ctx.send_viewport_cmd(ViewportCommand::RequestPaintWhileHidden);
@@ -1566,6 +1573,7 @@ impl App {
                         active: active.as_ref(),
                         focused: None,
                         context_action: None,
+                        open_link: None,
                         terminals: &mut self.terminals,
                         shortcut_hints: &self.shortcut_hints,
                         chrome: self.chrome,
@@ -1592,6 +1600,9 @@ impl App {
                     }
                     if let Some(ctx_action) = view.context_action {
                         pane_action = Some(ctx_action);
+                    }
+                    if let Some(uri) = view.open_link {
+                        self.browser.open(&ctx, self.runtime.handle(), uri);
                     }
                 } else {
                     ui.painter().rect_filled(
@@ -3693,6 +3704,7 @@ struct PaneView<'a> {
     active: Option<&'a Session>,
     focused: Option<Session>,
     context_action: Option<Action>,
+    open_link: Option<String>,
     terminals: &'a mut BTreeMap<Session, Terminal>,
     shortcut_hints: &'a BTreeMap<String, String>,
     chrome: Chrome,
@@ -3737,17 +3749,45 @@ impl PaneView<'_> {
                     let tracking =
                         self.config.terminal.mouse_reporting && terminal.mouse_tracking_active();
                     let shift = ui.input(|i| i.modifiers.shift);
-                    let response = terminal.show(&mut child, region, &style);
+                    let (response, link) = terminal.show(&mut child, region, &style);
                     if response.clicked() || response.secondary_clicked() || response.drag_started()
                     {
                         self.focused = Some(session.clone());
                     }
-                    if !tracking || shift {
+                    if self.accept_input
+                        && response.clicked()
+                        && ui.input(|i| i.modifiers.ctrl || i.modifiers.mac_cmd)
+                        && let Some(uri) = link.as_ref().filter(|uri| terminal::is_web_link(uri))
+                    {
+                        self.open_link = Some(uri.clone());
+                    }
+                    if self.accept_input && (!tracking || shift || response.context_menu_opened()) {
+                        let link_id = response.id.with("context-link");
+                        if response.secondary_clicked() {
+                            ui.ctx().data_mut(|data| data.insert_temp(link_id, link));
+                        }
                         let chrome = self.chrome;
                         let hints = self.shortcut_hints;
                         let zoomed = self.zoomed;
                         let remotes = &self.config.remote_hosts;
                         response.context_menu(|ui| {
+                            if let Some(uri) = ui
+                                .ctx()
+                                .data(|data| data.get_temp::<Option<String>>(link_id))
+                                .flatten()
+                            {
+                                if terminal::is_web_link(&uri)
+                                    && menu_item(ui, chrome, "Open link", None)
+                                {
+                                    self.open_link = Some(uri.clone());
+                                    ui.close();
+                                }
+                                if menu_item(ui, chrome, "Copy link address", None) {
+                                    ui.ctx().copy_text(uri);
+                                    ui.close();
+                                }
+                                menu_divider(ui, chrome);
+                            }
                             if menu_item(
                                 ui,
                                 chrome,
@@ -3870,6 +3910,11 @@ impl PaneView<'_> {
                                 ui.close();
                             }
                         });
+                        if !response.context_menu_opened() {
+                            ui.ctx().data_mut(|data| {
+                                data.remove::<Option<String>>(link_id);
+                            });
+                        }
                     }
                     // Subtle active-pane focus indicator only when multiple panes are visible.
                     if self.is_split && is_active {

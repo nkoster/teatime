@@ -1,12 +1,101 @@
-use std::{env, fs, io, sync::Arc};
+use std::{
+    env, fs, io,
+    process::Stdio,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use eframe::egui;
 use teatime_config::config::Icon;
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
 use teatime_unix::paths::absolute_env;
 use teatime_unix::paths::user_home;
+use tokio::{process::Command, runtime::Handle};
 
 const ORIGINAL: &[u8] = include_bytes!("../../../../packaging/linux/io.teatime.Terminal.png");
+const ACTIVATION_TIMEOUT: Duration = Duration::from_millis(250);
+
+#[derive(Default)]
+pub(super) struct Browser {
+    pending: Option<BrowserOpen>,
+}
+
+struct BrowserOpen {
+    uri: String,
+    deadline: Option<Instant>,
+}
+
+impl Browser {
+    pub fn open(&mut self, ctx: &egui::Context, runtime: &Handle, uri: String) {
+        if cfg!(target_os = "linux") && self.pending.is_none() {
+            self.pending = Some(BrowserOpen {
+                uri,
+                deadline: None,
+            });
+            // Eframe exposes activation through the root frame, including after a child UI click.
+            ctx.request_repaint_of(egui::ViewportId::ROOT);
+        } else {
+            launch_browser(runtime, uri, None);
+        }
+    }
+
+    pub fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame, runtime: &Handle) {
+        let token = frame
+            .take_activation_token()
+            .filter(|token| !token.is_empty());
+        let Some(pending) = &mut self.pending else {
+            return;
+        };
+        let now = Instant::now();
+        if let Some(deadline) = pending.deadline {
+            if token.is_none() && now < deadline {
+                return;
+            }
+        } else {
+            frame.request_activation_token();
+            pending.deadline = Some(now + ACTIVATION_TIMEOUT);
+            ctx.request_repaint_after(ACTIVATION_TIMEOUT);
+            return;
+        }
+        if let Some(pending) = self.pending.take() {
+            launch_browser(runtime, pending.uri, token);
+        }
+    }
+}
+
+fn launch_browser(runtime: &Handle, uri: String, token: Option<String>) {
+    runtime.spawn(async move {
+        let result = browser_command(&uri, token.as_deref()).status().await;
+        match result {
+            Ok(status) if status.success() => {}
+            Ok(status) => tracing::warn!(%status, "browser launcher exited unsuccessfully"),
+            Err(error) => tracing::warn!(%error, "could not run browser launcher"),
+        }
+    });
+}
+
+fn browser_command(uri: &str, token: Option<&str>) -> Command {
+    let program = if cfg!(target_os = "macos") {
+        "open"
+    } else {
+        "xdg-open"
+    };
+    let mut command = Command::new(program);
+    command
+        .arg(uri)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    // Winit uses both variables so the receiving application's backend can pick its protocol.
+    for key in ["DESKTOP_STARTUP_ID", "XDG_ACTIVATION_TOKEN"] {
+        if let Some(token) = token {
+            command.env(key, token);
+        } else {
+            command.env_remove(key);
+        }
+    }
+    command
+}
 
 pub fn icon(variant: Icon) -> io::Result<Arc<egui::IconData>> {
     let mut icon = eframe::icon_data::from_png_bytes(ORIGINAL).map_err(io::Error::other)?;
@@ -164,6 +253,22 @@ pub fn install_desktop(variant: Icon) -> io::Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn browser_launch_forwards_only_fresh_activation_credentials() {
+        let uri = "https://example.test/?q=one&next=two";
+        for token in [Some("teatime_TIME123"), None] {
+            let command = browser_command(uri, token);
+            let command = command.as_std();
+            assert!(command.get_args().eq([uri]));
+            for variable in ["DESKTOP_STARTUP_ID", "XDG_ACTIVATION_TOKEN"] {
+                assert_eq!(
+                    command.get_envs().find(|&(key, _)| key == variable),
+                    Some((variable.as_ref(), token.map(AsRef::as_ref))),
+                );
+            }
+        }
+    }
 
     #[test]
     fn window_icons_decode_with_expected_dimensions_and_colors() {

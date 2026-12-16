@@ -36,3 +36,10 @@ Glass style uses alpha where the window system supports it and requests blur
 from winit for the root viewport. The compositor controls the final effect.
 Wayland controls top-level placement, so restore size and maximization while
 leaving position to the compositor.
+
+On Linux, explicit clicks to open terminal links request a launch activation
+token through eframe. Teatime passes the token to the desktop URL launcher in
+the child process environment so the window manager can focus the browser.
+If the token does not arrive before the deadline, the client opens the URL
+with the default launcher. The desktop and the browser handle the focus
+transfer.

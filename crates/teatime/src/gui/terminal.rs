@@ -1,4 +1,4 @@
-use std::{io, path::PathBuf, process::Stdio, sync::Arc, time::Duration};
+use std::{io, path::PathBuf, sync::Arc, time::Duration};
 
 use eframe::egui::{
     self, Color32, Event, EventFilter, FontId, Key, Modifiers, MouseWheelUnit, PointerButton, Pos2,
@@ -798,7 +798,12 @@ impl Terminal {
             .is_some_and(|s| s.mouse_protocol_mode() != MouseProtocolMode::None)
     }
 
-    pub fn show(&mut self, ui: &mut Ui, region: Rect, style: &Presentation<'_>) -> Response {
+    pub fn show(
+        &mut self,
+        ui: &mut Ui,
+        region: Rect,
+        style: &Presentation<'_>,
+    ) -> (Response, Option<String>) {
         let response = ui.allocate_rect(region, Sense::click_and_drag());
         if style.accept_input
             && (response.clicked()
@@ -853,7 +858,7 @@ impl Terminal {
             {
                 lock_terminal_focus(ui, &response);
             }
-            return response;
+            return (response, None);
         };
 
         let font = FontId::monospace(style.config.terminal.font_size);
@@ -892,51 +897,42 @@ impl Terminal {
         }
         self.scroll.update(&cache, rows.get(), cols.get());
 
-        let hover_link = if self.scroll.top.is_none() && response.hovered() {
-            ui.input(|i| i.pointer.hover_pos()).and_then(|pos| {
-                if !grid.contains(pos) {
-                    return None;
-                }
-                let r = ((pos.y - grid.top()) / cell.y)
-                    .floor()
-                    .clamp(0.0, f32::from(rows.get() - 1)) as u16;
-                let c = ((pos.x - grid.left()) / cell.x)
-                    .floor()
-                    .clamp(0.0, f32::from(cols.get() - 1)) as u16;
-                display
-                    .hyperlinks
-                    .iter()
-                    .find(|link| link.row == r && c >= link.start_col && c < link.end_col)
-                    .cloned()
-            })
+        let pointer = if response.clicked() || response.secondary_clicked() {
+            response.interact_pointer_pos()
+        } else if response.hovered() {
+            ui.input(|i| i.pointer.hover_pos())
         } else {
             None
         };
+        let hover_link = pointer.filter(|&pos| grid.contains(pos)).and_then(|pos| {
+            let row = ((pos.y - grid.top()) / cell.y) as u16;
+            let col = ((pos.x - grid.left()) / cell.x) as u16;
+            if row >= rows.get() || col >= cols.get() {
+                return None;
+            }
+            if self.scroll.top.is_none()
+                && let Some(link) = display
+                    .hyperlinks
+                    .iter()
+                    .find(|link| link.row == row && (link.start_col..link.end_col).contains(&col))
+            {
+                return Some(link.clone());
+            }
+            self.row_source(screen, row)
+                .web_link_at(row, col, cols.get())
+        });
 
         if response.hovered() {
             let ctrl = ui.input(|i| i.modifiers.ctrl || i.modifiers.mac_cmd);
-            if hover_link.is_some() && ctrl {
+            if hover_link
+                .as_ref()
+                .is_some_and(|link| is_web_link(&link.uri))
+                && ctrl
+            {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
             } else {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::Text);
             }
-        }
-
-        if let Some(link) = &hover_link {
-            let ctrl_click =
-                response.clicked() && ui.input(|i| i.modifiers.ctrl || i.modifiers.mac_cmd);
-            if ctrl_click {
-                open_hyperlink(&link.uri);
-            }
-            egui::Tooltip::always_open(
-                ui.ctx().clone(),
-                ui.layer_id(),
-                response.id.with("osc8-link"),
-                egui::PopupAnchor::Pointer,
-            )
-            .show(|ui| {
-                ui.label(format!("Ctrl+Click to open: {}", link.uri));
-            });
         }
 
         if matches!(display.status, Status::Attached) {
@@ -1242,7 +1238,7 @@ impl Terminal {
         {
             lock_terminal_focus(ui, &response);
         }
-        response
+        (response, hover_link.map(|link| link.uri))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1533,6 +1529,107 @@ pub struct Presentation<'a> {
 enum RowSource<'a> {
     Live(&'a Screen, u16),
     Scrollback(Option<&'a RenderedRow>),
+}
+
+impl RowSource<'_> {
+    fn web_link_at(&self, row: u16, col: u16, cols: u16) -> Option<HyperlinkSpan> {
+        let mut text = String::new();
+        let mut cells = Vec::with_capacity(usize::from(cols));
+        for col in 0..cols {
+            let (contents, wide, continuation) = match self {
+                Self::Live(screen, row) => {
+                    let cell = screen.cell(*row, col)?;
+                    (cell.contents(), cell.is_wide(), cell.is_wide_continuation())
+                }
+                Self::Scrollback(row) => {
+                    let Some(cell) = row.as_ref()?.cells.get(usize::from(col)) else {
+                        break;
+                    };
+                    (cell.contents.as_str(), cell.wide, cell.wide_continuation)
+                }
+            };
+            if !continuation {
+                cells.push((text.len(), col, col + if wide { 2 } else { 1 }));
+                text.push_str(if contents.is_empty() { " " } else { contents });
+            }
+        }
+        let &(offset, _, _) = cells
+            .iter()
+            .find(|&&(_, start, end)| (start..end).contains(&col))?;
+        let range = web_link_range_at(&text, offset)?;
+        // A soft wrap through the address can hide part of its destination.
+        if let Self::Live(screen, row) = self
+            && range.end == text.len()
+            && screen.row_wrapped(*row)
+        {
+            return None;
+        }
+        let start = cells.partition_point(|&(offset, _, _)| offset < range.start);
+        let end = cells.partition_point(|&(offset, _, _)| offset < range.end);
+        Some(HyperlinkSpan {
+            row,
+            start_col: cells.get(start)?.1,
+            end_col: cells.get(end.checked_sub(1)?)?.2,
+            uri: text[range].to_owned(),
+        })
+    }
+}
+
+fn web_link_range_at(text: &str, offset: usize) -> Option<std::ops::Range<usize>> {
+    let delimiter = |ch: char| {
+        ch.is_whitespace() || ch.is_control() || matches!(ch, '<' | '>' | '"' | '\'' | '`' | '|')
+    };
+    for (start, _) in text.match_indices("http") {
+        if start > offset {
+            break;
+        }
+        if text[..start].ends_with(|ch| !delimiter(ch) && !matches!(ch, '(' | '[' | '{' | '=')) {
+            continue;
+        }
+        let candidate = &text[start..];
+        let Some(rest) = candidate
+            .strip_prefix("https://")
+            .or_else(|| candidate.strip_prefix("http://"))
+        else {
+            continue;
+        };
+        let mut brackets = [0_usize; 3];
+        let stop = candidate.find(|ch| {
+            let (index, opening) = match ch {
+                '(' => (0, true),
+                '[' => (1, true),
+                '{' => (2, true),
+                ')' => (0, false),
+                ']' => (1, false),
+                '}' => (2, false),
+                _ => return delimiter(ch),
+            };
+            if opening {
+                brackets[index] += 1;
+            } else if brackets[index] == 0 {
+                return true;
+            } else {
+                brackets[index] -= 1;
+            }
+            false
+        });
+        let uri = candidate[..stop.unwrap_or(candidate.len())]
+            .trim_end_matches(['.', ',', ';', ':', '!', '?']);
+        let end = start + uri.len();
+        let authority = uri
+            .get(candidate.len() - rest.len()..)?
+            .split(['/', '?', '#'])
+            .next()?;
+        if (start..end).contains(&offset)
+            && !authority.is_empty()
+            && !authority.starts_with(':')
+            && !uri.contains('\\')
+            && is_web_link(uri)
+        {
+            return Some(start..end);
+        }
+    }
+    None
 }
 
 #[derive(Clone, Copy)]
@@ -1924,22 +2021,8 @@ fn paint_braille_fallback(
     true
 }
 
-fn open_hyperlink(uri: &str) {
-    if !validate_hyperlink_uri(uri) || !(uri.starts_with("https://") || uri.starts_with("http://"))
-    {
-        return;
-    }
-    #[cfg(target_os = "macos")]
-    let program = "open";
-    #[cfg(not(target_os = "macos"))]
-    let program = "xdg-open";
-    let _ = std::process::Command::new(program)
-        .arg("--")
-        .arg(uri)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn();
+pub(super) fn is_web_link(uri: &str) -> bool {
+    (uri.starts_with("https://") || uri.starts_with("http://")) && validate_hyperlink_uri(uri)
 }
 
 async fn drive_scrollback(
@@ -2392,6 +2475,166 @@ fn mouse_bytes(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn detects_web_addresses_at_the_pointer_without_surrounding_punctuation() {
+        let text = "(http://localhost), [docs](https://example.test/a_(b)?q=1#top).";
+        for uri in ["http://localhost", "https://example.test/a_(b)?q=1#top"] {
+            let start = text.find(uri).unwrap();
+            let end = start + uri.len();
+            assert_eq!(web_link_range_at(text, start), Some(start..end));
+            assert_eq!(web_link_range_at(text, end - 1), Some(start..end));
+            assert_eq!(web_link_range_at(text, end), None);
+        }
+        for text in [
+            "http://",
+            "http:///path",
+            "abchttp://localhost",
+            "file:///tmp",
+        ] {
+            assert_eq!(web_link_range_at(text, text.len() - 1), None);
+        }
+        let ipv6 = "https://[::1]:8080/path";
+        assert_eq!(web_link_range_at(ipv6, 8), Some(0..ipv6.len()));
+    }
+
+    #[test]
+    fn maps_web_addresses_to_live_and_scrollback_cells() {
+        let size = Size::new(1, 40).unwrap();
+        let mut parser = vt100::Parser::new(size.rows(), size.cols(), 0);
+        let text = "界 http://localhost/界 ";
+        let history = RenderedRow::from_basic_ansi(text, size.cols().get(), &mut parser);
+        for row in [
+            RowSource::Live(parser.screen(), 0),
+            RowSource::Scrollback(Some(&history)),
+        ] {
+            let cols = size.cols().get();
+            for col in [3, 20, 21] {
+                let link = row.web_link_at(0, col, cols).unwrap();
+                assert_eq!(link.uri, "http://localhost/界");
+                assert_eq!((link.start_col, link.end_col), (3, 22));
+            }
+            assert!(row.web_link_at(0, 2, cols).is_none());
+            assert!(row.web_link_at(0, 22, cols).is_none());
+        }
+    }
+
+    #[test]
+    fn terminal_context_menu_copies_the_right_clicked_address() {
+        use super::super::{Pane, PaneView};
+        use std::collections::BTreeMap;
+
+        let ctx = egui::Context::default();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let session = Session {
+            name: "links".into(),
+            host: None,
+        };
+        let mut terminal = Terminal::spawn(
+            runtime.handle(),
+            &ctx,
+            egui::ViewportId::ROOT,
+            &session,
+            Connection {
+                target: Target::Local(PathBuf::new()),
+                local_state: PathBuf::new(),
+                auto_start: false,
+                scrollback_lines: 0,
+            },
+            Launch::Attach,
+        );
+        let mut projection = Projection::new();
+        projection.parser.process(b"http://localhost");
+        let (_display_tx, display) = watch::channel(Display {
+            status: Status::Attached,
+            generation: 0,
+            screen: Some(Arc::new(projection.parser.screen().clone())),
+            pane_id: None,
+            title: String::new(),
+            hyperlinks: Vec::new(),
+        });
+        terminal.display = display;
+        let mut terminals = BTreeMap::from([(session.clone(), terminal)]);
+        let mut pane = Pane::Terminal(session.clone());
+        let config = Config::default();
+        let padding = f32::from(config.appearance.padding);
+        let region = Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0));
+        let mut view = PaneView {
+            config: &config,
+            theme: config::fallback_theme(true),
+            opacity: 1.0,
+            active: Some(&session),
+            focused: None,
+            context_action: None,
+            open_link: None,
+            terminals: &mut terminals,
+            shortcut_hints: &BTreeMap::new(),
+            chrome: Chrome::new(true),
+            accept_input: true,
+            find_open: false,
+            pane_numbers: &BTreeMap::new(),
+            search: None,
+            search_total_scrollback: None,
+            zoomed: false,
+            is_split: false,
+        };
+        let mut frame = |events| {
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    focused: true,
+                    events,
+                    screen_rect: Some(region),
+                    ..Default::default()
+                },
+                |ui| view.show(ui, &mut pane, region),
+            );
+            output.textures_delta.clear();
+            output
+        };
+        let button_event = |pos, button, pressed| Event::PointerButton {
+            pos,
+            button,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        let menu_label = |output: &egui::FullOutput, label| {
+            output.shapes.iter().find_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) if text.galley.job.text == label => {
+                    Some(text.pos + text.galley.size() * 0.5)
+                }
+                _ => None,
+            })
+        };
+        frame(vec![]);
+        let link = pos2(padding + 15.0, padding + 4.0);
+        frame(vec![
+            Event::PointerMoved(link),
+            button_event(link, PointerButton::Secondary, true),
+        ]);
+        frame(vec![button_event(link, PointerButton::Secondary, false)]);
+        let menu = frame(vec![]);
+        assert!(menu_label(&menu, "Open link").is_some());
+        let copy = menu_label(&menu, "Copy link address").unwrap();
+        frame(vec![
+            Event::PointerMoved(copy),
+            button_event(copy, PointerButton::Primary, true),
+        ]);
+        let output = frame(vec![button_event(copy, PointerButton::Primary, false)]);
+        assert!(output.platform_output.commands.iter().any(|command| {
+            matches!(command, egui::OutputCommand::CopyText(text) if text == "http://localhost")
+        }));
+
+        let blank = pos2(450.0, 50.0);
+        frame(vec![Event::PointerMoved(blank)]);
+        frame(vec![button_event(blank, PointerButton::Secondary, true)]);
+        frame(vec![button_event(blank, PointerButton::Secondary, false)]);
+        let menu = frame(vec![]);
+        assert!(menu_label(&menu, "Copy").is_some());
+        assert!(menu_label(&menu, "Copy link address").is_none());
+    }
 
     #[test]
     fn projection_applies_ordered_screen_changes_and_rejects_gaps() {
@@ -2926,7 +3169,8 @@ fn terminal_views_route_input_and_tint_unfocused_panes() {
                     search: None,
                     search_total_scrollback: None,
                 };
-                ids[i] = terminal.show(&mut child, rect, &style).id;
+                let (response, _) = terminal.show(&mut child, rect, &style);
+                ids[i] = response.id;
             }
         });
         output.textures_delta.clear();
