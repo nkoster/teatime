@@ -103,6 +103,11 @@ regular face still determines the cell grid. When a bold face lacks a glyph
 or is unavailable, the renderer overprints the regular outline at a fixed
 physical-pixel offset. Color glyphs keep their own weight.
 
+A focused block cursor redraws the resolved foreground with the normal cell
+painter and clips that overlay to the same pixel bounds as its fill. It uses
+both columns of a wide glyph, including when the cursor is on its second
+column. A pending wrap displays the cursor at the right margin.
+
 ## Measured benchmark baseline (`cargo bench -p teatimed --bench terminal`)
 
 - Before (128-line `vt100` internal scrollback):

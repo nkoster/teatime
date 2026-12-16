@@ -953,6 +953,22 @@ impl Terminal {
         let total_sb = style.search_total_scrollback.unwrap_or(cache.retained());
         let selection = self.range();
         let scroll_offset = self.scroll.offset();
+        let row_links: &[HyperlinkSpan] = if scroll_offset == 0 {
+            &display.hyperlinks
+        } else {
+            &[]
+        };
+        let row_context = |vrow| RowRenderContext {
+            vrow,
+            global_line: total_sb
+                .saturating_sub(scroll_offset)
+                .saturating_add(u32::from(vrow)),
+            theme,
+            selection,
+            search: style.search,
+            row_links,
+            hover_link: hover_link.as_ref(),
+        };
         let mut text = CellText::new(&font);
 
         for vrow in 0..rows.get() {
@@ -963,32 +979,14 @@ impl Terminal {
             if !row_rect.intersects(region) {
                 continue;
             }
-            let global_line = total_sb
-                .saturating_sub(scroll_offset)
-                .saturating_add(u32::from(vrow));
             let row_source = self.row_source(screen, vrow);
-
-            let row_links: &[HyperlinkSpan] = if scroll_offset == 0 {
-                &display.hyperlinks
-            } else {
-                &[]
-            };
-            let row_ctx = RowRenderContext {
-                vrow,
-                global_line,
-                theme,
-                selection,
-                search: style.search,
-                row_links,
-                hover_link: hover_link.as_ref(),
-            };
             render_row(
                 &painter,
                 grid.min,
                 cell,
                 cols.get(),
                 &row_source,
-                &row_ctx,
+                &row_context(vrow),
                 &mut text,
             );
         }
@@ -996,9 +994,7 @@ impl Terminal {
         if scroll_offset == 0 && matches!(display.status, Status::Attached) && !screen.hide_cursor()
         {
             let (cur_row, cur_col) = screen.cursor_position();
-            let shifted_row = u32::from(cur_row).saturating_add(scroll_offset);
-            if shifted_row < u32::from(rows.get()) {
-                let draw_row = shifted_row as u16;
+            if cur_row < rows.get() {
                 let focused = response.has_focus() && ui.input(|input| input.focused);
                 let visible = !focused
                     || !style.config.terminal.cursor_blink
@@ -1007,7 +1003,7 @@ impl Terminal {
                     ui.ctx().request_repaint_after(Duration::from_millis(240));
                 }
                 if visible {
-                    let rect = cell_span_rect(grid.min, cell, draw_row, cur_col, cur_col + 1);
+                    let rect = cell_span_rect(grid.min, cell, cur_row, cur_col, cur_col + 1);
                     let color = rgb(theme.cursor);
                     match (style.config.terminal.cursor, focused) {
                         (_, false) => {
@@ -1029,30 +1025,15 @@ impl Terminal {
                             );
                         }
                         (config::Cursor::Block, true) => {
-                            painter.rect_filled(rect, 0, color);
-                            if let Some(content) = screen
-                                .cell(cur_row, cur_col)
-                                .filter(|content| content.has_contents())
-                            {
-                                let foreground = rgb(theme.background);
-                                if !paint_cell_graphic(
-                                    &painter,
-                                    rect,
-                                    content.contents(),
-                                    &font,
-                                    foreground,
-                                    false,
-                                    false,
-                                ) {
-                                    painter.text(
-                                        rect.left_center(),
-                                        egui::Align2::LEFT_CENTER,
-                                        content.contents(),
-                                        font,
-                                        foreground,
-                                    );
-                                }
-                            }
+                            render_block_cursor(
+                                &painter,
+                                grid.min,
+                                cell,
+                                screen,
+                                cur_col,
+                                &row_context(cur_row),
+                                &mut text,
+                            );
                         }
                     }
                 }
@@ -1720,6 +1701,14 @@ struct ResolvedCell<'a> {
     wide_continuation: bool,
 }
 
+impl ResolvedCell<'_> {
+    fn has_foreground(&self) -> bool {
+        !self.wide_continuation
+            && !self.contents.is_empty()
+            && (self.contents != " " || self.underline)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct BgRun {
     start_col: u16,
@@ -1956,60 +1945,105 @@ fn render_row(
     // Anchor each cell before egui rounds its text position to physical pixels.
     // A color change must never move the text relative to the column.
     for (col, cell) in (0..cols).zip(cells) {
-        let Some(cell) = cell else {
+        let Some(cell) = cell.filter(ResolvedCell::has_foreground) else {
             continue;
         };
-        if cell.wide_continuation
-            || cell.contents.is_empty()
-            || (cell.contents == " " && !cell.underline)
-        {
-            continue;
-        }
         let end_col = col + if cell.wide { 2 } else { 1 };
         let rect = cell_span_rect(origin, cell_size, ctx.vrow, col, end_col);
-        if !cell.contents.is_ascii() {
-            // Graphics can draw immediately using a different clip rectangle.
-            text.flush_shapes(painter);
-            if paint_cell_graphic(
-                painter,
-                rect,
-                cell.contents,
-                text.font,
-                cell.fg,
-                cell.bold,
-                cell.italic,
-            ) {
-                if cell.underline {
-                    painter.hline(
-                        rect.x_range(),
-                        rect.bottom() - 1.0,
-                        Stroke::new(1.0, cell.fg),
-                    );
-                }
-                continue;
-            }
-        }
-        let layout = text.galley(painter, &cell);
-        let galley = &layout.galley;
-        let top = rect.top() + ((cell_size.y - galley.size().y) / 2.0).max(0.0);
-        let pos = pos2(rect.left(), top);
-        if cell.underline
-            && let Some(row) = galley.rows.first()
-            && let Some(glyph) = row.glyphs.first()
-        {
-            // End underlines at the same pixel boundary as the next cell.
-            let y = top.round_to_pixels(scale) + row.pos.y + glyph.font_rect().bottom();
-            text.shapes.push(Shape::hline(
-                rect.round_to_pixels(scale).x_range(),
-                y,
-                Stroke::new(1.0, cell.fg),
-            ));
-        }
-        if !galley.is_empty() {
-            text.shapes.extend(layout.shapes(pos, cell.fg, scale));
-        }
+        paint_cell_foreground(painter, rect, cell_size.y, scale, &cell, text);
     }
     text.flush_shapes(painter);
+}
+
+fn render_block_cursor(
+    painter: &egui::Painter,
+    origin: Pos2,
+    cell_size: Vec2,
+    screen: &Screen,
+    col: u16,
+    ctx: &RowRenderContext<'_>,
+    text: &mut CellText<'_>,
+) {
+    let cols = screen.size().1.get();
+    // The parser can report the column just past the right margin while waiting to wrap.
+    let mut col = col.min(cols - 1);
+    let source = RowSource::Live(screen, ctx.vrow);
+    let mut cell = resolve_cell(&source, col, ctx);
+    if cell.is_some_and(|cell| cell.wide_continuation)
+        && let Some(previous) = col.checked_sub(1)
+        && let Some(lead) = resolve_cell(&source, previous, ctx).filter(|cell| cell.wide)
+    {
+        col = previous;
+        cell = Some(lead);
+    }
+
+    let width = if cell.is_some_and(|cell| cell.wide) {
+        2
+    } else {
+        1
+    };
+    let rect = cell_span_rect(origin, cell_size, ctx.vrow, col, (col + width).min(cols));
+    let scale = painter.pixels_per_point();
+    let bounds = rect.round_to_pixels(scale);
+    let cursor = painter.with_clip_rect(bounds);
+    cursor.rect_filled(bounds, 0, rgb(ctx.theme.cursor));
+    if let Some(mut cell) = cell.filter(ResolvedCell::has_foreground) {
+        // Keep the original rectangle for layout. Only the overlay's color and clip change.
+        cell.fg = rgb(ctx.theme.background);
+        paint_cell_foreground(&cursor, rect, cell_size.y, scale, &cell, text);
+        text.flush_shapes(&cursor);
+    }
+}
+
+fn paint_cell_foreground(
+    painter: &egui::Painter,
+    rect: Rect,
+    cell_height: f32,
+    scale: f32,
+    cell: &ResolvedCell<'_>,
+    text: &mut CellText<'_>,
+) {
+    if !cell.contents.is_ascii() {
+        // Graphics can draw immediately using a different clip rectangle.
+        text.flush_shapes(painter);
+        if paint_cell_graphic(
+            painter,
+            rect,
+            cell.contents,
+            text.font,
+            cell.fg,
+            cell.bold,
+            cell.italic,
+        ) {
+            if cell.underline {
+                painter.hline(
+                    rect.x_range(),
+                    rect.bottom() - 1.0,
+                    Stroke::new(1.0, cell.fg),
+                );
+            }
+            return;
+        }
+    }
+    let layout = text.galley(painter, cell);
+    let galley = &layout.galley;
+    let top = rect.top() + ((cell_height - galley.size().y) / 2.0).max(0.0);
+    let pos = pos2(rect.left(), top);
+    if cell.underline
+        && let Some(row) = galley.rows.first()
+        && let Some(glyph) = row.glyphs.first()
+    {
+        // End underlines at the same pixel boundary as the next cell.
+        let y = top.round_to_pixels(scale) + row.pos.y + glyph.font_rect().bottom();
+        text.shapes.push(Shape::hline(
+            rect.round_to_pixels(scale).x_range(),
+            y,
+            Stroke::new(1.0, cell.fg),
+        ));
+    }
+    if !galley.is_empty() {
+        text.shapes.extend(layout.shapes(pos, cell.fg, scale));
+    }
 }
 
 fn layout_styled_text(
@@ -3097,6 +3131,102 @@ mod tests {
                     assert_eq!(*ink.get_or_insert(relative_ink), relative_ink);
                     if !native {
                         assert_eq!(((glyph[4].pos.x - x) * scale).round(), 1.0);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn terminal_block_cursor_reuses_styled_glyphs_and_clips_to_their_cells() {
+        use std::num::NonZeroU16;
+
+        let cols = NonZeroU16::new(3).unwrap();
+        let font = FontId::monospace(16.0);
+        let origin = pos2(8.3, 5.5);
+        let cell_size = vec2(9.625, 16.0);
+        let theme = config::fallback_theme(true);
+        let row_ctx = RowRenderContext {
+            vrow: 0,
+            global_line: 0,
+            theme,
+            selection: None,
+            search: None,
+            row_links: &[],
+            hover_link: None,
+        };
+        let fixtures = [
+            (" \x1b[1;3;4mM\x1b[2G", 1, 1..2),
+            (" \x1b[1;3;4m界\x1b[2G", 1, 1..3),
+            (" \x1b[1;3;4m界\x1b[3G", 2, 1..3),
+            (" \x1b[1;3;4m界", 3, 1..3),
+        ];
+        for scale in [1.0, 1.25, 1.5, 2.0] {
+            let ctx = egui::Context::default();
+            ctx.set_pixels_per_point(scale);
+            ctx.set_fonts(super::super::fonts::terminal_definitions(None));
+            for (ansi, col, span) in &fixtures {
+                let mut parser = vt100::Parser::new(NonZeroU16::MIN, cols, 0);
+                parser.process(ansi.as_bytes());
+                let screen = parser.screen();
+                assert_eq!(screen.cursor_position(), (0, *col));
+                let cursor_bounds = cell_span_rect(origin, cell_size, 0, span.start, span.end)
+                    .round_to_pixels(scale);
+                let mut output = ctx.run_ui(Default::default(), |ui| {
+                    let mut text = CellText::new(&font);
+                    render_row(
+                        ui.painter(),
+                        origin,
+                        cell_size,
+                        cols.get(),
+                        &RowSource::Live(screen, 0),
+                        &row_ctx,
+                        &mut text,
+                    );
+                    render_block_cursor(
+                        ui.painter(),
+                        origin,
+                        cell_size,
+                        screen,
+                        *col,
+                        &row_ctx,
+                        &mut text,
+                    );
+                });
+                output.textures_delta.clear();
+                let cursor_fill = output
+                    .shapes
+                    .iter()
+                    .position(|shape| matches!(
+                        shape.shape,
+                        Shape::Rect(ref rect) if rect.fill == rgb(theme.cursor) && rect.rect == cursor_bounds
+                    ))
+                    .expect("block cursor fills its entire span");
+                let normal: Vec<_> = output.shapes[..cursor_fill]
+                    .iter()
+                    .filter(|shape| {
+                        matches!(shape.shape, Shape::Text(_) | Shape::LineSegment { .. })
+                    })
+                    .collect();
+                let cursor = &output.shapes[cursor_fill + 1..];
+                assert!(normal.len() >= 2, "styled glyph and underline");
+                assert_eq!(cursor.len(), normal.len());
+                for (normal, cursor) in normal.into_iter().zip(cursor) {
+                    assert_eq!(cursor.clip_rect, cursor_bounds);
+                    match (&normal.shape, &cursor.shape) {
+                        (Shape::Text(a), Shape::Text(b)) => {
+                            assert_eq!(a.pos, b.pos);
+                            assert!(Arc::ptr_eq(&a.galley, &b.galley));
+                            assert_eq!(b.fallback_color, rgb(theme.background));
+                        }
+                        (
+                            Shape::LineSegment { points: a, .. },
+                            Shape::LineSegment { points: b, stroke },
+                        ) => {
+                            assert_eq!(a, b);
+                            assert_eq!(stroke.color, rgb(theme.background));
+                        }
+                        _ => panic!("cursor changed the foreground shape"),
                     }
                 }
             }
