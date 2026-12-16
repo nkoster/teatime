@@ -2066,7 +2066,10 @@ fn paint_cell_graphic(
                 }
             }
         }
-        _ => return paint_braille_fallback(painter, rect, text, font, color, bold, italic),
+        _ => {
+            return super::box_drawing::paint(painter, rect, text, font.size, color)
+                || paint_braille_fallback(painter, rect, text, font, color, bold, italic);
+        }
     }
     true
 }
@@ -3091,6 +3094,130 @@ mod tests {
                 [23, 47, 36, 61]
             ]
         );
+    }
+
+    #[test]
+    fn terminal_box_drawing_strokes_join_across_cells() {
+        use std::num::NonZeroU16;
+
+        let rows = NonZeroU16::new(5).unwrap();
+        let cols = NonZeroU16::new(5).unwrap();
+        let theme = config::fallback_theme(true);
+        let origin = pos2(7.5, 5.5);
+        let font = FontId::monospace(16.0);
+
+        for (scale, line_height, double) in [
+            (1.0, 1.3, false),
+            (1.25, 1.3, false),
+            (1.25, 1.6, true),
+            (1.5, 1.6, false),
+            (2.0, 1.0, true),
+        ] {
+            let frame = if double {
+                "╔═╦═╗\r\n║ ║ ║\r\n╠═╬═╣\r\n║ ║ ║\r\n╚═╩═╝"
+            } else {
+                "┌─┬─┐\r\n│ │ │\r\n├─┼─┤\r\n│ │ │\r\n└─┴─┘"
+            };
+            let mut parser = vt100::Parser::new(rows, cols, 0);
+            parser.process(frame.as_bytes());
+            let ctx = egui::Context::default();
+            ctx.set_pixels_per_point(scale);
+            let mut cell = Vec2::ZERO;
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                let painter = ui.painter();
+                let width = painter
+                    .layout_no_wrap("M".into(), font.clone(), Color32::WHITE)
+                    .size()
+                    .x;
+                cell = vec2(width, font.size * line_height);
+                let mut text = CellText::new(&font);
+                for vrow in 0..rows.get() {
+                    render_row(
+                        painter,
+                        origin,
+                        cell,
+                        cols.get(),
+                        &RowSource::Live(parser.screen(), vrow),
+                        &RowRenderContext {
+                            vrow,
+                            global_line: u32::from(vrow),
+                            theme,
+                            selection: None,
+                            search: None,
+                            row_links: &[],
+                            hover_link: None,
+                        },
+                        &mut text,
+                    );
+                }
+            });
+            output.textures_delta.clear();
+            let foreground = rgb(theme.foreground);
+            let rectangles: Vec<_> = output
+                .shapes
+                .into_iter()
+                .filter_map(|shape| match shape.shape {
+                    Shape::Rect(rect) if rect.fill == foreground => {
+                        assert_eq!(rect.rect, rect.rect.round_to_pixels(scale));
+                        Some(rect.rect)
+                    }
+                    Shape::Text(text) => {
+                        panic!("box drawing used font glyph {}", text.galley.text())
+                    }
+                    _ => None,
+                })
+                .collect();
+            let center = |row, col| {
+                (cell_span_rect(origin, cell, row, col, col + 1) * scale)
+                    .round()
+                    .center()
+            };
+            let first = center(0, 0);
+            let last = center(4, 4);
+            let stroke_px = (font.size * scale / 16.0).round() as i32;
+            let stroke_start = |center: f32| (center - stroke_px as f32 / 2.0).round() as i32;
+            let filled = |x: i32, y: i32| {
+                let sample = pos2((x as f32 + 0.5) / scale, (y as f32 + 0.5) / scale);
+                rectangles.iter().any(|rect| rect.contains(sample))
+            };
+            let inset = if double { stroke_px + 1 } else { 0 };
+            let tracks: &[i32] = if double { &[-1, stroke_px] } else { &[0] };
+            for col in [0, 2, 4] {
+                let x = stroke_start(center(0, col).x);
+                for y in (first.y.ceil() as i32 + inset)..(last.y.floor() as i32 - inset) {
+                    if double && (y - center(2, col).y as i32).abs() <= inset {
+                        // The inner rails turn at the middle junction.
+                        continue;
+                    }
+                    for track in tracks {
+                        assert!(
+                            filled(x + track, y),
+                            "gap at scale {scale}, column {col}, y {y}"
+                        );
+                    }
+                }
+                if double {
+                    assert!(
+                        !filled(x, center(1, col).y as i32),
+                        "joined double rails at scale {scale}"
+                    );
+                }
+            }
+            for row in [0, 2, 4] {
+                let y = stroke_start(center(row, 0).y);
+                for x in (first.x.ceil() as i32 + inset)..(last.x.floor() as i32 - inset) {
+                    if double && (x - center(row, 2).x as i32).abs() <= inset {
+                        continue;
+                    }
+                    for track in tracks {
+                        assert!(
+                            filled(x, y + track),
+                            "gap at scale {scale}, row {row}, x {x}"
+                        );
+                    }
+                }
+            }
+        }
     }
 
     #[test]

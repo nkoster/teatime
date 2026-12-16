@@ -1,3 +1,4 @@
+mod box_drawing;
 mod instance;
 mod integration;
 mod layout;

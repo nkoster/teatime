@@ -89,6 +89,13 @@ during each paint pass. A text shape per cell adds CPU work for uniform rows.
 egui can batch adjacent shapes that use the same font texture and clip
 rectangle.
 
+Continuous Unicode box drawing uses the same physical cell boundaries as
+backgrounds and block characters. The GUI draws the straight strokes and
+junctions as pixel-aligned rectangles, including mixed weights and double
+lines. Rounded corners use antialiased curves that meet the straight strokes
+at the cell boundary. This keeps frames connected across changes in terminal
+line height, font and display scale.
+
 ## Measured benchmark baseline (`cargo bench -p teatimed --bench terminal`)
 
 - Before (128-line `vt100` internal scrollback):
