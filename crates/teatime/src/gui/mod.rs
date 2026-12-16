@@ -1,4 +1,5 @@
 mod box_drawing;
+mod fonts;
 mod instance;
 mod integration;
 mod layout;
@@ -8,9 +9,8 @@ mod theme;
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs::OpenOptions,
-    io::{self, Read},
-    os::unix::fs::{MetadataExt as _, OpenOptionsExt as _},
+    io,
+    os::unix::fs::MetadataExt as _,
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, MutexGuard, PoisonError,
@@ -40,6 +40,7 @@ use crate::{
     socket_for,
     storage::Paths,
 };
+use fonts::{SystemFonts, read_font};
 use layout::{Axis, Desktop, Geometry, Pane, RESIZE_STEP, Session, Window, new_session};
 use settings::{Settings, dark, selected_theme};
 use terminal::{
@@ -208,6 +209,9 @@ pub fn run(
         options,
         Box::new(move |creation| {
             creation.egui_ctx.set_embed_viewports(false);
+            creation
+                .egui_ctx
+                .set_fonts(fonts::terminal_definitions(None));
             app.apply_style(&creation.egui_ctx);
             if !settings_only {
                 let wake_ctx = creation.egui_ctx.clone();
@@ -420,90 +424,6 @@ fn viewport(
         builder = builder.with_position(position);
     }
     builder
-}
-
-const MAX_FONT_FILE_BYTES: u64 = 16 * 1024 * 1024;
-
-struct SystemFonts {
-    database: fontdb::Database,
-    families: Vec<String>,
-}
-
-impl SystemFonts {
-    fn load() -> Self {
-        let mut database = fontdb::Database::new();
-        database.load_system_fonts();
-        Self::from_database(database)
-    }
-
-    fn from_database(mut database: fontdb::Database) -> Self {
-        let unsupported = database
-            .faces()
-            .filter(|face| {
-                let fontdb::Source::File(path) = &face.source else {
-                    return true;
-                };
-                !face.monospaced
-                    || !path.is_absolute()
-                    || !path
-                        .metadata()
-                        .is_ok_and(|meta| meta.is_file() && meta.len() <= MAX_FONT_FILE_BYTES)
-            })
-            .map(|face| face.id)
-            .collect::<Vec<_>>();
-        for id in unsupported {
-            database.remove_face(id);
-        }
-
-        let mut families = database
-            .faces()
-            .filter_map(|face| face.families.first())
-            .map(|(name, _)| name)
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .cloned()
-            .collect::<Vec<_>>();
-        families.sort_by_cached_key(|family| family.to_lowercase());
-
-        Self { database, families }
-    }
-
-    fn read(&self, family: &str) -> io::Result<egui::FontData> {
-        let id = self.database.query(&fontdb::Query {
-            families: &[fontdb::Family::Name(family)],
-            ..Default::default()
-        });
-        match id.and_then(|id| self.database.face_source(id)) {
-            Some((fontdb::Source::File(path), index)) => read_font(&path, index),
-            _ => Err(io::Error::other(format!(
-                "No supported font found for {family}."
-            ))),
-        }
-    }
-}
-
-fn read_font(path: &Path, index: u32) -> io::Result<egui::FontData> {
-    if !path.is_absolute() {
-        return Err(io::Error::other("enter an absolute font path"));
-    }
-    let file = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NONBLOCK)
-        .open(path)?;
-    if !file.metadata()?.is_file() {
-        return Err(io::Error::other("font must be a regular file"));
-    }
-    let mut bytes = Vec::new();
-    file.take(MAX_FONT_FILE_BYTES + 1).read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > MAX_FONT_FILE_BYTES {
-        return Err(io::Error::other("font file exceeds 16 MiB"));
-    }
-    let font = ttf_parser::Face::parse(&bytes, index)
-        .map_err(|error| io::Error::other(error.to_string()))?;
-    if !font.is_monospaced() {
-        return Err(io::Error::other("choose a monospaced font"));
-    }
-    Ok(egui::FontData::from_blob(Arc::new(bytes), index))
 }
 
 #[derive(PartialEq, Eq)]
@@ -976,7 +896,6 @@ impl App {
             return;
         }
         self.font_choice = choice;
-        let mut fonts = egui::FontDefinitions::default();
         let data = if let Some(path) = self.font_choice.0.as_deref() {
             Some(read_font(path, 0))
         } else {
@@ -986,26 +905,25 @@ impl App {
                     .read(family)
             })
         };
-        if let Some(data) = data {
-            match data {
-                Ok(font) => {
-                    let name = "user-terminal".to_owned();
-                    fonts.font_data.insert(name.clone(), Arc::new(font));
-                    fonts
-                        .families
-                        .entry(egui::FontFamily::Monospace)
-                        .or_default()
-                        .insert(0, name);
-                }
-                Err(error) => {
-                    self.notice = Some((
-                        format!("Using the built-in terminal font. {error}"),
-                        Instant::now(),
-                    ));
-                }
+        let custom = match data {
+            Some(Ok(regular)) => {
+                let bold = fonts::variable_bold(&regular).or_else(|| {
+                    self.fonts
+                        .get_or_insert_with(SystemFonts::load)
+                        .static_bold(&regular)
+                });
+                Some((regular, bold))
             }
-        }
-        ctx.set_fonts(fonts);
+            Some(Err(error)) => {
+                self.notice = Some((
+                    format!("Using the built-in terminal font. {error}"),
+                    Instant::now(),
+                ));
+                None
+            }
+            None => None,
+        };
+        ctx.set_fonts(fonts::terminal_definitions(custom));
     }
 
     fn apply_icon(&mut self, ctx: &egui::Context) {

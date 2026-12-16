@@ -96,6 +96,13 @@ lines. Rounded corners use antialiased curves that meet the straight strokes
 at the cell boundary. This keeps frames connected across changes in terminal
 line height, font and display scale.
 
+Terminal bold uses the bundled [Hack Bold 3.003](https://github.com/source-foundry/Hack/releases/tag/v3.003)
+face with the default font. A configured font uses its variable weight axis
+or a heavier face from the same installed family, style and width. The
+regular face still determines the cell grid. When a bold face lacks a glyph
+or is unavailable, the renderer overprints the regular outline at a fixed
+physical-pixel offset. Color glyphs keep their own weight.
+
 ## Measured benchmark baseline (`cargo bench -p teatimed --bench terminal`)
 
 - Before (128-line `vt100` internal scrollback):

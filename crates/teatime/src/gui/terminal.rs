@@ -1729,7 +1729,8 @@ struct BgRun {
 
 struct CellText<'a> {
     font: &'a FontId,
-    ascii: [Option<Arc<egui::Galley>>; 2 * PRINTABLE_ASCII],
+    bold_font: FontId,
+    ascii: [Option<CellGalley>; 4 * PRINTABLE_ASCII],
     shapes: Vec<Shape>,
 }
 
@@ -1737,28 +1738,58 @@ impl<'a> CellText<'a> {
     fn new(font: &'a FontId) -> Self {
         Self {
             font,
-            ascii: [const { None }; 2 * PRINTABLE_ASCII],
+            bold_font: super::fonts::bold_id(font.size),
+            ascii: [const { None }; 4 * PRINTABLE_ASCII],
             shapes: Vec::new(),
         }
     }
 
-    fn galley(&mut self, painter: &egui::Painter, cell: &ResolvedCell<'_>) -> Arc<egui::Galley> {
+    fn galley(&mut self, painter: &egui::Painter, cell: &ResolvedCell<'_>) -> CellGalley {
+        let layout = || {
+            layout_styled_text(
+                painter,
+                cell.contents,
+                self.font,
+                &self.bold_font,
+                cell.bold,
+                cell.italic,
+            )
+        };
         // Share layouts across cells and foreground colors in this pane's paint pass.
         if let [byte @ b' '..=b'~'] = cell.contents.as_bytes() {
-            let index = 2 * usize::from(*byte - b' ') + usize::from(cell.italic);
-            return self.ascii[index]
-                .get_or_insert_with(|| {
-                    layout_terminal_text(painter, cell.contents, self.font, cell.italic)
-                })
-                .clone();
+            let style = 2 * usize::from(cell.bold) + usize::from(cell.italic);
+            let index = 4 * usize::from(*byte - b' ') + style;
+            return self.ascii[index].get_or_insert_with(layout).clone();
         }
-        layout_terminal_text(painter, cell.contents, self.font, cell.italic)
+        layout()
     }
 
     fn flush_shapes(&mut self, painter: &egui::Painter) {
         if !self.shapes.is_empty() {
             painter.extend(self.shapes.drain(..));
         }
+    }
+}
+
+#[derive(Clone)]
+struct CellGalley {
+    galley: Arc<egui::Galley>,
+    synthetic_bold: bool,
+}
+
+impl CellGalley {
+    fn shapes(self, pos: Pos2, color: Color32, scale: f32) -> impl Iterator<Item = Shape> {
+        let overprint = self.synthetic_bold.then(|| {
+            // egui snaps each shape separately. Start from the snapped origin and
+            // offset by whole physical pixels so the two copies never coincide.
+            let offset = (0.45 * scale).round().max(1.0) / scale;
+            Shape::galley(
+                pos.round_to_pixels(scale) + vec2(offset, 0.0),
+                self.galley.clone(),
+                color,
+            )
+        });
+        std::iter::once(Shape::galley(pos, self.galley, color)).chain(overprint)
     }
 }
 
@@ -1921,6 +1952,7 @@ fn render_row(
         painter.rect_filled(rect, 0, bg.color);
     }
 
+    let scale = painter.pixels_per_point();
     // Anchor each cell before egui rounds its text position to physical pixels.
     // A color change must never move the text relative to the column.
     for (col, cell) in (0..cols).zip(cells) {
@@ -1957,7 +1989,8 @@ fn render_row(
                 continue;
             }
         }
-        let galley = text.galley(painter, &cell);
+        let layout = text.galley(painter, &cell);
+        let galley = &layout.galley;
         let top = rect.top() + ((cell_size.y - galley.size().y) / 2.0).max(0.0);
         let pos = pos2(rect.left(), top);
         if cell.underline
@@ -1965,7 +1998,6 @@ fn render_row(
             && let Some(glyph) = row.glyphs.first()
         {
             // End underlines at the same pixel boundary as the next cell.
-            let scale = painter.pixels_per_point();
             let y = top.round_to_pixels(scale) + row.pos.y + glyph.font_rect().bottom();
             text.shapes.push(Shape::hline(
                 rect.round_to_pixels(scale).x_range(),
@@ -1974,15 +2006,37 @@ fn render_row(
             ));
         }
         if !galley.is_empty() {
-            let bold_galley = cell.bold.then(|| galley.clone());
-            text.shapes.push(Shape::galley(pos, galley, cell.fg));
-            if let Some(galley) = bold_galley {
-                text.shapes
-                    .push(Shape::galley(pos + vec2(0.45, 0.0), galley, cell.fg));
-            }
+            text.shapes.extend(layout.shapes(pos, cell.fg, scale));
         }
     }
     text.flush_shapes(painter);
+}
+
+fn layout_styled_text(
+    painter: &egui::Painter,
+    text: &str,
+    font: &FontId,
+    bold_font: &FontId,
+    bold: bool,
+    italic: bool,
+) -> CellGalley {
+    let native_bold = bold
+        && painter.fonts_mut(|fonts| {
+            fonts.definitions().families.contains_key(&bold_font.family)
+                && fonts.has_glyphs(bold_font, text)
+        });
+    let font = if native_bold { bold_font } else { font };
+    let galley = layout_terminal_text(painter, text, font, italic);
+    let synthetic_bold = bold
+        && !native_bold
+        && !galley
+            .rows
+            .iter()
+            .any(|row| row.glyphs.iter().any(|glyph| glyph.is_color));
+    CellGalley {
+        galley,
+        synthetic_bold,
+    }
 }
 
 fn layout_terminal_text(
@@ -2047,12 +2101,17 @@ fn paint_cell_graphic(
         "\u{e0a0}" | "\u{e0a1}" | "\u{e0a2}" | "\u{e0a3}" => {
             // Powerline icons can inherit a taller line box from the chosen font.
             let rect = rect.round_to_pixels(scale);
-            let mut galley = layout_terminal_text(painter, text, font, italic);
-            if galley.mesh_bounds.height() > rect.height() {
+            let layout_at_size = |font: &FontId| {
+                let bold_font = super::fonts::bold_id(font.size);
+                layout_styled_text(painter, text, font, &bold_font, bold, italic)
+            };
+            let mut layout = layout_at_size(font);
+            if layout.galley.mesh_bounds.height() > rect.height() {
                 let mut fitted = font.clone();
-                fitted.size *= rect.height() / galley.mesh_bounds.height();
-                galley = layout_terminal_text(painter, text, &fitted, italic);
+                fitted.size *= rect.height() / layout.galley.mesh_bounds.height();
+                layout = layout_at_size(&fitted);
             }
+            let galley = &layout.galley;
             if galley.mesh_bounds.is_positive() {
                 let x = rect.left() + (rect.width() - galley.size().x) / 2.0;
                 let y = rect.center().y - galley.mesh_bounds.center().y;
@@ -2060,10 +2119,7 @@ fn paint_cell_graphic(
                     pos2(painter.clip_rect().left(), rect.top()),
                     pos2(painter.clip_rect().right(), rect.bottom()),
                 ));
-                painter.galley(pos2(x, y), galley.clone(), color);
-                if bold {
-                    painter.galley(pos2(x + 0.45, y), galley, color);
-                }
+                painter.extend(layout.shapes(pos2(x, y), color, scale));
             }
         }
         _ => {
@@ -2956,6 +3012,91 @@ mod tests {
                                 rgb(theme.foreground)
                             },
                         );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn terminal_bold_has_consistent_ink_across_columns_at_fractional_scale() {
+        use std::num::NonZeroU16;
+
+        let cols = NonZeroU16::new(9).unwrap();
+        let mut parser = vt100::Parser::new(NonZeroU16::MIN, cols, 0);
+        parser.process(b"M\x1b[1mMMMMMMMM");
+        let font = FontId::monospace(16.0);
+        let origin = pos2(8.0, 8.0);
+        let theme = config::fallback_theme(true);
+
+        for scale in [1.0, 1.25, 1.5, 2.0] {
+            for native in [true, false] {
+                let ctx = egui::Context::default();
+                ctx.set_pixels_per_point(scale);
+                if native {
+                    ctx.set_fonts(super::super::fonts::terminal_definitions(None));
+                }
+                let mut width = 0.0;
+                let mut output = ctx.run_ui(Default::default(), |ui| {
+                    let painter = ui.painter();
+                    width = painter
+                        .layout_no_wrap("M".into(), font.clone(), Color32::WHITE)
+                        .size()
+                        .x;
+                    render_row(
+                        painter,
+                        origin,
+                        vec2(width, font.size * 1.3),
+                        cols.get(),
+                        &RowSource::Live(parser.screen(), 0),
+                        &RowRenderContext {
+                            vrow: 0,
+                            global_line: 0,
+                            theme,
+                            selection: None,
+                            search: None,
+                            row_links: &[],
+                            hover_link: None,
+                        },
+                        &mut CellText::new(&font),
+                    );
+                });
+                output.textures_delta.clear();
+                output
+                    .shapes
+                    .retain(|shape| matches!(shape.shape, Shape::Text(_)));
+                let bold_quads = if native { 1 } else { 2 };
+                assert_eq!(output.shapes.len(), 1 + 8 * bold_quads);
+                for (i, shape) in output.shapes.iter().enumerate() {
+                    let Shape::Text(text) = &shape.shape else {
+                        unreachable!();
+                    };
+                    let expected = if native && i != 0 {
+                        super::super::fonts::bold_id(font.size)
+                    } else {
+                        font.clone()
+                    };
+                    assert_eq!(text.galley.job.sections[0].format.font_id, expected);
+                }
+
+                let vertices: Vec<_> = ctx
+                    .tessellate(output.shapes, scale)
+                    .into_iter()
+                    .flat_map(|primitive| match primitive.primitive {
+                        egui::epaint::Primitive::Mesh(mesh) => mesh.vertices,
+                        _ => unreachable!("only text shapes were tessellated"),
+                    })
+                    .collect();
+                let per_cell = 4 * bold_quads;
+                assert_eq!(vertices.len(), 4 + 8 * per_cell);
+                let mut ink = None;
+                for (i, glyph) in vertices[4..].chunks_exact(per_cell).enumerate() {
+                    let x = glyph[0].pos.x;
+                    let anchor = ((origin.x + (i + 1) as f32 * width) * scale).round();
+                    let relative_ink = (x * scale).round() - anchor;
+                    assert_eq!(*ink.get_or_insert(relative_ink), relative_ink);
+                    if !native {
+                        assert_eq!(((glyph[4].pos.x - x) * scale).round(), 1.0);
                     }
                 }
             }
