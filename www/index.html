@@ -107,7 +107,7 @@
 
           <div class="install-cmd-row">
             <div class="install-cmd-scroll mono" id="hero-cmd-display">
-              <span class="cmd-prompt">$</span><span class="cmd-bin">curl</span> <span class="cmd-flag">-fsSL</span> <span class="cmd-url">https://raw.githubusercontent.com/nkoster/teatime/main/www/install.sh</span> <span class="cmd-op">|</span> <span class="cmd-bin">sh</span>
+              <span class="cmd-prompt">$</span><span class="cmd-bin">curl</span> <span class="cmd-flag">-fsSL</span> <span class="cmd-url">https://teatime.w3b.net/install.sh</span> <span class="cmd-op">|</span> <span class="cmd-bin">sh</span>
             </div>
             <button class="copy-btn" type="button" id="hero-copy-btn" data-copy-target="hero">
               <svg class="icon-copy" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
@@ -342,8 +342,8 @@
                   <button class="inspect-link mono" type="button" data-open-modal="true">View script</button>
                 </div>
                 <div class="snippet-body">
-                  <pre class="mono"><span class="cmd-prompt">$</span>curl -fsSL https://raw.githubusercontent.com/nkoster/teatime/main/www/install.sh | sh</pre>
-                  <button class="icon-copy-btn" type="button" data-copy-text="curl -fsSL https://raw.githubusercontent.com/nkoster/teatime/main/www/install.sh | sh" aria-label="Copy quick installer command">
+                  <pre class="mono"><span class="cmd-prompt">$</span>curl -fsSL https://teatime.w3b.net/install.sh | sh</pre>
+                  <button class="icon-copy-btn" type="button" data-copy-text="curl -fsSL https://teatime.w3b.net/install.sh | sh" aria-label="Copy quick installer command">
                     <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
                   </button>
                 </div>
@@ -351,12 +351,12 @@
 
               <div class="snippet-card">
                 <div class="snippet-head mono">
-                  <span>2. Direct Release Tarball (latest)</span>
+                  <span>2. Direct Release Tarball (v0.1.0)</span>
                   <span id="tarball-arch-badge">linux-x86_64</span>
                 </div>
                 <div class="snippet-body">
-                  <pre class="mono" id="tarball-cmd-pre"><span class="cmd-prompt">$</span>curl -fLO https://github.com/nkoster/teatime/releases/latest/download/teatime-linux-x86_64.tar.gz</pre>
-                  <button class="icon-copy-btn" type="button" id="tarball-copy-btn" data-copy-text="curl -fLO https://github.com/nkoster/teatime/releases/latest/download/teatime-linux-x86_64.tar.gz" aria-label="Copy tarball download command">
+                  <pre class="mono" id="tarball-cmd-pre"><span class="cmd-prompt">$</span>curl -fLO https://github.com/nkoster/teatime/releases/download/v0.1.0/teatime-0.1.0-linux-x86_64.tar.gz</pre>
+                  <button class="icon-copy-btn" type="button" id="tarball-copy-btn" data-copy-text="curl -fLO https://github.com/nkoster/teatime/releases/download/v0.1.0/teatime-0.1.0-linux-x86_64.tar.gz" aria-label="Copy tarball download command">
                     <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
                   </button>
                 </div>
@@ -466,10 +466,10 @@
       <div class="footer-links mono">
         <a href="https://github.com/nkoster/teatime" target="_blank" rel="noopener noreferrer">GitHub</a>
         <a href="https://github.com/nkoster/teatime/releases" target="_blank" rel="noopener noreferrer">Releases</a>
-        <a href="https://github.com/nkoster/teatime/blob/main/docs/architecture.md" target="_blank" rel="noopener noreferrer">Architecture</a>
-        <a href="https://github.com/nkoster/teatime/blob/main/docs/protocol.md" target="_blank" rel="noopener noreferrer">Protocol</a>
-        <a href="https://github.com/nkoster/teatime/blob/main/docs/remote.md" target="_blank" rel="noopener noreferrer">Remote</a>
-        <a href="https://github.com/nkoster/teatime/blob/main/docs/security.md" target="_blank" rel="noopener noreferrer">Security</a>
+        <a href="https://github.com/nkoster/teatime/blob/master/docs/architecture.md" target="_blank" rel="noopener noreferrer">Architecture</a>
+        <a href="https://github.com/nkoster/teatime/blob/master/docs/protocol.md" target="_blank" rel="noopener noreferrer">Protocol</a>
+        <a href="https://github.com/nkoster/teatime/blob/master/docs/remote.md" target="_blank" rel="noopener noreferrer">Remote</a>
+        <a href="https://github.com/nkoster/teatime/blob/master/docs/security.md" target="_blank" rel="noopener noreferrer">Security</a>
         <a href="./install.sh" target="_blank" rel="noopener noreferrer">install.sh</a>
       </div>
     </div>
@@ -479,7 +479,7 @@
   <div class="modal-backdrop" id="script-modal" role="dialog" aria-modal="true" aria-labelledby="modal-title" hidden>
     <div class="modal-panel">
       <div class="modal-header">
-        <h3 class="mono" id="modal-title">www/install.sh — POSIX Linux Installer</h3>
+        <h3 class="mono" id="modal-title">install.sh — POSIX Linux Installer</h3>
         <div style="display: flex; align-items: center; gap: 8px;">
           <a class="mini-pill-btn mono" href="./install.sh" download="install.sh">Download</a>
           <button class="mini-pill-btn mono" type="button" id="close-script-modal">Close (Esc)</button>

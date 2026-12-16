@@ -1,8 +1,17 @@
 (function () {
   "use strict";
 
-  const INSTALL_SCRIPT_URL =
-    "https://raw.githubusercontent.com/nkoster/teatime/main/www/install.sh";
+  const RELEASE_VERSION = "0.1.0";
+  const RELEASE_TAG = `v${RELEASE_VERSION}`;
+  const RELEASE_BASE_URL = `https://github.com/nkoster/teatime/releases/download/${RELEASE_TAG}`;
+  const INSTALL_SCRIPT_URL = "https://teatime.w3b.net/install.sh";
+
+  const THEME_COLORS = {
+    juniper: "#090e0d",
+    obsidian: "#0b0c10",
+    ember: "#120e0d",
+    porcelain: "#f4f5ee",
+  };
 
   const HERO_TABS = {
     curl: {
@@ -11,19 +20,19 @@
       note: "Auto-detects x86_64 or aarch64 · installs teatime & teatimed to ~/.local/bin",
     },
     "tarball-x86": {
-      raw: "curl -fLO https://github.com/nkoster/teatime/releases/latest/download/teatime-linux-x86_64.tar.gz",
-      html: `<span class="cmd-prompt">$</span><span class="cmd-bin">curl</span> <span class="cmd-flag">-fLO</span> <span class="cmd-url">https://github.com/nkoster/teatime/releases/latest/download/teatime-linux-x86_64.tar.gz</span>`,
-      note: "Latest Linux x86_64 release tarball · contains binaries, desktop entry & icon",
+      raw: `curl -fLO ${RELEASE_BASE_URL}/teatime-${RELEASE_VERSION}-linux-x86_64.tar.gz`,
+      html: `<span class="cmd-prompt">$</span><span class="cmd-bin">curl</span> <span class="cmd-flag">-fLO</span> <span class="cmd-url">${RELEASE_BASE_URL}/teatime-${RELEASE_VERSION}-linux-x86_64.tar.gz</span>`,
+      note: `Linux x86_64 release tarball (${RELEASE_TAG}) · contains binaries, desktop entry & icon`,
     },
     "tarball-arm": {
-      raw: "curl -fLO https://github.com/nkoster/teatime/releases/latest/download/teatime-linux-aarch64.tar.gz",
-      html: `<span class="cmd-prompt">$</span><span class="cmd-bin">curl</span> <span class="cmd-flag">-fLO</span> <span class="cmd-url">https://github.com/nkoster/teatime/releases/latest/download/teatime-linux-aarch64.tar.gz</span>`,
-      note: "Latest Linux ARM64 (aarch64) release tarball · Ubuntu 22.04+ / glibc 2.35+",
+      raw: `curl -fLO ${RELEASE_BASE_URL}/teatime-${RELEASE_VERSION}-linux-aarch64.tar.gz`,
+      html: `<span class="cmd-prompt">$</span><span class="cmd-bin">curl</span> <span class="cmd-flag">-fLO</span> <span class="cmd-url">${RELEASE_BASE_URL}/teatime-${RELEASE_VERSION}-linux-aarch64.tar.gz</span>`,
+      note: `Linux ARM64 (aarch64) release tarball (${RELEASE_TAG}) · Ubuntu 22.04+ / glibc 2.35+`,
     },
     deb: {
-      raw: "curl -fLO https://github.com/nkoster/teatime/releases/download/v0.1.0/teatime_0.1.0_amd64.deb && sudo apt install ./teatime_0.1.0_amd64.deb",
-      html: `<span class="cmd-prompt">$</span><span class="cmd-bin">curl</span> <span class="cmd-flag">-fLO</span> <span class="cmd-url">https://github.com/nkoster/teatime/releases/download/v0.1.0/teatime_0.1.0_amd64.deb</span> <span class="cmd-op">&amp;&amp;</span> <span class="cmd-bin">sudo apt install</span> <span class="cmd-url">./teatime_0.1.0_amd64.deb</span>`,
-      note: "Debian & Ubuntu package · automatically resolves Wayland/X11 runtime libraries",
+      raw: `curl -fLO ${RELEASE_BASE_URL}/teatime_${RELEASE_VERSION}_amd64.deb && sudo apt install ./teatime_${RELEASE_VERSION}_amd64.deb`,
+      html: `<span class="cmd-prompt">$</span><span class="cmd-bin">curl</span> <span class="cmd-flag">-fLO</span> <span class="cmd-url">${RELEASE_BASE_URL}/teatime_${RELEASE_VERSION}_amd64.deb</span> <span class="cmd-op">&amp;&amp;</span> <span class="cmd-bin">sudo apt install</span> <span class="cmd-url">./teatime_${RELEASE_VERSION}_amd64.deb</span>`,
+      note: `Debian & Ubuntu package (${RELEASE_TAG}) · automatically resolves Wayland/X11 runtime libraries`,
     },
     source: {
       raw: "git clone https://github.com/nkoster/teatime.git && cd teatime && make release",
@@ -35,16 +44,16 @@
   // Fallback embedded install.sh text in case page is opened directly via file://
   const FALLBACK_INSTALL_SH = `#!/bin/sh
 # Teatime installer for Linux (x86_64 and aarch64)
-# Full source at ./install.sh (https://raw.githubusercontent.com/nkoster/teatime/main/www/install.sh)
+# Full source at ./install.sh (${INSTALL_SCRIPT_URL})
 #
 # 1. Detects Linux architecture (x86_64 or aarch64)
-# 2. Downloads teatime-linux-<arch>.tar.gz from GitHub Releases (nkoster/teatime)
+# 2. Downloads the latest release or pre-release tarball from GitHub Releases (nkoster/teatime)
 # 3. Atomically installs teatime and teatimed into ~/.local/bin (or --prefix)
 # 4. Installs Linux desktop launcher and icon into ~/.local/share (unless --no-desktop)
 # 5. Verifies installation with 'teatime --version'
 #
 # Options:
-#   --version TAG   Install a specific release tag (e.g. v0.1.0)
+#   --version TAG   Install a specific release tag (e.g. ${RELEASE_TAG})
 #   --prefix DIR    Custom install prefix (default: ~/.local)
 #   --no-desktop    Skip desktop launcher & icon
 #   --dry-run       Preview URL and install paths without downloading`;
@@ -116,6 +125,7 @@
   // ---------- Theme Switcher (Juniper / Obsidian / Ember / Porcelain) ----------
   const themeBtns = document.querySelectorAll("[data-set-theme]");
   const themeLabel = document.getElementById("ascii-theme-label");
+  const themeColorMeta = document.querySelector('meta[name="theme-color"]');
 
   function applyTheme(name) {
     document.documentElement.setAttribute("data-theme", name);
@@ -123,6 +133,9 @@
       btn.setAttribute("aria-pressed", String(btn.dataset.setTheme === name));
     });
     if (themeLabel) themeLabel.textContent = `theme: ${name}`;
+    if (themeColorMeta && THEME_COLORS[name]) {
+      themeColorMeta.setAttribute("content", THEME_COLORS[name]);
+    }
     if (logoEngine) logoEngine.setTheme(name);
     try {
       localStorage.setItem("teatime-www-theme", name);
@@ -182,21 +195,29 @@
   const debPre = document.getElementById("deb-cmd-pre");
   const debCopy = document.getElementById("deb-copy-btn");
 
+  function setPreCommand(preEl, cmd) {
+    if (!preEl) return;
+    const prompt = document.createElement("span");
+    prompt.className = "cmd-prompt";
+    prompt.textContent = "$";
+    preEl.replaceChildren(prompt, document.createTextNode(cmd));
+  }
+
   archBtns.forEach((btn) => {
     btn.addEventListener("click", () => {
       const arch = btn.dataset.arch;
       const debArch = arch === "aarch64" ? "arm64" : "amd64";
       archBtns.forEach((b) => b.setAttribute("aria-pressed", String(b === btn)));
 
-      const tarCmd = `curl -fLO https://github.com/nkoster/teatime/releases/latest/download/teatime-linux-${arch}.tar.gz`;
-      const debCmd = `curl -fLO https://github.com/nkoster/teatime/releases/download/v0.1.0/teatime_0.1.0_${debArch}.deb && sudo apt install ./teatime_0.1.0_${debArch}.deb`;
+      const tarCmd = `curl -fLO ${RELEASE_BASE_URL}/teatime-${RELEASE_VERSION}-linux-${arch}.tar.gz`;
+      const debCmd = `curl -fLO ${RELEASE_BASE_URL}/teatime_${RELEASE_VERSION}_${debArch}.deb && sudo apt install ./teatime_${RELEASE_VERSION}_${debArch}.deb`;
 
       if (tarballBadge) tarballBadge.textContent = `linux-${arch}`;
-      if (tarballPre) tarballPre.innerHTML = `<span class="cmd-prompt">$</span>${tarCmd}`;
+      setPreCommand(tarballPre, tarCmd);
       if (tarballCopy) tarballCopy.setAttribute("data-copy-text", tarCmd);
 
       if (debBadge) debBadge.textContent = debArch;
-      if (debPre) debPre.innerHTML = `<span class="cmd-prompt">$</span>${debCmd}`;
+      setPreCommand(debPre, debCmd);
       if (debCopy) debCopy.setAttribute("data-copy-text", debCmd);
     });
   });

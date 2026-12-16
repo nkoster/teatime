@@ -1,12 +1,13 @@
 #!/bin/sh
 # Teatime installer for Linux (x86_64 and aarch64)
 # Usage:
-#   curl -fsSL https://raw.githubusercontent.com/nkoster/teatime/main/www/install.sh | sh
-#   curl -fsSL https://raw.githubusercontent.com/nkoster/teatime/main/www/install.sh | sh -s -- --version v0.1.0
+#   curl -fsSL https://teatime.w3b.net/install.sh | sh
+#   curl -fsSL https://teatime.w3b.net/install.sh | sh -s -- --version v0.1.0
 set -eu
 
 REPO="${TEATIME_REPO:-nkoster/teatime}"
 VERSION="${TEATIME_VERSION:-latest}"
+FALLBACK_VERSION="v0.1.0"
 PREFIX="${TEATIME_PREFIX:-$HOME/.local}"
 INSTALL_DESKTOP=1
 DRY_RUN=0
@@ -103,16 +104,57 @@ case "$RAW_ARCH" in
         ;;
 esac
 
+validate_version() {
+    case "$1" in
+        ""|*[!0-9A-Za-z._-]*)
+            return 1
+            ;;
+    esac
+    return 0
+}
+
+download_file() {
+    url="$1"
+    dest="$2"
+    if [ "$DOWNLOADER" = "curl" ]; then
+        curl -fsSL --retry 3 --retry-delay 1 -o "$dest" "$url"
+    else
+        if wget -qO "$dest" "$url"; then
+            return 0
+        fi
+        rm -f "$dest"
+        return 1
+    fi
+}
+
+fetch_text() {
+    url="$1"
+    if [ "$DOWNLOADER" = "curl" ]; then
+        curl -fsSL -H "Accept: application/vnd.github+json" "$url"
+    else
+        wget -qO- --header="Accept: application/vnd.github+json" "$url"
+    fi
+}
+
+resolve_newest_tag() {
+    api_url="https://api.github.com/repos/${REPO}/releases?per_page=1"
+    tag="$(fetch_text "$api_url" 2>/dev/null \
+        | tr ',' '\n' \
+        | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' \
+        | head -n 1 || true)"
+    if [ -n "$tag" ] && validate_version "${tag#v}"; then
+        printf '%s\n' "$tag"
+        return 0
+    fi
+    return 1
+}
+
 if [ "$VERSION" = "latest" ]; then
     ARCHIVE="teatime-linux-${ARCH}.tar.gz"
     URL="https://github.com/${REPO}/releases/latest/download/${ARCHIVE}"
 else
     CLEAN_VER="${VERSION#v}"
-    case "$CLEAN_VER" in
-        ""|*[!0-9A-Za-z._-]*)
-            die "Invalid version string: $VERSION"
-            ;;
-    esac
+    validate_version "$CLEAN_VER" || die "Invalid version string: $VERSION"
     TAG="v${CLEAN_VER}"
     ARCHIVE="teatime-${CLEAN_VER}-linux-${ARCH}.tar.gz"
     URL="https://github.com/${REPO}/releases/download/${TAG}/${ARCHIVE}"
@@ -123,6 +165,9 @@ DATA_DIR="${XDG_DATA_HOME:-$HOME/.local/share}"
 
 printf '\n  \033[1mTeatime installer\033[0m  (linux/%s)\n\n' "$ARCH"
 log "Source:  $URL"
+if [ "$VERSION" = "latest" ]; then
+    log "Fallback: newest published release / pre-release from ${REPO} (default ${FALLBACK_VERSION})"
+fi
 log "Prefix:  $PREFIX"
 
 if [ "$DRY_RUN" -eq 1 ]; then
@@ -149,11 +194,23 @@ trap cleanup EXIT INT HUP TERM
 
 ARCHIVE_PATH="${TMP_DIR}/${ARCHIVE}"
 log "Downloading ${ARCHIVE}..."
-if [ "$DOWNLOADER" = "curl" ]; then
-    curl -fsSL --retry 3 --retry-delay 1 -o "$ARCHIVE_PATH" "$URL" \
-        || die "Download failed. Check https://github.com/${REPO}/releases for available release assets."
+if [ "$VERSION" = "latest" ]; then
+    if ! download_file "$URL" "$ARCHIVE_PATH" 2>/dev/null; then
+        log "No stable latest archive found; checking newest published release..."
+        RESOLVED_TAG="$(resolve_newest_tag || true)"
+        if [ -z "$RESOLVED_TAG" ]; then
+            RESOLVED_TAG="$FALLBACK_VERSION"
+        fi
+        CLEAN_VER="${RESOLVED_TAG#v}"
+        ARCHIVE="teatime-${CLEAN_VER}-linux-${ARCH}.tar.gz"
+        URL="https://github.com/${REPO}/releases/download/${RESOLVED_TAG}/${ARCHIVE}"
+        ARCHIVE_PATH="${TMP_DIR}/${ARCHIVE}"
+        log "Downloading ${ARCHIVE} (${RESOLVED_TAG})..."
+        download_file "$URL" "$ARCHIVE_PATH" \
+            || die "Download failed. Check https://github.com/${REPO}/releases for available release assets."
+    fi
 else
-    wget -qO "$ARCHIVE_PATH" "$URL" \
+    download_file "$URL" "$ARCHIVE_PATH" \
         || die "Download failed. Check https://github.com/${REPO}/releases for available release assets."
 fi
 
