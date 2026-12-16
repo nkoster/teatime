@@ -32,98 +32,6 @@
     },
   };
 
-  const SCENARIOS = {
-    persist: {
-      status: "teatimed · unix://control.sock",
-      activeSidebar: "dev",
-      leftTitle: "pane 1 · dev · zsh",
-      rightTitle: "pane 2 · teatimed · session inspector",
-      leftHtml: `<span class="t-green">$</span> teatime new dev
-<span class="t-dim">created session</span> <span class="t-mint">dev</span> <span class="t-dim">(pid 4182, pty /dev/pts/4)</span>
-
-<span class="t-green">$</span> teatime attach dev
-<span class="t-amber">~/teatime</span> <span class="t-green">❯</span> cargo test --workspace
-   <span class="t-mint">Compiling</span> teatimed v0.1.0
-     <span class="t-mint">Running</span> integration suite...
-<span class="t-dim">[Press Ctrl-] — detached. Shell keeps running.]</span>
-
-<span class="t-green">$</span> teatime attach dev
-<span class="t-teal">✓ restored live snapshot + 10,000-line scrollback</span>
-<span class="t-green">test result: ok.</span> 42 passed; 0 failed`,
-      rightHtml: `<span class="t-green">$</span> teatime list --json
-{
-  <span class="t-mint">"sessions"</span>: [
-    {
-      <span class="t-mint">"name"</span>: <span class="t-amber">"dev"</span>,
-      <span class="t-mint">"pid"</span>: <span class="t-teal">4182</span>,
-      <span class="t-mint">"windows"</span>: <span class="t-teal">1</span>,
-      <span class="t-mint">"panes"</span>: <span class="t-teal">2</span>,
-      <span class="t-mint">"clients"</span>: <span class="t-teal">1</span>
-    }
-  ]
-}
-<span class="t-green">$</span> teatime pane split dev 1 right
-<span class="t-dim">split pane 1 -&gt; pane 2 (balanced)</span>`,
-    },
-    remote: {
-      status: "tailscale://alice@lab.ts.net · synced",
-      activeSidebar: "tail",
-      leftTitle: "pane 1 · tail-lab/prod · remote zsh",
-      rightTitle: "pane 2 · remote deployment",
-      leftHtml: `<span class="t-green">$</span> teatime remote add tail-lab tailscale://alice@lab.ts.net
-<span class="t-mint">added remote</span> tail-lab
-
-<span class="t-green">$</span> teatime remote test tail-lab
-<span class="t-green">✓</span> Tailscale SSH verified · protocol v1 · daemon alive
-
-<span class="t-green">$</span> teatime attach tail-lab/prod
-<span class="t-amber">alice@lab</span> <span class="t-green">❯</span> journalctl -fu api.service
-<span class="t-dim">[wifi dropped for 14s — reconnecting with jitter...]</span>
-<span class="t-teal">✓ reconnected · fresh snapshot synced seamlessly</span>
-<span class="t-mint">Dec 15 18:42:11</span> api[902]: listening on :8080`,
-      rightHtml: `<span class="t-green">$</span> teatime remote install lab --yes --enable-service
-<span class="t-dim">streaming linux-x86_64 binary over SSH...</span>
-<span class="t-green">✓</span> sha256 verified on remote host
-<span class="t-green">✓</span> atomic install -&gt; ~/.local/bin/teatime
-<span class="t-green">✓</span> systemd user service enabled
-
-<span class="t-green">$</span> teatime server tailscale status
-  node:      <span class="t-mint">lab.example.ts.net</span>
-  ssh:       <span class="t-green">enabled</span>
-  socket:    <span class="t-dim">/run/user/1000/teatime/control.sock</span>`,
-    },
-    config: {
-      status: "init.lua · hot-reload active",
-      activeSidebar: "build",
-      leftTitle: "pane 1 · ~/.config/teatime/init.lua",
-      rightTitle: "pane 2 · migration & agent skills",
-      leftHtml: `<span class="t-dim">-- Hot-reloaded Lua configuration</span>
-<span class="t-violet">local</span> teatime = <span class="t-mint">require</span>(<span class="t-amber">"teatime"</span>)
-
-teatime.<span class="t-teal">appearance</span>({
-  mode = <span class="t-amber">"dark"</span>,
-  dark_theme = <span class="t-amber">"Juniper"</span>,
-  surface = <span class="t-amber">"glass"</span>,
-})
-
-teatime.<span class="t-teal">bind</span>(<span class="t-amber">"prefix + |"</span>, <span class="t-amber">"pane.split"</span>, {
-  direction = <span class="t-amber">"right"</span>,
-})
-teatime.<span class="t-teal">bind</span>(<span class="t-amber">"ctrl+shift+b"</span>, <span class="t-amber">"client.sidebar.toggle"</span>)`,
-      rightHtml: `<span class="t-green">$</span> teatime config migrate ghostty --dry-run
-<span class="t-mint">theme:</span>      Juniper -&gt; imported palette (16 ANSI)
-<span class="t-mint">font:</span>       JetBrains Mono 13pt
-<span class="t-mint">bindings:</span>   14 mapped · 0 conflicts
-
-<span class="t-green">$</span> teatime skill setup
-<span class="t-green">✓</span> installed Codex workflow skills
-<span class="t-dim">  session control · remote setup · config migration</span>
-
-<span class="t-green">$</span> teatime session layout dev --json
-<span class="t-teal">{"session":"dev","windows":1,"panes":2}</span>`,
-    },
-  };
-
   // Fallback embedded install.sh text in case page is opened directly via file://
   const FALLBACK_INSTALL_SH = `#!/bin/sh
 # Teatime installer for Linux (x86_64 and aarch64)
@@ -292,34 +200,6 @@ teatime.<span class="t-teal">bind</span>(<span class="t-amber">"ctrl+shift+b"</s
       if (debCopy) debCopy.setAttribute("data-copy-text", debCmd);
     });
   });
-
-  // ---------- Interactive Terminal Scenarios ----------
-  const scenarioBtns = document.querySelectorAll("[data-scenario]");
-  const mockStatus = document.getElementById("mock-status-text");
-  const leftTitle = document.getElementById("pane-left-title");
-  const rightTitle = document.getElementById("pane-right-title");
-  const leftBody = document.getElementById("pane-left-body");
-  const rightBody = document.getElementById("pane-right-body");
-  const sideItems = document.querySelectorAll("[data-side]");
-
-  function renderScenario(key) {
-    const s = SCENARIOS[key];
-    if (!s) return;
-    scenarioBtns.forEach((b) => b.setAttribute("aria-selected", String(b.dataset.scenario === key)));
-    if (mockStatus) mockStatus.textContent = s.status;
-    if (leftTitle) leftTitle.textContent = s.leftTitle;
-    if (rightTitle) rightTitle.textContent = s.rightTitle;
-    if (leftBody) leftBody.innerHTML = s.leftHtml;
-    if (rightBody) rightBody.innerHTML = s.rightHtml;
-    sideItems.forEach((item) => {
-      item.classList.toggle("active", item.dataset.side === s.activeSidebar);
-    });
-  }
-
-  scenarioBtns.forEach((btn) => {
-    btn.addEventListener("click", () => renderScenario(btn.dataset.scenario));
-  });
-  renderScenario("persist");
 
   // ---------- Inspect install.sh Modal ----------
   const modal = document.getElementById("script-modal");

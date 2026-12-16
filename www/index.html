@@ -23,7 +23,6 @@
       </a>
 
       <nav class="nav-links" aria-label="Primary">
-        <a href="#preview">Preview</a>
         <a href="#features">Features</a>
         <a href="#architecture">Architecture</a>
         <a href="#install">Install</a>
@@ -133,85 +132,6 @@
           <span>Headless Daemon</span>
           <span class="dot-sep" aria-hidden="true"></span>
           <span>Zero Telemetry</span>
-        </div>
-      </div>
-    </section>
-
-    <!-- Interactive Multiplexer Preview -->
-    <section class="section" id="preview">
-      <div class="container">
-        <div class="section-header">
-          <span class="section-kicker mono">Live Workflow</span>
-          <h2 class="section-title">One client for local shells, remote hosts, and split panes.</h2>
-          <p class="section-desc">
-            Switch between scenarios to see how Teatime keeps your sessions alive in <code class="mono">teatimed</code>
-            while you detach, jump over Tailscale SSH, or drive panes from scripts and agents.
-          </p>
-        </div>
-
-        <div class="demo-controls" role="tablist" aria-label="Teatime workflow scenarios">
-          <button class="scenario-btn" type="button" role="tab" aria-selected="true" data-scenario="persist">Persistent Sessions</button>
-          <button class="scenario-btn" type="button" role="tab" aria-selected="false" data-scenario="remote">SSH &amp; Tailscale</button>
-          <button class="scenario-btn" type="button" role="tab" aria-selected="false" data-scenario="config">Lua, Migration &amp; Agents</button>
-        </div>
-
-        <div class="mock-window">
-          <div class="mock-titlebar">
-            <div class="mock-dots" aria-hidden="true"><i></i><i></i><i></i></div>
-            <div class="mock-tabs mono" id="mock-tabs">
-              <span class="mock-tab active">1: dev (2 panes)</span>
-              <span class="mock-tab">2: prod-logs</span>
-              <span class="mock-tab">3: tail-lab</span>
-            </div>
-            <div class="mock-status-pill mono">
-              <span class="live-dot" aria-hidden="true"></span>
-              <span id="mock-status-text">teatimed · unix://control.sock</span>
-            </div>
-          </div>
-
-          <div class="mock-body">
-            <aside class="mock-sidebar mono" aria-label="Session sidebar">
-              <div class="sidebar-group">
-                <div class="sidebar-label">Local</div>
-                <div class="sidebar-item active" data-side="dev">
-                  <span>dev</span>
-                  <span class="sidebar-badge">2 panes</span>
-                </div>
-                <div class="sidebar-item" data-side="build">
-                  <span>build</span>
-                  <span class="sidebar-badge">alive</span>
-                </div>
-              </div>
-              <div class="sidebar-group">
-                <div class="sidebar-label">Remote</div>
-                <div class="sidebar-item" data-side="lab">
-                  <span>ssh://lab</span>
-                  <span class="sidebar-badge amber">ssh</span>
-                </div>
-                <div class="sidebar-item" data-side="tail">
-                  <span>tail-lab</span>
-                  <span class="sidebar-badge">ts-ssh</span>
-                </div>
-              </div>
-            </aside>
-
-            <div class="mock-panes mono">
-              <div class="mock-pane">
-                <div class="pane-header">
-                  <span id="pane-left-title">pane 1 · dev · zsh</span>
-                  <span>80×24 · UTF-8</span>
-                </div>
-                <pre class="pane-code" id="pane-left-body"></pre>
-              </div>
-              <div class="mock-pane">
-                <div class="pane-header">
-                  <span id="pane-right-title">pane 2 · teatimed status</span>
-                  <span>multi-attach: 1/8</span>
-                </div>
-                <pre class="pane-code" id="pane-right-body"></pre>
-              </div>
-            </div>
-          </div>
         </div>
       </div>
     </section>
