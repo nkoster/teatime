@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
+  <rect width="64" height="64" rx="14" fill="#101918"/>
+  <rect x="2" y="2" width="60" height="60" rx="12" stroke="#83C7AA" stroke-opacity="0.28" stroke-width="1.5"/>
+  <!-- Lid knob -->
+  <circle cx="32" cy="14" r="3.6" fill="#060A09" stroke="#83C7AA" stroke-opacity="0.55" stroke-width="1.2"/>
+  <!-- Teapot silhouette -->
+  <path d="M21 22C21 18.5 26 16.5 32 16.5C38 16.5 43 18.5 43 22H44C47.5 24 49.5 27.5 49.8 31.5C52.5 29.5 54.5 25.8 57.5 24.5C59 23.9 60.2 25 59.3 26.4C56.8 30.2 55.2 38.5 48.5 42.2C47.2 46.2 44.5 49.2 41.5 50.5C41.5 52 40 53 37.5 53H26.5C24 53 22.5 52 22.5 50.5C19.5 49.2 16.8 46.2 15.5 42.2C10 42 5.5 37.5 5.5 31.5C5.5 25.8 9.8 21.8 14.8 22.2C16.8 22.4 18.4 23.3 19.6 24.5C20 23.5 20.5 22.7 21 22ZM14.8 26.2C11.8 26.2 9.5 28.4 9.5 31.5C9.5 34.8 11.9 37.6 15.1 38C14.8 34.4 15.6 30.2 17.5 27.4C16.7 26.6 15.8 26.2 14.8 26.2Z" fill="#060A09" stroke="#83C7AA" stroke-opacity="0.55" stroke-width="1.2"/>
+  <!-- Glowing >_ prompt -->
+  <path d="M23.5 31.5L30.5 35.5L23.5 39.5" stroke="#2EF25C" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+  <line x1="33.5" y1="41.5" x2="41.5" y2="41.5" stroke="#2EF25C" stroke-width="3" stroke-linecap="round"/>
+</svg>

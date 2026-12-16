@@ -1,0 +1,583 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="obsidian">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Teatime — Native Rust Terminal Emulator &amp; Persistent Multiplexer</title>
+  <meta name="description" content="It's Terminal o'clock! Teatime is an open-source native Rust terminal emulator and persistent session multiplexer with SSH &amp; Tailscale remote support.">
+  <meta name="theme-color" content="#0b0c10">
+  <link rel="icon" type="image/svg+xml" href="./assets/favicon.svg">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600;700&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="./styles.css">
+</head>
+<body>
+  <!-- Sticky Topbar -->
+  <header class="topbar">
+    <div class="container topbar-inner">
+      <a class="brand" href="#top" aria-label="Teatime home">
+        <span class="brand-mark mono" aria-hidden="true">&gt;<span class="brand-cursor">_</span></span>
+        <span>Teatime</span>
+        <span class="version-tag mono">v0.1.0</span>
+      </a>
+
+      <nav class="nav-links" aria-label="Primary">
+        <a href="#preview">Preview</a>
+        <a href="#features">Features</a>
+        <a href="#architecture">Architecture</a>
+        <a href="#install">Install</a>
+      </nav>
+
+      <div class="nav-actions">
+        <div class="theme-switcher" role="group" aria-label="Switch Teatime theme">
+          <button class="theme-dot" type="button" data-set-theme="juniper" aria-pressed="false" title="Juniper Dark"></button>
+          <button class="theme-dot" type="button" data-set-theme="obsidian" aria-pressed="true" title="Obsidian (Default Dark)"></button>
+          <button class="theme-dot" type="button" data-set-theme="ember" aria-pressed="false" title="Ember Dark"></button>
+          <button class="theme-dot" type="button" data-set-theme="porcelain" aria-pressed="false" title="Porcelain Light"></button>
+        </div>
+        <a class="btn-gh" href="https://github.com/nkoster/teatime" target="_blank" rel="noopener noreferrer">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+            <path d="M12 2C6.48 2 2 6.58 2 12.23c0 4.52 2.87 8.35 6.84 9.7.5.1.68-.22.68-.49 0-.24-.01-.88-.01-1.73-2.78.62-3.37-1.37-3.37-1.37-.45-1.18-1.11-1.5-1.11-1.5-.91-.64.07-.63.07-.63 1 .07 1.53 1.06 1.53 1.06.9 1.57 2.35 1.12 2.92.85.09-.66.35-1.12.63-1.38-2.22-.26-4.56-1.14-4.56-5.08 0-1.12.39-2.04 1.03-2.76-.1-.26-.45-1.3.1-2.71 0 0 .84-.28 2.75 1.05a9.35 9.35 0 0 1 5 0c1.91-1.33 2.75-1.05 2.75-1.05.55 1.41.2 2.45.1 2.71.64.72 1.03 1.64 1.03 2.76 0 3.95-2.34 4.82-4.57 5.07.36.32.68.94.68 1.9 0 1.37-.01 2.48-.01 2.82 0 .27.18.6.69.49A10.22 10.22 0 0 0 22 12.23C22 6.58 17.52 2 12 2Z"/>
+          </svg>
+          <span>GitHub</span>
+        </a>
+      </div>
+    </div>
+  </header>
+
+  <main id="top">
+    <!-- Hero Section -->
+    <section class="hero">
+      <div class="container">
+        <div class="eyebrow mono">
+          <span class="live-dot" aria-hidden="true"></span>
+          <span>Open Source · Built in Rust · MIT License</span>
+        </div>
+
+        <!-- Smooth 60fps Interactive ASCII Art Logo derived from .stuff/teatime-animated.webp -->
+        <div class="ascii-stage">
+          <div class="ascii-canvas-wrap">
+            <canvas
+              id="teatime-ascii-canvas"
+              role="img"
+              aria-label="Animated ASCII art of the Teatime teapot logo with a blinking green terminal prompt and rising steam"
+            ></canvas>
+          </div>
+          <div class="ascii-meta-bar mono">
+            <span class="ascii-meta-left">
+              <span class="t-green">&gt;_</span>
+              <span id="ascii-theme-label">theme: obsidian</span>
+              <span class="ascii-hint">· move cursor or click teapot</span>
+            </span>
+            <span class="ascii-meta-controls">
+              <button class="mini-pill-btn mono" type="button" id="ascii-ripple-btn">Pulse</button>
+              <button class="mini-pill-btn mono" type="button" id="ascii-toggle-btn" aria-pressed="false">Pause</button>
+            </span>
+          </div>
+        </div>
+
+        <h1 class="hero-title">
+          It's <span class="accent-gradient">Terminal</span> o'clock.
+        </h1>
+        <p class="hero-subtitle">
+          A native Rust terminal emulator and persistent multiplexer. Server-owned sessions,
+          split panes, and SSH&nbsp;/&nbsp;Tailscale remotes that survive window closes, restarts, and flaky networks.
+        </p>
+
+        <!-- Copy/Paste Hero Install Widget -->
+        <div class="install-box" aria-label="Install Teatime">
+          <div class="install-box-header">
+            <div class="install-tabs mono" role="tablist" aria-label="Install method">
+              <button class="install-tab" type="button" role="tab" aria-selected="true" data-install-tab="curl">curl (Linux)</button>
+              <button class="install-tab" type="button" role="tab" aria-selected="false" data-install-tab="tarball-x86">tar.gz x86_64</button>
+              <button class="install-tab" type="button" role="tab" aria-selected="false" data-install-tab="tarball-arm">tar.gz ARM64</button>
+              <button class="install-tab" type="button" role="tab" aria-selected="false" data-install-tab="deb">.deb</button>
+              <button class="install-tab" type="button" role="tab" aria-selected="false" data-install-tab="source">Source</button>
+            </div>
+            <button class="inspect-link mono" type="button" id="open-script-modal">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/>
+                <polyline points="14 2 14 8 20 8"/>
+                <line x1="8" y1="13" x2="16" y2="13"/>
+                <line x1="8" y1="17" x2="13" y2="17"/>
+              </svg>
+              <span>Inspect install.sh</span>
+            </button>
+          </div>
+
+          <div class="install-cmd-row">
+            <div class="install-cmd-scroll mono" id="hero-cmd-display">
+              <span class="cmd-prompt">$</span><span class="cmd-bin">curl</span> <span class="cmd-flag">-fsSL</span> <span class="cmd-url">https://raw.githubusercontent.com/nkoster/teatime/main/www/install.sh</span> <span class="cmd-op">|</span> <span class="cmd-bin">sh</span>
+            </div>
+            <button class="copy-btn" type="button" id="hero-copy-btn" data-copy-target="hero">
+              <svg class="icon-copy" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                <rect x="9" y="9" width="13" height="13" rx="2"/>
+                <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/>
+              </svg>
+              <span class="copy-label">Copy</span>
+            </button>
+          </div>
+
+          <div class="install-footnote mono">
+            <span id="hero-cmd-note">Auto-detects x86_64 or aarch64 · installs teatime &amp; teatimed to ~/.local/bin</span>
+            <span>glibc 2.35+ · Wayland &amp; X11</span>
+          </div>
+        </div>
+
+        <div class="hero-badges mono">
+          <span>Your terminal. Anywhere.</span>
+          <span class="dot-sep" aria-hidden="true"></span>
+          <span>No Electron</span>
+          <span class="dot-sep" aria-hidden="true"></span>
+          <span>Headless Daemon</span>
+          <span class="dot-sep" aria-hidden="true"></span>
+          <span>Zero Telemetry</span>
+        </div>
+      </div>
+    </section>
+
+    <!-- Interactive Multiplexer Preview -->
+    <section class="section" id="preview">
+      <div class="container">
+        <div class="section-header">
+          <span class="section-kicker mono">Live Workflow</span>
+          <h2 class="section-title">One client for local shells, remote hosts, and split panes.</h2>
+          <p class="section-desc">
+            Switch between scenarios to see how Teatime keeps your sessions alive in <code class="mono">teatimed</code>
+            while you detach, jump over Tailscale SSH, or drive panes from scripts and agents.
+          </p>
+        </div>
+
+        <div class="demo-controls" role="tablist" aria-label="Teatime workflow scenarios">
+          <button class="scenario-btn" type="button" role="tab" aria-selected="true" data-scenario="persist">Persistent Sessions</button>
+          <button class="scenario-btn" type="button" role="tab" aria-selected="false" data-scenario="remote">SSH &amp; Tailscale</button>
+          <button class="scenario-btn" type="button" role="tab" aria-selected="false" data-scenario="config">Lua, Migration &amp; Agents</button>
+        </div>
+
+        <div class="mock-window">
+          <div class="mock-titlebar">
+            <div class="mock-dots" aria-hidden="true"><i></i><i></i><i></i></div>
+            <div class="mock-tabs mono" id="mock-tabs">
+              <span class="mock-tab active">1: dev (2 panes)</span>
+              <span class="mock-tab">2: prod-logs</span>
+              <span class="mock-tab">3: tail-lab</span>
+            </div>
+            <div class="mock-status-pill mono">
+              <span class="live-dot" aria-hidden="true"></span>
+              <span id="mock-status-text">teatimed · unix://control.sock</span>
+            </div>
+          </div>
+
+          <div class="mock-body">
+            <aside class="mock-sidebar mono" aria-label="Session sidebar">
+              <div class="sidebar-group">
+                <div class="sidebar-label">Local</div>
+                <div class="sidebar-item active" data-side="dev">
+                  <span>dev</span>
+                  <span class="sidebar-badge">2 panes</span>
+                </div>
+                <div class="sidebar-item" data-side="build">
+                  <span>build</span>
+                  <span class="sidebar-badge">alive</span>
+                </div>
+              </div>
+              <div class="sidebar-group">
+                <div class="sidebar-label">Remote</div>
+                <div class="sidebar-item" data-side="lab">
+                  <span>ssh://lab</span>
+                  <span class="sidebar-badge amber">ssh</span>
+                </div>
+                <div class="sidebar-item" data-side="tail">
+                  <span>tail-lab</span>
+                  <span class="sidebar-badge">ts-ssh</span>
+                </div>
+              </div>
+            </aside>
+
+            <div class="mock-panes mono">
+              <div class="mock-pane">
+                <div class="pane-header">
+                  <span id="pane-left-title">pane 1 · dev · zsh</span>
+                  <span>80×24 · UTF-8</span>
+                </div>
+                <pre class="pane-code" id="pane-left-body"></pre>
+              </div>
+              <div class="mock-pane">
+                <div class="pane-header">
+                  <span id="pane-right-title">pane 2 · teatimed status</span>
+                  <span>multi-attach: 1/8</span>
+                </div>
+                <pre class="pane-code" id="pane-right-body"></pre>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Bento Features Grid -->
+    <section class="section" id="features">
+      <div class="container">
+        <div class="section-header">
+          <span class="section-kicker mono">Engineered in Rust</span>
+          <h2 class="section-title">Multiplexing isn't bolted on. It's the foundation.</h2>
+          <p class="section-desc">
+            Every feature respects strict separation between the headless daemon and native presentation client.
+          </p>
+        </div>
+
+        <div class="bento-grid">
+          <article class="bento-card">
+            <div class="bento-icon" aria-hidden="true">
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
+                <rect x="2" y="3" width="20" height="14" rx="2"/>
+                <path d="M8 21h8M12 17v4"/>
+                <path d="m7 9 3 2-3 2M13 13h4"/>
+              </svg>
+            </div>
+            <h3>Server-Owned Persistence</h3>
+            <p>
+              <code class="mono">teatimed</code> owns every PTY, child process group, VT state machine, and up to
+              50,000 lines of scrollback per pane. Close or restart the app—nothing dies.
+            </p>
+            <div class="bento-code mono">teatime new dev &amp;&amp; teatime attach dev</div>
+          </article>
+
+          <article class="bento-card">
+            <div class="bento-icon" aria-hidden="true">
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
+                <rect x="3" y="3" width="18" height="18" rx="2"/>
+                <path d="M9 3v18M15 12h6"/>
+              </svg>
+            </div>
+            <h3>Native GPU Desktop + Headless CLI</h3>
+            <p>
+              Native Wayland &amp; X11 windows with tabs, split panes, collapsible host sidebar, and Classic or Glass
+              appearance—plus a zero-graphics static musl CLI for servers.
+            </p>
+            <div class="bento-code mono">make static-release</div>
+          </article>
+
+          <article class="bento-card">
+            <div class="bento-icon" aria-hidden="true">
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
+                <circle cx="12" cy="12" r="9"/>
+                <path d="M3 12h18M12 3a14 14 0 0 1 0 18M12 3a14 14 0 0 0 0 18"/>
+              </svg>
+            </div>
+            <h3>First-Class SSH &amp; Tailscale</h3>
+            <p>
+              Connect over standard OpenSSH or <code class="mono">tailscale://</code> with zero custom open ports.
+              Dropped connections automatically resync from a fresh server snapshot.
+            </p>
+            <div class="bento-code mono">teatime attach tail-lab/dev</div>
+          </article>
+
+          <article class="bento-card">
+            <div class="bento-icon" aria-hidden="true">
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
+                <path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/>
+                <circle cx="9" cy="7" r="4"/>
+                <path d="M22 21v-2a4 4 0 0 0-3-3.87M16 3.13a4 4 0 0 1 0 7.75"/>
+              </svg>
+            </div>
+            <h3>Multi-Attach &amp; Live Client IPC</h3>
+            <p>
+              Attach up to 8 concurrent clients to a single pane with deterministic resize and per-client backpressure,
+              or dispatch actions to running GUI windows over UID-verified IPC.
+            </p>
+            <div class="bento-code mono">teatime -C gui-1234 action client.sidebar.toggle</div>
+          </article>
+
+          <article class="bento-card">
+            <div class="bento-icon" aria-hidden="true">
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
+                <path d="M12 20h9"/>
+                <path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z"/>
+              </svg>
+            </div>
+            <h3>Lua Config &amp; Instant Migration</h3>
+            <p>
+              Configure keybindings, prefix sequences, and themes in hot-reloaded <code class="mono">init.lua</code>
+              or Settings—or import your existing tmux, Ghostty, or Herd setup with dry-run previews.
+            </p>
+            <div class="bento-code mono">teatime config migrate ghostty --dry-run</div>
+          </article>
+
+          <article class="bento-card">
+            <div class="bento-icon" aria-hidden="true">
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
+                <polyline points="16 18 22 12 16 6"/>
+                <polyline points="8 6 2 12 8 18"/>
+              </svg>
+            </div>
+            <h3>Scriptable &amp; Agent-Ready</h3>
+            <p>
+              Machine-readable <code class="mono">--json</code> commands, bounded pane capture and one-shot input
+              over <code class="mono">AGENT_IO</code>, plus built-in skill installers for Codex and OpenCode.
+            </p>
+            <div class="bento-code mono">teatime skill setup --agent opencode</div>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <!-- Architecture Strip -->
+    <section class="section" id="architecture">
+      <div class="container">
+        <div class="section-header">
+          <span class="section-kicker mono">Clean Separation</span>
+          <h2 class="section-title">Presentation on the client. Truth on the daemon.</h2>
+          <p class="section-desc">
+            Two primary binaries, five focused Rust crates, bounded queues everywhere, and zero graphical libraries inside the server.
+          </p>
+        </div>
+
+        <div class="arch-grid">
+          <div class="arch-node">
+            <span class="arch-tag mono">Clients</span>
+            <h3>teatime (GUI / TTY / CLI)</h3>
+            <ul class="arch-list">
+              <li>Native Wayland &amp; X11 desktop windows</li>
+              <li>Tabs, splits, sidebar &amp; live themes</li>
+              <li>Terminal TTY attach (<code class="mono">Ctrl-]</code> detach)</li>
+              <li>UID-verified <code class="mono">-C</code> client control IPC</li>
+            </ul>
+          </div>
+
+          <div class="arch-arrow mono" aria-hidden="true">&lt;==&gt;</div>
+
+          <div class="arch-node highlight">
+            <span class="arch-tag mono">Versioned Protocol</span>
+            <h3>teatime-protocol</h3>
+            <ul class="arch-list">
+              <li>Checked binary framing &amp; deadlines</li>
+              <li>Unix domain sockets (peer UID verified)</li>
+              <li>OpenSSH &amp; Tailscale SSH relay</li>
+              <li>Snapshots, deltas &amp; slow-client eviction</li>
+            </ul>
+          </div>
+
+          <div class="arch-arrow mono" aria-hidden="true">&lt;==&gt;</div>
+
+          <div class="arch-node">
+            <span class="arch-tag mono">Headless Daemon</span>
+            <h3>teatimed</h3>
+            <ul class="arch-list">
+              <li>One async actor per PTY &amp; VT parser</li>
+              <li>Sessions, windows &amp; split pane trees</li>
+              <li>Bounded scrollback &amp; server search</li>
+              <li>Deterministic process group reaping</li>
+            </ul>
+          </div>
+        </div>
+
+        <div class="limits-bar mono">
+          <div class="limit-stat">
+            <strong>64 panes</strong>
+            <span>Up to 16 sessions &amp; 16 windows/session</span>
+          </div>
+          <div class="limit-stat">
+            <strong>8 clients / pane</strong>
+            <span>Concurrent multi-attach with lag isolation</span>
+          </div>
+          <div class="limit-stat">
+            <strong>50,000 lines</strong>
+            <span>Configurable bounded scrollback per pane</span>
+          </div>
+          <div class="limit-stat">
+            <strong>0 GPU deps</strong>
+            <span>100% headless daemon · static musl builds</span>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Full Install & Quickstart Section -->
+    <section class="section" id="install">
+      <div class="container">
+        <div class="section-header">
+          <span class="section-kicker mono">Get Teatime</span>
+          <h2 class="section-title">Install in one command.</h2>
+          <p class="section-desc">
+            Grab the latest Linux release via <code class="mono">curl</code>, download a tarball or <code class="mono">.deb</code> package directly, or compile locally with stable Rust.
+          </p>
+        </div>
+
+        <div class="install-layout">
+          <div>
+            <div class="arch-toggle-row">
+              <span class="mono" style="font-size: 0.82rem; color: var(--text-secondary);">Target architecture</span>
+              <div class="arch-pill-group mono" role="group" aria-label="Architecture">
+                <button class="arch-pill" type="button" data-arch="x86_64" aria-pressed="true">x86_64 (amd64)</button>
+                <button class="arch-pill" type="button" data-arch="aarch64" aria-pressed="false">aarch64 (arm64)</button>
+              </div>
+            </div>
+
+            <div class="install-cards-stack">
+              <div class="snippet-card">
+                <div class="snippet-head mono">
+                  <span>1. Quick Installer (auto-detects architecture)</span>
+                  <button class="inspect-link mono" type="button" data-open-modal="true">View script</button>
+                </div>
+                <div class="snippet-body">
+                  <pre class="mono"><span class="cmd-prompt">$</span>curl -fsSL https://raw.githubusercontent.com/nkoster/teatime/main/www/install.sh | sh</pre>
+                  <button class="icon-copy-btn" type="button" data-copy-text="curl -fsSL https://raw.githubusercontent.com/nkoster/teatime/main/www/install.sh | sh" aria-label="Copy quick installer command">
+                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
+                  </button>
+                </div>
+              </div>
+
+              <div class="snippet-card">
+                <div class="snippet-head mono">
+                  <span>2. Direct Release Tarball (latest)</span>
+                  <span id="tarball-arch-badge">linux-x86_64</span>
+                </div>
+                <div class="snippet-body">
+                  <pre class="mono" id="tarball-cmd-pre"><span class="cmd-prompt">$</span>curl -fLO https://github.com/nkoster/teatime/releases/latest/download/teatime-linux-x86_64.tar.gz</pre>
+                  <button class="icon-copy-btn" type="button" id="tarball-copy-btn" data-copy-text="curl -fLO https://github.com/nkoster/teatime/releases/latest/download/teatime-linux-x86_64.tar.gz" aria-label="Copy tarball download command">
+                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
+                  </button>
+                </div>
+              </div>
+
+              <div class="snippet-card">
+                <div class="snippet-head mono">
+                  <span>3. Debian / Ubuntu Package (v0.1.0)</span>
+                  <span id="deb-arch-badge">amd64</span>
+                </div>
+                <div class="snippet-body">
+                  <pre class="mono" id="deb-cmd-pre"><span class="cmd-prompt">$</span>curl -fLO https://github.com/nkoster/teatime/releases/download/v0.1.0/teatime_0.1.0_amd64.deb &amp;&amp; sudo apt install ./teatime_0.1.0_amd64.deb</pre>
+                  <button class="icon-copy-btn" type="button" id="deb-copy-btn" data-copy-text="curl -fLO https://github.com/nkoster/teatime/releases/download/v0.1.0/teatime_0.1.0_amd64.deb &amp;&amp; sudo apt install ./teatime_0.1.0_amd64.deb" aria-label="Copy Debian install command">
+                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
+                  </button>
+                </div>
+              </div>
+
+              <div class="snippet-card">
+                <div class="snippet-head mono">
+                  <span>4. Build from Source (Rust stable)</span>
+                  <span>~/.local/bin</span>
+                </div>
+                <div class="snippet-body">
+                  <pre class="mono"><span class="cmd-prompt">$</span>git clone https://github.com/nkoster/teatime.git &amp;&amp; cd teatime &amp;&amp; make release</pre>
+                  <button class="icon-copy-btn" type="button" data-copy-text="git clone https://github.com/nkoster/teatime.git &amp;&amp; cd teatime &amp;&amp; make release" aria-label="Copy build from source command">
+                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <aside class="quickstart-card">
+            <h3>Your first 60 seconds</h3>
+            <p>Launch the native desktop app or drive persistent sessions straight from your shell.</p>
+            <div class="cmd-list">
+              <div class="cmd-item">
+                <div class="cmd-item-text">
+                  <code class="cmd-item-code mono">teatime</code>
+                  <span class="cmd-item-note">Launch GUI &amp; auto-start local daemon</span>
+                </div>
+                <button class="icon-copy-btn" type="button" data-copy-text="teatime" aria-label="Copy teatime command">
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
+                </button>
+              </div>
+              <div class="cmd-item">
+                <div class="cmd-item-text">
+                  <code class="cmd-item-code mono">teatime new dev &amp;&amp; teatime attach dev</code>
+                  <span class="cmd-item-note">Start &amp; attach a persistent session (Ctrl-] to detach)</span>
+                </div>
+                <button class="icon-copy-btn" type="button" data-copy-text="teatime new dev &amp;&amp; teatime attach dev" aria-label="Copy new session command">
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
+                </button>
+              </div>
+              <div class="cmd-item">
+                <div class="cmd-item-text">
+                  <code class="cmd-item-code mono">teatime server install</code>
+                  <span class="cmd-item-note">Enable background user service at login</span>
+                </div>
+                <button class="icon-copy-btn" type="button" data-copy-text="teatime server install" aria-label="Copy server install command">
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
+                </button>
+              </div>
+              <div class="cmd-item">
+                <div class="cmd-item-text">
+                  <code class="cmd-item-code mono">teatime remote add lab alice@host</code>
+                  <span class="cmd-item-note">Register an SSH or tailscale:// remote host</span>
+                </div>
+                <button class="icon-copy-btn" type="button" data-copy-text="teatime remote add lab alice@host" aria-label="Copy remote add command">
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
+                </button>
+              </div>
+              <div class="cmd-item">
+                <div class="cmd-item-text">
+                  <code class="cmd-item-code mono">teatime config bindings</code>
+                  <span class="cmd-item-note">Inspect all keybindings &amp; prefix sequences (Ctrl+B)</span>
+                </div>
+                <button class="icon-copy-btn" type="button" data-copy-text="teatime config bindings" aria-label="Copy config bindings command">
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
+                </button>
+              </div>
+              <div class="cmd-item">
+                <div class="cmd-item-text">
+                  <code class="cmd-item-code mono">teatime config migrate ghostty --dry-run</code>
+                  <span class="cmd-item-note">Preview importing themes &amp; bindings from tmux, Ghostty, or Herd</span>
+                </div>
+                <button class="icon-copy-btn" type="button" data-copy-text="teatime config migrate ghostty --dry-run" aria-label="Copy config migrate command">
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
+                </button>
+              </div>
+            </div>
+          </aside>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- Footer -->
+  <footer class="footer">
+    <div class="container footer-inner">
+      <div class="brand">
+        <span class="brand-mark mono" aria-hidden="true">&gt;_</span>
+        <span>Teatime</span>
+        <span style="font-weight: 400; color: var(--text-muted); font-size: 0.84rem;">· MIT License</span>
+      </div>
+      <div class="footer-links mono">
+        <a href="https://github.com/nkoster/teatime" target="_blank" rel="noopener noreferrer">GitHub</a>
+        <a href="https://github.com/nkoster/teatime/releases" target="_blank" rel="noopener noreferrer">Releases</a>
+        <a href="https://github.com/nkoster/teatime/blob/main/docs/architecture.md" target="_blank" rel="noopener noreferrer">Architecture</a>
+        <a href="https://github.com/nkoster/teatime/blob/main/docs/protocol.md" target="_blank" rel="noopener noreferrer">Protocol</a>
+        <a href="https://github.com/nkoster/teatime/blob/main/docs/remote.md" target="_blank" rel="noopener noreferrer">Remote</a>
+        <a href="https://github.com/nkoster/teatime/blob/main/docs/security.md" target="_blank" rel="noopener noreferrer">Security</a>
+        <a href="./install.sh" target="_blank" rel="noopener noreferrer">install.sh</a>
+      </div>
+    </div>
+  </footer>
+
+  <!-- Modal: Inspect install.sh -->
+  <div class="modal-backdrop" id="script-modal" role="dialog" aria-modal="true" aria-labelledby="modal-title" hidden>
+    <div class="modal-panel">
+      <div class="modal-header">
+        <h3 class="mono" id="modal-title">www/install.sh — POSIX Linux Installer</h3>
+        <div style="display: flex; align-items: center; gap: 8px;">
+          <a class="mini-pill-btn mono" href="./install.sh" download="install.sh">Download</a>
+          <button class="mini-pill-btn mono" type="button" id="close-script-modal">Close (Esc)</button>
+        </div>
+      </div>
+      <pre class="modal-code mono" id="modal-script-body">Loading install.sh…</pre>
+    </div>
+  </div>
+
+  <!-- Copy Feedback Toast -->
+  <div class="toast mono" id="copy-toast" role="status" aria-live="polite">
+    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="#2ef25c" stroke-width="2.5" aria-hidden="true">
+      <polyline points="20 6 9 17 4 12"/>
+    </svg>
+    <span id="copy-toast-text">Copied to clipboard</span>
+  </div>
+
+  <script src="./ascii-logo.js"></script>
+  <script src="./app.js"></script>
+</body>
+</html>
