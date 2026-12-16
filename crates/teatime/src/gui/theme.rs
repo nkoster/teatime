@@ -1,7 +1,12 @@
 use eframe::egui::{
     self, Align, Align2, Color32, CornerRadius, FontId, Frame, Key, Layout, Margin, Order, Rect,
-    Response, RichText, Sense, Stroke, StrokeKind, Ui, Vec2, pos2, vec2,
+    Response, RichText, Sense, Stroke, StrokeKind, Ui, Vec2, epaint::FontColorTransferFunction,
+    pos2, vec2,
 };
+
+use crate::config::Theme;
+
+use super::terminal::rgb;
 
 pub const RADIUS_SM: u8 = 4;
 pub const RADIUS_MD: u8 = 6;
@@ -9,6 +14,19 @@ pub const RADIUS_LG: u8 = 10;
 pub const CHROME_HEIGHT: f32 = 32.0;
 pub const VERTICAL_CHROME_WIDTH: f32 = 160.0;
 pub const SIDEBAR_WIDTH: f32 = 216.0;
+
+pub(super) fn terminal_text_transfer(theme: &Theme) -> FontColorTransferFunction {
+    if relative_luminance(rgb(theme.foreground)) > relative_luminance(rgb(theme.background)) {
+        FontColorTransferFunction::DARK_MODE_DEFAULT
+    } else {
+        FontColorTransferFunction::LIGHT_MODE_DEFAULT
+    }
+}
+
+fn relative_luminance(color: Color32) -> f32 {
+    let linear = egui::Rgba::from(color);
+    0.2126 * linear.r() + 0.7152 * linear.g() + 0.0722 * linear.b()
+}
 
 #[derive(Clone, Copy, Debug)]
 pub struct Chrome {
@@ -77,15 +95,17 @@ impl Chrome {
         }
     }
 
-    pub fn apply(self, ctx: &egui::Context) {
+    pub fn apply(self, ctx: &egui::Context, text_transfer: FontColorTransferFunction) {
         let theme = if self.dark {
             egui::Theme::Dark
         } else {
             egui::Theme::Light
         };
         ctx.set_theme(theme);
-        ctx.set_visuals(self.visuals());
         ctx.style_mut_of(theme, |style| {
+            style.visuals = self.visuals();
+            // egui shares one font atlas between terminal text and the interface.
+            style.visuals.text_options.color_transfer_function = text_transfer;
             style.spacing.item_spacing = vec2(6.0, 6.0);
             style.spacing.button_padding = vec2(8.0, 4.0);
             style.spacing.window_margin = Margin::same(16);
@@ -461,22 +481,57 @@ mod tests {
         max - min
     }
 
-    fn relative_luminance(c: Color32) -> f32 {
-        let lin = |v: u8| {
-            let s = f32::from(v) / 255.0;
-            if s <= 0.03928 {
-                s / 12.92
-            } else {
-                ((s + 0.055) / 1.055).powf(2.4)
-            }
-        };
-        0.2126 * lin(c.r()) + 0.7152 * lin(c.g()) + 0.0722 * lin(c.b())
-    }
-
     fn contrast_ratio(a: Color32, b: Color32) -> f32 {
         let l1 = relative_luminance(a);
         let l2 = relative_luminance(b);
         (l1.max(l2) + 0.05) / (l1.min(l2) + 0.05)
+    }
+
+    #[test]
+    fn terminal_glyph_coverage_follows_terminal_palette_across_chrome_changes() {
+        let ctx = egui::Context::default();
+        ctx.set_pixels_per_point(1.25);
+        let light = crate::config::fallback_theme(false);
+        let mut inverted = light.clone();
+        std::mem::swap(&mut inverted.foreground, &mut inverted.background);
+        let light_transfer = terminal_text_transfer(light);
+        let dark_transfer = terminal_text_transfer(&inverted);
+        assert_eq!(
+            light_transfer,
+            FontColorTransferFunction::LIGHT_MODE_DEFAULT
+        );
+        assert_eq!(dark_transfer, FontColorTransferFunction::DARK_MODE_DEFAULT);
+
+        let coverage = |dark, transfer| {
+            Chrome::new(dark).apply(&ctx, transfer);
+            let mut coverage = Vec::new();
+            let mut output = ctx.run_ui(Default::default(), |ui| {
+                let galley = ui.painter().layout_no_wrap(
+                    "M".into(),
+                    FontId::monospace(16.0),
+                    Color32::WHITE,
+                );
+                let uv = galley.rows[0].glyphs[0].uv_rect;
+                let atlas = ui.fonts(|fonts| fonts.image());
+                for y in usize::from(uv.min[1])..usize::from(uv.max[1]) {
+                    for x in usize::from(uv.min[0])..usize::from(uv.max[0]) {
+                        coverage.push(atlas[(x, y)].a());
+                    }
+                }
+            });
+            output.textures_delta.clear();
+            coverage
+        };
+        let light_on_dark_chrome = coverage(true, light_transfer);
+        let dark_on_dark_chrome = coverage(true, dark_transfer);
+        assert!(
+            light_on_dark_chrome
+                .iter()
+                .zip(&dark_on_dark_chrome)
+                .any(|(light, dark)| dark > light)
+        );
+        assert_eq!(light_on_dark_chrome, coverage(false, light_transfer));
+        assert_eq!(dark_on_dark_chrome, coverage(false, dark_transfer));
     }
 
     #[test]

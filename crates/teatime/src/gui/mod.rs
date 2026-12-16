@@ -178,7 +178,7 @@ pub fn run(
         canvas_sizes: BTreeMap::new(),
         serial: 0,
         chrome: Chrome::new(true),
-        styled_dark: None,
+        styled_appearance: None,
         font_choice: (None, None),
         fonts: None,
         transparency,
@@ -529,7 +529,7 @@ struct App {
     canvas_sizes: BTreeMap<u64, [f32; 2]>,
     serial: u64,
     chrome: Chrome,
-    styled_dark: Option<bool>,
+    styled_appearance: Option<(bool, egui::epaint::FontColorTransferFunction)>,
     font_choice: (Option<PathBuf>, Option<String>),
     fonts: Option<SystemFonts>,
     transparency: bool,
@@ -879,12 +879,17 @@ impl App {
 
     fn apply_style(&mut self, ctx: &egui::Context) {
         let dark = dark(ctx, self.config.appearance.scheme);
-        if self.styled_dark == Some(dark) {
+        let text_transfer = theme::terminal_text_transfer(selected_theme(ctx, &self.config));
+        let appearance = (dark, text_transfer);
+        if self.styled_appearance == Some(appearance) {
             return;
         }
-        self.styled_dark = Some(dark);
+        self.styled_appearance = Some(appearance);
         self.chrome = Chrome::new(dark);
-        self.chrome.apply(ctx);
+        self.chrome.apply(ctx, text_transfer);
+        // egui applies atlas options at the start of the next pass.
+        ctx.request_repaint();
+        self.repaint_terminals(ctx);
     }
 
     fn apply_font(&mut self, ctx: &egui::Context) {
@@ -956,6 +961,7 @@ impl App {
             self.shortcut_hints = build_shortcut_hints(&config);
         }
         self.config = config;
+        self.apply_style(ctx);
         self.repaint_terminals(ctx);
     }
 

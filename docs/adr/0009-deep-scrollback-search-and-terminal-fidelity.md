@@ -108,6 +108,11 @@ painter and clips that overlay to the same pixel bounds as its fill. It uses
 both columns of a wide glyph, including when the cursor is on its second
 column. A pending wrap displays the cursor at the right margin.
 
+The client selects egui's font coverage curve from the brightness ordering of
+the terminal palette's foreground and background. Custom palettes follow
+their actual colours. egui shares the font atlas with the interface, so the
+same curve applies to both when their palettes differ.
+
 ## Measured benchmark baseline (`cargo bench -p teatimed --bench terminal`)
 
 - Before (128-line `vt100` internal scrollback):

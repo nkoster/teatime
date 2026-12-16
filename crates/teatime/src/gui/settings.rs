@@ -1878,7 +1878,10 @@ mod tests {
         effective.terminal.font_file = Some(PathBuf::from("/fonts/mono.ttf"));
         let chrome = Chrome::new(true);
         let ctx = egui::Context::default();
-        chrome.apply(&ctx);
+        chrome.apply(
+            &ctx,
+            super::super::theme::terminal_text_transfer(selected_theme(&ctx, &effective)),
+        );
         let mut config = effective.clone();
         let mut settings = Settings::new(&config);
         settings.page = Page::Typography;
