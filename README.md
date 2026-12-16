@@ -115,8 +115,9 @@ for overrides with binding source locations and live reload. Use
 See the [configuration guide](docs/configuration.md) for the Lua API and import coverage.
 
 Linux x86_64 is the local verification baseline. The platform workflow
-targets Linux, macOS and FreeBSD on x86_64 and aarch64. The ANSI projection
-implements a subset of xterm behavior.
+builds and tests Linux on x86_64 and aarch64 (macOS and FreeBSD are not
+currently validated in CI). The ANSI projection implements a subset of xterm
+behavior.
 
 ## Development
 
