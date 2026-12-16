@@ -26,6 +26,12 @@ working directory.
 Visible terminal panes without keyboard focus use a subtle gray tint, including
 panes in inactive native windows.
 
+Double-click a word or drag with the left mouse button to select terminal text.
+On X11 and Wayland desktops with primary selection support, middle-click a pane
+to paste the primary selection. Other applications can share this selection with
+Teatime. Use Shift with these gestures when a terminal application has enabled
+mouse reporting. **Copy on select** also copies the text to the regular clipboard.
+
 Hover over an HTTP or HTTPS address on a terminal row to underline it.
 Right-click for **Open link** and **Copy link address**, or Ctrl-click to open
 it directly (Command-click also works on macOS). Use Shift-right-click when an

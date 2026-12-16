@@ -1,4 +1,4 @@
-use std::{io, path::PathBuf, sync::Arc, time::Duration};
+use std::{io, ops::Range, path::PathBuf, sync::Arc, time::Duration};
 
 use eframe::egui::{
     self, Color32, Event, EventFilter, FontId, Key, Modifiers, MouseWheelUnit, PointerButton, Pos2,
@@ -807,6 +807,7 @@ impl Terminal {
         let response = ui.allocate_rect(region, Sense::click_and_drag());
         if style.accept_input
             && (response.clicked()
+                || response.middle_clicked()
                 || response.secondary_clicked()
                 || response.drag_started()
                 || (style.active
@@ -1268,39 +1269,52 @@ impl Terminal {
         let tracking = config.terminal.mouse_reporting
             && screen.mouse_protocol_mode() != MouseProtocolMode::None;
         let shift = ui.input(|input| input.modifiers.shift);
-        if (!tracking || shift)
+        if style.accept_input
+            && self.paste.is_none()
+            && (!tracking || shift)
             && let Some(pointer) = response.interact_pointer_pos()
         {
             let point = position(pointer);
-            if response.drag_started() {
+            let primary = PointerButton::Primary;
+            if response.double_clicked() && grid.contains(pointer) {
+                let (row, col) = point;
+                self.selection = self
+                    .row_source(screen, row)
+                    .word_at(col, cols.get())
+                    .map(|(start, end)| ((row, start), (row, end)));
+                self.publish_selection(ui, screen, config.terminal.copy_on_select);
+            } else if response.drag_started_by(primary) {
                 let origin = ui
                     .input(|input| input.pointer.press_origin())
                     .map_or(point, position);
                 self.selection = Some((origin, point));
-            } else if response.dragged() {
+            } else if response.dragged_by(primary) || response.drag_stopped_by(primary) {
                 self.selection = self.selection.map(|(first, _)| (first, point));
-            } else if response.clicked() {
+                if response.drag_stopped_by(primary) {
+                    self.publish_selection(ui, screen, config.terminal.copy_on_select);
+                }
+            } else if response.clicked_by(primary) {
                 self.selection = None;
             }
         }
-        if response.drag_stopped() && config.terminal.copy_on_select && (!tracking || shift) {
-            self.copy(ui, screen);
-        }
-        let focused =
-            style.active && response.has_focus() && self.paste.is_none() && style.accept_input;
+        let mut middle_press = None;
         let mut alt_text = false;
         for event in events {
+            let focused =
+                style.active && response.has_focus() && self.paste.is_none() && style.accept_input;
             match event {
                 Event::PointerButton {
                     pos,
                     button,
                     pressed,
                     modifiers,
-                } if tracking
-                    && !modifiers.shift
-                    && self.scroll.requested.is_none()
-                    && grid.contains(pos) =>
-                {
+                } if grid.contains(pos) => {
+                    if button == PointerButton::Middle {
+                        middle_press = (pressed && (!tracking || modifiers.shift)).then_some(pos);
+                    }
+                    if !tracking || modifiers.shift || self.scroll.requested.is_some() {
+                        continue;
+                    }
                     let code = match button {
                         PointerButton::Primary => 0,
                         PointerButton::Middle => 1,
@@ -1310,6 +1324,14 @@ impl Terminal {
                     if pressed || screen.mouse_protocol_mode() != MouseProtocolMode::Press {
                         self.send(mouse_bytes(screen, code, position(pos), pressed, modifiers));
                     }
+                }
+                Event::MiddleClickPaste { pos, text }
+                    if middle_press.take() == Some(pos)
+                        && response.contains_pointer()
+                        && style.accept_input
+                        && self.paste.is_none() =>
+                {
+                    self.paste_text(screen, text, Vec::new(), config);
                 }
                 Event::PointerMoved(pos)
                     if tracking
@@ -1367,19 +1389,11 @@ impl Terminal {
                     self.send(text.into_bytes());
                 }
                 Event::Paste(text) if focused => {
-                    self.scroll.follow_live();
                     let after = self
                         .clipboard
                         .take()
                         .map_or_else(Vec::new, |request| request.after);
-                    if text.len() > MAX_PASTE {
-                        self.input_notice = Some("Paste exceeds the 64 KiB limit");
-                    } else if config.terminal.confirm_multiline_paste && text.contains(['\n', '\r'])
-                    {
-                        self.paste = Some(Paste { text, after });
-                    } else {
-                        self.finish_paste(screen, Paste { text, after });
-                    }
+                    self.paste_text(screen, text, after, config);
                 }
                 Event::Copy if focused => self.copy(ui, screen),
                 Event::Key {
@@ -1432,6 +1446,17 @@ impl Terminal {
         }
     }
 
+    fn paste_text(&mut self, screen: &Screen, text: String, after: Vec<u8>, config: &Config) {
+        self.scroll.follow_live();
+        if text.len() > MAX_PASTE {
+            self.input_notice = Some("Paste exceeds the 64 KiB limit");
+        } else if config.terminal.confirm_multiline_paste && text.contains(['\n', '\r']) {
+            self.paste = Some(Paste { text, after });
+        } else {
+            self.finish_paste(screen, Paste { text, after });
+        }
+    }
+
     fn finish_paste(&mut self, screen: &Screen, paste: Paste) {
         let mut bytes = paste_bytes(screen, &paste.text);
         bytes.extend(paste.after);
@@ -1480,19 +1505,35 @@ impl Terminal {
     }
 
     fn copy(&self, ui: &Ui, screen: &Screen) {
-        let Some(((r1, c1), (r2, c2))) = self.range() else {
+        if let Some(text) = self.selected_text(screen) {
+            ui.ctx().copy_text(text);
+        }
+    }
+
+    fn publish_selection(&self, ui: &Ui, screen: &Screen, copy_on_select: bool) {
+        let Some(text) = self.selected_text(screen).filter(|text| !text.is_empty()) else {
             return;
         };
-        if self.scroll.top.is_none() {
-            ui.ctx()
-                .copy_text(screen.contents_between(r1, c1, r2, c2 + 1));
-            return;
+        if copy_on_select {
+            ui.ctx().copy_text(text.clone());
         }
-        let cols = screen.size().1.get();
+        ui.ctx()
+            .send_cmd(egui::OutputCommand::TextSelectionSettled(text));
+    }
+
+    fn selected_text(&self, screen: &Screen) -> Option<String> {
+        let ((r1, c1), (r2, c2)) = self.range()?;
+        let (rows, cols) = screen.size();
+        let r2 = r2.min(rows.get() - 1);
+        let c1 = c1.min(cols.get());
+        let end_col = (c2 + 1).min(cols.get());
+        if self.scroll.top.is_none() {
+            return Some(screen.contents_between(r1, c1, r2, end_col));
+        }
         let mut lines = Vec::new();
         for vrow in r1..=r2 {
             let start_col = if vrow == r1 { c1 } else { 0 };
-            let end_col_excl = if vrow == r2 { c2 + 1 } else { cols };
+            let end_col_excl = if vrow == r2 { end_col } else { cols.get() };
             lines.push(match self.row_source(screen, vrow) {
                 RowSource::Scrollback(row) => row.map_or_else(String::new, |row| {
                     row.plain_text_range(start_col, end_col_excl)
@@ -1502,7 +1543,7 @@ impl Terminal {
                 }
             });
         }
-        ui.ctx().copy_text(lines.join("\n"));
+        Some(lines.join("\n"))
     }
 }
 
@@ -1532,26 +1573,58 @@ enum RowSource<'a> {
 }
 
 impl RowSource<'_> {
-    fn web_link_at(&self, row: u16, col: u16, cols: u16) -> Option<HyperlinkSpan> {
-        let mut text = String::new();
-        let mut cells = Vec::with_capacity(usize::from(cols));
-        for col in 0..cols {
+    fn text_cells(&self, columns: Range<u16>) -> impl DoubleEndedIterator<Item = (u16, &str, u16)> {
+        columns.filter_map(|col| {
             let (contents, wide, continuation) = match self {
                 Self::Live(screen, row) => {
                     let cell = screen.cell(*row, col)?;
                     (cell.contents(), cell.is_wide(), cell.is_wide_continuation())
                 }
                 Self::Scrollback(row) => {
-                    let Some(cell) = row.as_ref()?.cells.get(usize::from(col)) else {
-                        break;
-                    };
+                    let cell = row.as_ref()?.cells.get(usize::from(col))?;
                     (cell.contents.as_str(), cell.wide, cell.wide_continuation)
                 }
             };
-            if !continuation {
-                cells.push((text.len(), col, col + if wide { 2 } else { 1 }));
-                text.push_str(if contents.is_empty() { " " } else { contents });
-            }
+            (!continuation).then_some((col, contents, if wide { 2 } else { 1 }))
+        })
+    }
+
+    fn word_at(&self, col: u16, cols: u16) -> Option<(u16, u16)> {
+        let is_word = |text: &str| {
+            text.starts_with(|ch: char| {
+                ch.is_alphanumeric() || matches!(ch, '_' | '-' | '.' | '/' | '~')
+            })
+        };
+        let (start, text, width) = self
+            .text_cells(0..cols)
+            .find(|&(start, _, width)| (start..start + width).contains(&col))?;
+        if text.chars().all(char::is_whitespace) {
+            return None;
+        }
+        let end = (start + width).min(cols);
+        if !is_word(text) {
+            return Some((start, end - 1));
+        }
+        let first = self
+            .text_cells(0..start)
+            .rev()
+            .take_while(|&(_, text, _)| is_word(text))
+            .last()
+            .map_or(start, |(col, _, _)| col);
+        let last = self
+            .text_cells(end..cols)
+            .take_while(|&(_, text, _)| is_word(text))
+            .last()
+            .map_or(end, |(col, _, width)| (col + width).min(cols));
+        Some((first, last - 1))
+    }
+
+    fn web_link_at(&self, row: u16, col: u16, cols: u16) -> Option<HyperlinkSpan> {
+        let mut text = String::new();
+        let mut cells = Vec::with_capacity(usize::from(cols));
+        for (col, contents, width) in self.text_cells(0..cols) {
+            cells.push((text.len(), col, col + width));
+            text.push_str(if contents.is_empty() { " " } else { contents });
         }
         let &(offset, _, _) = cells
             .iter()
@@ -2706,6 +2779,30 @@ mod tests {
             paste_bytes(parser.screen(), "a\x1b\nb"),
             b"\x1b[200~a\nb\x1b[201~"
         );
+    }
+
+    #[test]
+    fn word_selection_uses_cell_boundaries_in_live_rows_and_scrollback() {
+        let text = "(~/cafe\u{301}-界.txt) x";
+        let cols = Size::DEFAULT.cols().get();
+        let mut parser = vt100::Parser::new(Size::DEFAULT.rows(), Size::DEFAULT.cols(), 0);
+        parser.process(text.as_bytes());
+        let mut scrollback_parser =
+            vt100::Parser::new(Size::DEFAULT.rows(), Size::DEFAULT.cols(), 0);
+        let scrollback = RenderedRow::from_basic_ansi(text, cols, &mut scrollback_parser);
+        for source in [
+            RowSource::Live(parser.screen(), 0),
+            RowSource::Scrollback(Some(&scrollback)),
+        ] {
+            assert_eq!(source.word_at(0, cols), Some((0, 0)));
+            // Both columns of 界 belong to the same word as the rest of the path.
+            for col in 1..=13 {
+                assert_eq!(source.word_at(col, cols), Some((1, 13)), "column {col}");
+            }
+            assert_eq!(source.word_at(15, cols), None);
+            assert_eq!(source.word_at(16, cols), Some((16, 16)));
+            assert_eq!(source.word_at(17, cols), None);
+        }
     }
 
     #[test]

@@ -3750,7 +3750,10 @@ impl PaneView<'_> {
                         self.config.terminal.mouse_reporting && terminal.mouse_tracking_active();
                     let shift = ui.input(|i| i.modifiers.shift);
                     let (response, link) = terminal.show(&mut child, region, &style);
-                    if response.clicked() || response.secondary_clicked() || response.drag_started()
+                    if response.clicked()
+                        || response.middle_clicked()
+                        || response.secondary_clicked()
+                        || response.drag_started()
                     {
                         self.focused = Some(session.clone());
                     }
