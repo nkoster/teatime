@@ -3,8 +3,8 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Teatime — Native Rust Terminal Emulator &amp; Persistent Multiplexer</title>
-  <meta name="description" content="It's Terminal o'clock! Teatime is an open-source native Rust terminal emulator and persistent session multiplexer with SSH &amp; Tailscale remote support.">
+  <title>Teatime — Terminal Emulator &amp; Multiplexer</title>
+  <meta name="description" content="It's Terminal o'clock! Teatime is an open-source terminal emulator with built-in session multiplexing, written in Rust, with SSH &amp; Tailscale remote support.">
   <meta name="theme-color" content="#0b0c10">
   <link rel="icon" type="image/svg+xml" href="./assets/favicon.svg">
   <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -51,7 +51,7 @@
       <div class="container">
         <div class="eyebrow mono">
           <span class="live-dot" aria-hidden="true"></span>
-          <span>Open Source · Built in Rust · MIT License</span>
+          <span>Terminal Emulator &amp; Multiplexer · Written in Rust · MIT License</span>
         </div>
 
         <!-- Smooth 60fps Interactive ASCII Art Logo derived from .stuff/teatime-animated.webp -->
@@ -80,8 +80,9 @@
           It's <span class="accent-gradient">Terminal</span> o'clock.
         </h1>
         <p class="hero-subtitle">
-          A native Rust terminal emulator and persistent multiplexer. Server-owned sessions,
-          split panes, and SSH&nbsp;/&nbsp;Tailscale remotes that survive window closes, restarts, and flaky networks.
+          A terminal emulator with built-in multiplexing. Persistent sessions,
+          split panes, and SSH&nbsp;/&nbsp;Tailscale remotes that keep running when you detach,
+          close the window, or lose connection.
         </p>
 
         <!-- Copy/Paste Hero Install Widget -->
@@ -140,7 +141,7 @@
     <section class="section" id="features">
       <div class="container">
         <div class="section-header">
-          <span class="section-kicker mono">Engineered in Rust</span>
+          <span class="section-kicker mono">Terminal + Multiplexer</span>
           <h2 class="section-title">Multiplexing isn't bolted on. It's the foundation.</h2>
           <p class="section-desc">
             Every feature respects strict separation between the headless daemon and native presentation client.
