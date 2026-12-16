@@ -77,6 +77,18 @@ would make `Screen::clone()` inside `Terminal::advance` clone 10,000 rows
      row-run batching addresses the dominant GUI rendering bottleneck without
      complicating the TTY client path.
 
+## Follow-up on text placement
+
+The GUI anchors each glyph or cell cluster to its terminal column. Batching text
+by foreground color made egui round positions relative to each run, so a moving
+color boundary could shift glyphs even when their columns stayed fixed.
+
+The renderer batches adjacent backgrounds and submits text shapes together.
+It reuses the same color-independent layout for repeated ASCII cells in a pane
+during each paint pass. A text shape per cell adds CPU work for uniform rows.
+egui can batch adjacent shapes that use the same font texture and clip
+rectangle.
+
 ## Measured benchmark baseline (`cargo bench -p teatimed --bench terminal`)
 
 - Before (128-line `vt100` internal scrollback):

@@ -2,7 +2,8 @@ use std::{io, ops::Range, path::PathBuf, sync::Arc, time::Duration};
 
 use eframe::egui::{
     self, Color32, Event, EventFilter, FontId, Key, Modifiers, MouseWheelUnit, PointerButton, Pos2,
-    Rect, Response, Sense, Stroke, Ui, Vec2, emath::GuiRounding as _, pos2, text::LayoutJob, vec2,
+    Rect, Response, Sense, Shape, Stroke, Ui, Vec2, emath::GuiRounding as _, pos2, text::LayoutJob,
+    vec2,
 };
 use teatime_protocol::{
     ANSI_DISPLAY, ErrorCode, HISTORY, HyperlinkSpan, MAX_COLS, MAX_HISTORY, MAX_INPUT, MAX_ROWS,
@@ -32,6 +33,7 @@ use crate::{
 
 const INPUT_QUEUE: usize = 32;
 const MAX_PASTE: usize = 64 * 1024;
+const PRINTABLE_ASCII: usize = (b'~' - b' ' + 1) as usize;
 const SCROLL_WHEEL_LINES: f32 = 3.0;
 const INACTIVE_PANE_TINT: Color32 = Color32::from_rgba_unmultiplied_const(128, 128, 128, 40);
 const TERMINAL_FOCUS_FILTER: EventFilter = EventFilter {
@@ -951,6 +953,7 @@ impl Terminal {
         let total_sb = style.search_total_scrollback.unwrap_or(cache.retained());
         let selection = self.range();
         let scroll_offset = self.scroll.offset();
+        let mut text = CellText::new(&font);
 
         for vrow in 0..rows.get() {
             let row_rect = Rect::from_min_size(
@@ -979,14 +982,14 @@ impl Terminal {
                 row_links,
                 hover_link: hover_link.as_ref(),
             };
-            render_row_batched(
+            render_row(
                 &painter,
                 grid.min,
                 cell,
                 cols.get(),
                 &row_source,
                 &row_ctx,
-                &font,
+                &mut text,
             );
         }
 
@@ -1724,14 +1727,39 @@ struct BgRun {
     color: Color32,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct TextRun {
-    start_col: u16,
-    text: String,
-    fg: Color32,
-    bold: bool,
-    italic: bool,
-    underline: bool,
+struct CellText<'a> {
+    font: &'a FontId,
+    ascii: [Option<Arc<egui::Galley>>; 2 * PRINTABLE_ASCII],
+    shapes: Vec<Shape>,
+}
+
+impl<'a> CellText<'a> {
+    fn new(font: &'a FontId) -> Self {
+        Self {
+            font,
+            ascii: [const { None }; 2 * PRINTABLE_ASCII],
+            shapes: Vec::new(),
+        }
+    }
+
+    fn galley(&mut self, painter: &egui::Painter, cell: &ResolvedCell<'_>) -> Arc<egui::Galley> {
+        // Share layouts across cells and foreground colors in this pane's paint pass.
+        if let [byte @ b' '..=b'~'] = cell.contents.as_bytes() {
+            let index = 2 * usize::from(*byte - b' ') + usize::from(cell.italic);
+            return self.ascii[index]
+                .get_or_insert_with(|| {
+                    layout_terminal_text(painter, cell.contents, self.font, cell.italic)
+                })
+                .clone();
+        }
+        layout_terminal_text(painter, cell.contents, self.font, cell.italic)
+    }
+
+    fn flush_shapes(&mut self, painter: &egui::Painter) {
+        if !self.shapes.is_empty() {
+            painter.extend(self.shapes.drain(..));
+        }
+    }
 }
 
 struct RowRenderContext<'a> {
@@ -1846,9 +1874,8 @@ fn resolve_cell<'a>(
     })
 }
 
-fn build_row_runs<'a>(cells: &[Option<ResolvedCell<'a>>]) -> (Vec<BgRun>, Vec<TextRun>) {
+fn build_background_runs(cells: &[Option<ResolvedCell<'_>>]) -> Vec<BgRun> {
     let mut bg_runs: Vec<BgRun> = Vec::new();
-    let mut text_runs: Vec<TextRun> = Vec::new();
 
     for (idx, cell) in cells.iter().enumerate() {
         let col = idx as u16;
@@ -1873,122 +1900,108 @@ fn build_row_runs<'a>(cells: &[Option<ResolvedCell<'a>>]) -> (Vec<BgRun>, Vec<Te
                 });
             }
         }
-
-        if cell.contents.is_empty() {
-            continue;
-        }
-
-        let is_simple_ascii = !cell.wide
-            && cell.contents.len() == 1
-            && cell.contents.as_bytes()[0].is_ascii_graphic()
-            || (!cell.wide && cell.contents == " ");
-        if is_simple_ascii {
-            if let Some(last) = text_runs.last_mut()
-                && last.fg == cell.fg
-                && last.bold == cell.bold
-                && last.italic == cell.italic
-                && last.underline == cell.underline
-                && last.text.is_ascii()
-                && last.start_col.saturating_add(last.text.len() as u16) == col
-            {
-                last.text.push_str(cell.contents);
-                continue;
-            }
-            text_runs.push(TextRun {
-                start_col: col,
-                text: cell.contents.to_owned(),
-                fg: cell.fg,
-                bold: cell.bold,
-                italic: cell.italic,
-                underline: cell.underline,
-            });
-        } else {
-            // Position wide / non-ASCII / combining characters individually so
-            // font fallback or grapheme widths never shift subsequent columns.
-            text_runs.push(TextRun {
-                start_col: col,
-                text: cell.contents.to_owned(),
-                fg: cell.fg,
-                bold: cell.bold,
-                italic: cell.italic,
-                underline: cell.underline,
-            });
-        }
     }
-    (bg_runs, text_runs)
+    bg_runs
 }
 
-fn render_row_batched(
+fn render_row(
     painter: &egui::Painter,
     origin: Pos2,
-    cell: Vec2,
+    cell_size: Vec2,
     cols: u16,
     source: &RowSource<'_>,
     ctx: &RowRenderContext<'_>,
-    font: &FontId,
+    text: &mut CellText<'_>,
 ) {
-    let mut resolved = Vec::with_capacity(usize::from(cols));
-    for col in 0..cols {
-        resolved.push(resolve_cell(source, col, ctx));
-    }
-    let (bg_runs, text_runs) = build_row_runs(&resolved);
-    for bg in bg_runs {
-        let rect = cell_span_rect(origin, cell, ctx.vrow, bg.start_col, bg.end_col);
+    let cells: Vec<_> = (0..cols)
+        .map(|col| resolve_cell(source, col, ctx))
+        .collect();
+    for bg in build_background_runs(&cells) {
+        let rect = cell_span_rect(origin, cell_size, ctx.vrow, bg.start_col, bg.end_col);
         painter.rect_filled(rect, 0, bg.color);
     }
 
-    for run in text_runs {
-        let rect = cell_span_rect(origin, cell, ctx.vrow, run.start_col, run.start_col + 1);
-        if paint_cell_graphic(painter, rect, &run.text, font, run.fg, run.bold, run.italic) {
-            if run.underline {
-                painter.hline(
-                    rect.x_range(),
-                    rect.bottom() - 1.0,
-                    Stroke::new(1.0, run.fg),
-                );
-            }
+    // Anchor each cell before egui rounds its text position to physical pixels.
+    // A color change must never move the text relative to the column.
+    for (col, cell) in (0..cols).zip(cells) {
+        let Some(cell) = cell else {
+            continue;
+        };
+        if cell.wide_continuation
+            || cell.contents.is_empty()
+            || (cell.contents == " " && !cell.underline)
+        {
             continue;
         }
-        let galley = layout_terminal_text(
-            painter,
-            run.text,
-            font.clone(),
-            run.fg,
-            run.italic,
-            run.underline,
-        );
-        let top = rect.top() + ((cell.y - galley.size().y) / 2.0).max(0.0);
+        let end_col = col + if cell.wide { 2 } else { 1 };
+        let rect = cell_span_rect(origin, cell_size, ctx.vrow, col, end_col);
+        if !cell.contents.is_ascii() {
+            // Graphics can draw immediately using a different clip rectangle.
+            text.flush_shapes(painter);
+            if paint_cell_graphic(
+                painter,
+                rect,
+                cell.contents,
+                text.font,
+                cell.fg,
+                cell.bold,
+                cell.italic,
+            ) {
+                if cell.underline {
+                    painter.hline(
+                        rect.x_range(),
+                        rect.bottom() - 1.0,
+                        Stroke::new(1.0, cell.fg),
+                    );
+                }
+                continue;
+            }
+        }
+        let galley = text.galley(painter, &cell);
+        let top = rect.top() + ((cell_size.y - galley.size().y) / 2.0).max(0.0);
         let pos = pos2(rect.left(), top);
-        painter.galley(pos, galley.clone(), run.fg);
-        if run.bold {
-            painter.galley(pos + vec2(0.45, 0.0), galley, run.fg);
+        if cell.underline
+            && let Some(row) = galley.rows.first()
+            && let Some(glyph) = row.glyphs.first()
+        {
+            // End underlines at the same pixel boundary as the next cell.
+            let scale = painter.pixels_per_point();
+            let y = top.round_to_pixels(scale) + row.pos.y + glyph.font_rect().bottom();
+            text.shapes.push(Shape::hline(
+                rect.round_to_pixels(scale).x_range(),
+                y,
+                Stroke::new(1.0, cell.fg),
+            ));
+        }
+        if !galley.is_empty() {
+            let bold_galley = cell.bold.then(|| galley.clone());
+            text.shapes.push(Shape::galley(pos, galley, cell.fg));
+            if let Some(galley) = bold_galley {
+                text.shapes
+                    .push(Shape::galley(pos + vec2(0.45, 0.0), galley, cell.fg));
+            }
         }
     }
+    text.flush_shapes(painter);
 }
 
 fn layout_terminal_text(
     painter: &egui::Painter,
-    text: String,
-    font: FontId,
-    color: Color32,
+    text: &str,
+    font: &FontId,
     italic: bool,
-    underline: bool,
 ) -> Arc<egui::Galley> {
-    if italic || underline {
+    let color = Color32::PLACEHOLDER;
+    if italic {
         let format = egui::TextFormat {
-            font_id: font,
+            font_id: font.clone(),
             color,
-            italics: italic,
-            underline: if underline {
-                Stroke::new(1.0, color)
-            } else {
-                Stroke::NONE
-            },
+            italics: true,
             ..Default::default()
         };
-        painter.layout_job(LayoutJob::single_section(text, format))
+        painter.layout_job(LayoutJob::single_section(text.to_owned(), format))
     } else {
-        painter.layout_no_wrap(text, font, color)
+        painter.layout_no_wrap(text.to_owned(), font.clone(), color)
     }
 }
 
@@ -2001,6 +2014,9 @@ fn paint_cell_graphic(
     bold: bool,
     italic: bool,
 ) -> bool {
+    if text.is_ascii() {
+        return false;
+    }
     let scale = painter.pixels_per_point();
     match text {
         "▀" | "▄" | "█" => {
@@ -2031,12 +2047,11 @@ fn paint_cell_graphic(
         "\u{e0a0}" | "\u{e0a1}" | "\u{e0a2}" | "\u{e0a3}" => {
             // Powerline icons can inherit a taller line box from the chosen font.
             let rect = rect.round_to_pixels(scale);
-            let mut galley =
-                layout_terminal_text(painter, text.into(), font.clone(), color, italic, false);
+            let mut galley = layout_terminal_text(painter, text, font, italic);
             if galley.mesh_bounds.height() > rect.height() {
                 let mut fitted = font.clone();
                 fitted.size *= rect.height() / galley.mesh_bounds.height();
-                galley = layout_terminal_text(painter, text.into(), fitted, color, italic, false);
+                galley = layout_terminal_text(painter, text, &fitted, italic);
             }
             if galley.mesh_bounds.is_positive() {
                 let x = rect.left() + (rect.width() - galley.size().x) / 2.0;
@@ -2806,7 +2821,7 @@ mod tests {
     }
 
     #[test]
-    fn row_batching_merges_ascii_runs_and_isolates_wide_and_styled_cells() {
+    fn row_backgrounds_merge_across_wide_and_styled_cells() {
         let mut parser = vt100::Parser::new(
             std::num::NonZeroU16::new(2).unwrap(),
             std::num::NonZeroU16::new(20).unwrap(),
@@ -2827,24 +2842,12 @@ mod tests {
         let resolved: Vec<_> = (0..20)
             .map(|col| resolve_cell(&source, col, &ctx))
             .collect();
-        let (bg_runs, text_runs) = build_row_runs(&resolved);
+        let bg_runs = build_background_runs(&resolved);
 
         // Background color 44 spans columns 0..9 continuously (5 + 2 wide + 2).
         assert_eq!(bg_runs.len(), 1);
         assert_eq!(bg_runs[0].start_col, 0);
         assert_eq!(bg_runs[0].end_col, 9);
-
-        // Text runs: "hello" batched, "界" isolated at col 5, "ok" batched italic at col 7.
-        assert_eq!(text_runs.len(), 3);
-        assert_eq!(text_runs[0].start_col, 0);
-        assert_eq!(text_runs[0].text, "hello");
-        assert!(!text_runs[0].italic);
-        assert_eq!(text_runs[1].start_col, 5);
-        assert_eq!(text_runs[1].text, "界");
-        assert!(text_runs[1].italic);
-        assert_eq!(text_runs[2].start_col, 7);
-        assert_eq!(text_runs[2].text, "ok");
-        assert!(text_runs[2].italic);
     }
 
     #[test]
@@ -2864,6 +2867,150 @@ mod tests {
     }
 
     #[test]
+    fn terminal_glyph_positions_stay_fixed_when_foreground_color_moves() {
+        use std::num::NonZeroU16;
+
+        let cols = NonZeroU16::new(16).unwrap();
+        let text = "M".repeat(usize::from(cols.get()));
+        let theme = config::fallback_theme(true);
+        let font = FontId::monospace(16.0);
+        let row_ctx = RowRenderContext {
+            vrow: 0,
+            global_line: 0,
+            theme,
+            selection: None,
+            search: None,
+            row_links: &[],
+            hover_link: None,
+        };
+
+        for scale in [1.0, 1.25, 1.5, 2.0] {
+            let ctx = egui::Context::default();
+            ctx.set_pixels_per_point(scale);
+            let paint = |source: RowSource<'_>| {
+                let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                    let painter = ui.painter();
+                    let width = painter
+                        .layout_no_wrap("M".into(), font.clone(), Color32::WHITE)
+                        .size()
+                        .x;
+                    render_row(
+                        painter,
+                        pos2(8.0, 8.0),
+                        vec2(width, font.size * 1.3),
+                        cols.get(),
+                        &source,
+                        &row_ctx,
+                        &mut CellText::new(&font),
+                    );
+                });
+                output.textures_delta.clear();
+                output
+                    .shapes
+                    .retain(|shape| matches!(shape.shape, egui::Shape::Text(_)));
+                ctx.tessellate(output.shapes, scale)
+                    .into_iter()
+                    .flat_map(|primitive| match primitive.primitive {
+                        egui::epaint::Primitive::Mesh(mesh) => mesh.vertices,
+                        _ => unreachable!("only text shapes were tessellated"),
+                    })
+                    .collect::<Vec<_>>()
+            };
+
+            let mut parser = vt100::Parser::new(NonZeroU16::MIN, cols, 0);
+            parser.process(text.as_bytes());
+            let plain_vertices = paint(RowSource::Live(parser.screen(), 0));
+            assert_eq!(plain_vertices.len(), text.len() * 4);
+
+            for col in 0..text.len() {
+                let highlighted = format!("{}\x1b[31mM\x1b[0m{}", &text[..col], &text[col + 1..],);
+                parser.process(b"\r");
+                parser.process(highlighted.as_bytes());
+                let scrollback = RenderedRow::from_basic_ansi(
+                    &highlighted,
+                    cols.get(),
+                    &mut vt100::Parser::new(NonZeroU16::MIN, cols, 0),
+                );
+
+                for source in [
+                    RowSource::Live(parser.screen(), 0),
+                    RowSource::Scrollback(Some(&scrollback)),
+                ] {
+                    let vertices = paint(source);
+                    assert_eq!(vertices.len(), plain_vertices.len());
+                    for (i, (plain, actual)) in plain_vertices.iter().zip(vertices).enumerate() {
+                        let glyph_col = i / 4;
+                        assert_eq!(
+                            actual.pos.round_to_pixels(scale),
+                            plain.pos.round_to_pixels(scale),
+                            "scale {scale}, highlight column {col}, glyph column {glyph_col}",
+                        );
+                        assert_eq!(
+                            actual.color,
+                            if glyph_col == col {
+                                rgb(theme.palette[1])
+                            } else {
+                                rgb(theme.foreground)
+                            },
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn terminal_underlines_join_at_cell_boundaries_including_spaces() {
+        use std::num::NonZeroU16;
+
+        let cols = NonZeroU16::new(3).unwrap();
+        let mut parser = vt100::Parser::new(NonZeroU16::MIN, cols, 0);
+        parser.process(b"\x1b[4mM M");
+        let ctx = egui::Context::default();
+        let scale = 1.25;
+        ctx.set_pixels_per_point(scale);
+        let font = FontId::monospace(16.0);
+        let origin = pos2(7.5, 5.5);
+        let cell_size = vec2(9.625, 20.8);
+        let theme = config::fallback_theme(true);
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            render_row(
+                ui.painter(),
+                origin,
+                cell_size,
+                cols.get(),
+                &RowSource::Live(parser.screen(), 0),
+                &RowRenderContext {
+                    vrow: 0,
+                    global_line: 0,
+                    theme,
+                    selection: None,
+                    search: None,
+                    row_links: &[],
+                    hover_link: None,
+                },
+                &mut CellText::new(&font),
+            );
+        });
+        output.textures_delta.clear();
+        let lines: Vec<_> = output
+            .shapes
+            .into_iter()
+            .filter_map(|shape| match shape.shape {
+                egui::Shape::LineSegment { points, stroke } => {
+                    assert_eq!(stroke.color, rgb(theme.foreground));
+                    Some(points)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(lines.len(), usize::from(cols.get()));
+        for pair in lines.windows(2) {
+            assert_eq!(pair[0][1], pair[1][0]);
+        }
+    }
+
+    #[test]
     fn terminal_graphics_tile_the_cell_background_at_fractional_scale() {
         use std::num::NonZeroU16;
 
@@ -2880,8 +3027,9 @@ mod tests {
         let cell = vec2(10.6, 21.6);
         let font = FontId::monospace(17.0);
         let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let mut text = CellText::new(&font);
             for vrow in 0..rows.get() {
-                render_row_batched(
+                render_row(
                     ui.painter(),
                     origin,
                     cell,
@@ -2896,7 +3044,7 @@ mod tests {
                         row_links: &[],
                         hover_link: None,
                     },
-                    &font,
+                    &mut text,
                 );
             }
         });
@@ -2965,7 +3113,7 @@ mod tests {
         let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
             let painter = ui.painter();
             assert!(!painter.fonts_mut(|fonts| fonts.has_glyph(&font, '\u{28ff}')));
-            render_row_batched(
+            render_row(
                 painter,
                 Pos2::ZERO,
                 vec2(10.0, 20.0),
@@ -2980,7 +3128,7 @@ mod tests {
                     row_links: &[],
                     hover_link: None,
                 },
-                &font,
+                &mut CellText::new(&font),
             );
         });
         output.textures_delta.clear();
