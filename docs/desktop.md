@@ -32,6 +32,12 @@ to paste the primary selection. Other applications can share this selection with
 Teatime. Use Shift with these gestures when a terminal application has enabled
 mouse reporting. **Copy on select** also copies the text to the regular clipboard.
 
+Drag files from a file manager onto a Teatime window to paste their shell-quoted
+local paths into the active pane (respecting bracketed paste and multiline paste
+confirmation). File drag-and-drop works on platforms where `winit` emits file
+drop events (such as X11 and macOS); Wayland file drag-and-drop depends on
+upstream `winit` support.
+
 Hover over an HTTP or HTTPS address on a terminal row to underline it.
 Right-click for **Open link** and **Copy link address**, or Ctrl-click to open
 it directly (Command-click also works on macOS). Use Shift-right-click when an

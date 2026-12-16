@@ -1,4 +1,10 @@
-use std::{io, ops::Range, path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    io,
+    ops::Range,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
 
 use eframe::egui::{
     self, Color32, Event, EventFilter, FontId, Key, Modifiers, MouseWheelUnit, PointerButton, Pos2,
@@ -1111,6 +1117,46 @@ impl Terminal {
             }
         }
 
+        if style.active
+            && style.accept_input
+            && self.paste.is_none()
+            && matches!(display.status, Status::Attached)
+        {
+            let hovered_files = ui.input(|input| input.raw.hovered_files.len());
+            if hovered_files > 0 {
+                painter.rect_filled(region, 0, chrome.accent.gamma_multiply(0.08));
+                painter.rect_stroke(
+                    region,
+                    0,
+                    Stroke::new(2.0, chrome.accent),
+                    egui::StrokeKind::Inside,
+                );
+                let label = if hovered_files == 1 {
+                    "Drop file to paste path".to_owned()
+                } else {
+                    format!("Drop {hovered_files} files to paste paths")
+                };
+                let galley = painter.layout_no_wrap(label, FontId::proportional(13.0), chrome.text);
+                let pill_size = galley.size() + vec2(24.0, 14.0);
+                let pill_rect = Rect::from_center_size(region.center(), pill_size);
+                painter.rect_filled(pill_rect, RADIUS_MD, chrome.surface_raised);
+                painter.rect_stroke(
+                    pill_rect,
+                    RADIUS_MD,
+                    Stroke::new(1.0, chrome.accent),
+                    egui::StrokeKind::Inside,
+                );
+                painter.galley(
+                    pos2(
+                        pill_rect.left() + 12.0,
+                        pill_rect.center().y - galley.size().y * 0.5,
+                    ),
+                    galley,
+                    chrome.text,
+                );
+            }
+        }
+
         if let Some(number) = style.pane_number {
             let badge = Rect::from_center_size(region.center(), vec2(48.0, 48.0));
             painter.rect_filled(badge, 10, chrome.surface_raised);
@@ -1419,6 +1465,22 @@ impl Terminal {
                     }
                 }
                 _ => {}
+            }
+        }
+        if style.active && style.accept_input && self.paste.is_none() {
+            let dropped = ui.input_mut(|input| {
+                if input.raw.dropped_files.is_empty() {
+                    None
+                } else {
+                    let files = std::mem::take(&mut input.raw.dropped_files);
+                    format_dropped_files(files.iter().map(|file| file.path()))
+                }
+            });
+            if let Some(text) = dropped {
+                self.paste_text(screen, text, Vec::new(), config);
+                if self.paste.is_none() {
+                    response.request_focus();
+                }
             }
         }
         if let Some(request) = &self.clipboard {
@@ -2540,6 +2602,46 @@ fn paste_bytes(screen: &Screen, text: &str) -> Vec<u8> {
         paste.extend_from_slice(b"\x1b[201~");
     }
     paste
+}
+
+fn shell_quote_path(path: &Path) -> Option<String> {
+    if path.as_os_str().is_empty() {
+        return None;
+    }
+    let text = path.to_string_lossy();
+    let safe = text.as_bytes().iter().all(|byte| {
+        byte.is_ascii_alphanumeric()
+            || matches!(
+                byte,
+                b'_' | b'@' | b'%' | b'+' | b':' | b',' | b'.' | b'/' | b'-'
+            )
+    });
+    if safe {
+        Some(text.into_owned())
+    } else {
+        let mut quoted = String::with_capacity(text.len() + 2);
+        quoted.push('\'');
+        for ch in text.chars() {
+            if ch == '\'' {
+                quoted.push_str("'\\''");
+            } else {
+                quoted.push(ch);
+            }
+        }
+        quoted.push('\'');
+        Some(quoted)
+    }
+}
+
+fn format_dropped_files<'a>(paths: impl IntoIterator<Item = &'a Path>) -> Option<String> {
+    let mut formatted = String::new();
+    for path in paths {
+        if let Some(quoted) = shell_quote_path(path) {
+            formatted.push_str(&quoted);
+            formatted.push(' ');
+        }
+    }
+    (!formatted.is_empty()).then_some(formatted)
 }
 
 fn key_bytes(screen: &Screen, key: Key, modifiers: Modifiers) -> Option<Vec<u8>> {
@@ -3861,4 +3963,212 @@ fn terminal_views_route_input_and_tint_unfocused_panes() {
     }
     frame(&mut panes, &mut ids, 2, false, Vec::new());
     frame(&mut panes, &mut ids, 2, true, Vec::new());
+}
+
+#[test]
+fn dropped_file_paths_are_shell_quoted_and_separated() {
+    assert_eq!(format_dropped_files(std::iter::empty::<&Path>()), None);
+    assert_eq!(format_dropped_files([Path::new("")]), None);
+    assert_eq!(
+        format_dropped_files([Path::new("/home/niels/Pictures/photo.png")]).as_deref(),
+        Some("/home/niels/Pictures/photo.png ")
+    );
+    assert_eq!(
+        format_dropped_files([Path::new("/home/niels/My Photos/img 1.png")]).as_deref(),
+        Some("'/home/niels/My Photos/img 1.png' ")
+    );
+    assert_eq!(
+        format_dropped_files([Path::new("/tmp/it's.png")]).as_deref(),
+        Some("'/tmp/it'\\''s.png' ")
+    );
+    assert_eq!(
+        format_dropped_files([Path::new("/tmp/$(id);rm&a.png")]).as_deref(),
+        Some("'/tmp/$(id);rm&a.png' ")
+    );
+    assert_eq!(
+        format_dropped_files([Path::new("/home/niels/café.png")]).as_deref(),
+        Some("'/home/niels/café.png' ")
+    );
+    assert_eq!(
+        format_dropped_files([
+            Path::new("/tmp/a.png"),
+            Path::new(""),
+            Path::new("/tmp/b c.png"),
+        ])
+        .as_deref(),
+        Some("/tmp/a.png '/tmp/b c.png' ")
+    );
+
+    let mut parser = vt100::Parser::new(Size::DEFAULT.rows(), Size::DEFAULT.cols(), 0);
+    parser.process(b"\x1b[?2004h");
+    let malicious = format_dropped_files([Path::new("/tmp/a\x1b[201~b.png")]).unwrap();
+    assert_eq!(
+        paste_bytes(parser.screen(), &malicious),
+        b"\x1b[200~'/tmp/a[201~b.png' \x1b[201~"
+    );
+}
+
+#[test]
+fn terminal_file_drop_routes_to_active_pane_even_when_unfocused() {
+    #[derive(Debug)]
+    struct TestDroppedFile(PathBuf);
+
+    impl egui::DroppedFile for TestDroppedFile {
+        fn path(&self) -> &Path {
+            &self.0
+        }
+
+        fn bytes(&self) -> Result<Vec<u8>, String> {
+            Err("unused in test".into())
+        }
+    }
+
+    let ctx = egui::Context::default();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let mut parser = vt100::Parser::new(Size::DEFAULT.rows(), Size::DEFAULT.cols(), 0);
+    parser.process(b"\x1b[?2004h");
+    let bracketed_screen = Arc::new(parser.screen().clone());
+
+    let mut panes: Vec<_> = (0..2)
+        .map(|index| {
+            let session = Session {
+                name: format!("drop-pane-{index}"),
+                host: None,
+            };
+            let mut terminal = Terminal::spawn(
+                runtime.handle(),
+                &ctx,
+                egui::ViewportId::ROOT,
+                &session,
+                Connection {
+                    target: Target::Local(PathBuf::new()),
+                    local_state: PathBuf::new(),
+                    auto_start: false,
+                    scrollback_lines: 100,
+                },
+                Launch::Attach,
+            );
+            let (_display_tx, display) = watch::channel(Display {
+                status: Status::Attached,
+                generation: 0,
+                screen: Some(Arc::clone(&bracketed_screen)),
+                pane_id: None,
+                title: String::new(),
+                hyperlinks: Vec::new(),
+            });
+            let (input, inbox) = mpsc::channel(INPUT_QUEUE);
+            terminal.display = display;
+            terminal.input = input;
+            (terminal, inbox)
+        })
+        .collect();
+
+    let config = Config::default();
+    let theme = config::fallback_theme(true);
+    let chrome = Chrome::new(true);
+    let pane_rects = [0.0, 300.0].map(|x| Rect::from_min_size(pos2(x, 0.0), vec2(300.0, 300.0)));
+
+    let run_frame = |panes: &mut Vec<(Terminal, mpsc::Receiver<_>)>,
+                     active: usize,
+                     accept_input: bool,
+                     hovered_files: Vec<egui::HoveredFile>,
+                     dropped_files: Vec<egui::DroppedFileHandle>| {
+        let input = egui::RawInput {
+            focused: false,
+            hovered_files,
+            dropped_files,
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(600.0, 300.0))),
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(input, |ui| {
+            for (i, (terminal, _)) in panes.iter_mut().enumerate() {
+                let rect = pane_rects[i];
+                let mut child = ui.new_child(egui::UiBuilder::new().id_salt(i).max_rect(rect));
+                let style = Presentation {
+                    config: &config,
+                    theme,
+                    chrome,
+                    opacity: 1.0,
+                    active: i == active,
+                    accept_input,
+                    find_open: false,
+                    pane_number: None,
+                    search: None,
+                    search_total_scrollback: None,
+                };
+                terminal.show(&mut child, rect, &style);
+            }
+        });
+        output.textures_delta.clear();
+        output.shapes
+    };
+
+    // Hovering a file highlights only the active pane and sends no terminal input.
+    let shapes = run_frame(
+        &mut panes,
+        1,
+        true,
+        vec![egui::HoveredFile {
+            path: Some(PathBuf::from("/home/niels/screenshot.png")),
+            ..Default::default()
+        }],
+        Vec::new(),
+    );
+    let drop_borders: Vec<_> = shapes
+        .iter()
+        .filter_map(|shape| match &shape.shape {
+            egui::Shape::Rect(rect)
+                if rect.stroke.width == 2.0 && rect.stroke.color == chrome.accent =>
+            {
+                Some(rect.rect)
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(drop_borders, vec![pane_rects[1]]);
+    assert!(panes[0].1.try_recv().is_err());
+    assert!(panes[1].1.try_recv().is_err());
+
+    // Dropping files while the window is unfocused pastes quoted paths to the active pane only.
+    run_frame(
+        &mut panes,
+        1,
+        true,
+        Vec::new(),
+        vec![Arc::new(TestDroppedFile(PathBuf::from(
+            "/home/niels/my screenshot.png",
+        )))],
+    );
+    assert!(panes[0].1.try_recv().is_err());
+    assert_eq!(
+        panes[1].1.try_recv().unwrap().1,
+        b"\x1b[200~'/home/niels/my screenshot.png' \x1b[201~"
+    );
+    assert!(panes[1].1.try_recv().is_err());
+
+    // Dropping while modals/overlays block terminal input is ignored.
+    run_frame(
+        &mut panes,
+        1,
+        false,
+        Vec::new(),
+        vec![Arc::new(TestDroppedFile(PathBuf::from("/tmp/ignored.png")))],
+    );
+    assert!(panes[0].1.try_recv().is_err());
+    assert!(panes[1].1.try_recv().is_err());
+
+    // A filename containing a newline respects multiline paste confirmation instead of sending immediately.
+    run_frame(
+        &mut panes,
+        1,
+        true,
+        Vec::new(),
+        vec![Arc::new(TestDroppedFile(PathBuf::from(
+            "/tmp/line1\nline2.png",
+        )))],
+    );
+    assert!(panes[1].1.try_recv().is_err());
+    assert!(panes[1].0.paste.is_some());
 }

@@ -419,6 +419,7 @@ fn viewport(
         .with_decorations(config.window.decorations)
         .with_fullscreen(config.window.fullscreen)
         .with_transparent(transparency)
+        .with_drag_and_drop(true)
         .with_icon(icon);
     if let Some(position) = geometry.position.filter(|_| !integration::is_wayland()) {
         builder = builder.with_position(position);
