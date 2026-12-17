@@ -193,7 +193,6 @@ pub fn run(
         restoring_layout: false,
         icon,
         selected_icon: None,
-        onboarding: settings::Onboarding::default(),
         popup: None,
         job: 0,
         notice: None,
@@ -543,7 +542,6 @@ struct App {
     restoring_layout: bool,
     icon: Arc<egui::IconData>,
     selected_icon: Option<Icon>,
-    onboarding: settings::Onboarding,
     popup: Option<Popup>,
     job: u64,
     notice: Option<(String, Instant)>,
@@ -640,28 +638,8 @@ impl App {
         }
         if self.settings_only {
             self.show_settings_ui(ui);
-            self.persist(&ctx, false);
+            self.persist(&ctx);
             return;
-        }
-        if !self.preferences.onboarding_complete && !self.initialized {
-            let before = self.preferences.clone();
-            let finish = self.onboarding.show(
-                ui,
-                &mut self.preferences,
-                self.chrome,
-                self.config_error.as_deref(),
-            );
-            if finish {
-                self.preferences.onboarding_complete = true;
-            }
-            if self.preferences != before {
-                self.preview_preferences(&ctx);
-                ctx.request_repaint();
-            }
-            if !finish {
-                return;
-            }
-            self.persist(&ctx, true);
         }
         if !self.initialized {
             self.initialized = true;
@@ -717,7 +695,7 @@ impl App {
         }
         self.show_popup(&ctx);
         self.update_window_title(&ctx, 0);
-        self.persist(&ctx, false);
+        self.persist(&ctx);
     }
 
     fn poll_control_commands(&mut self, ctx: &egui::Context, ui: &Ui) {
@@ -833,7 +811,7 @@ impl App {
                 }
             }
         }
-        self.persist(&ctx, false);
+        self.persist(&ctx);
     }
 
     fn clear_color(&self) -> [f32; 4] {
@@ -851,7 +829,6 @@ impl App {
 
     fn shutdown(&mut self) {
         if self.preferences != self.saved_config
-            && (self.preferences.onboarding_complete || self.settings_only)
             && let Err(error) = self.preferences.save(&self.paths, &self.saved_config)
         {
             eprintln!("teatime: could not save preferences: {error}");
@@ -1069,16 +1046,15 @@ impl App {
         }
     }
 
-    fn persist(&mut self, ctx: &egui::Context, now: bool) {
+    fn persist(&mut self, ctx: &egui::Context) {
         if self.preferences != self.saved_config
-            && (self.preferences.onboarding_complete || self.settings_only)
-            && (now || self.rejected_config.as_ref() != Some(&self.preferences))
+            && self.rejected_config.as_ref() != Some(&self.preferences)
         {
             let elapsed = self
                 .config_changed
                 .get_or_insert_with(Instant::now)
                 .elapsed();
-            if now || elapsed >= PERSIST_DELAY {
+            if elapsed >= PERSIST_DELAY {
                 match self
                     .layer
                     .apply(&self.preferences)

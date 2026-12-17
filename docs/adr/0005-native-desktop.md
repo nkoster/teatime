@@ -15,8 +15,9 @@ presentation state without replacing the worker or the server session.
 Persist typed preferences and window/layout state as independent JSON
 documents under their XDG roots. Settings and configuration commands share
 validation and use optimistic conflict detection under a file lease. File
-replacement is atomic. The first-run wizard edits the same preference fields as
-the settings window. Terminal palettes are separate from application visuals.
+replacement is atomic. The desktop opens a terminal with built-in defaults
+when no preferences exist and saves preferences when edited. Terminal
+palettes are separate from application visuals.
 Open desktops reload changes made by another settings window or by the CLI.
 Unsaved edits stay local until the user resolves a write conflict.
 

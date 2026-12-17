@@ -22,12 +22,11 @@ cargo build --workspace
 target/debug/teatime
 ```
 
-The first-run wizard offers appearance, terminal themes, toolbar placement,
-icon variants, import previews and optional desktop and CLI setup. On launch,
-Teatime discovers or starts the local server and restores the saved layout and
-shell sessions. Launch Teatime again while the app is running to open a new
-window with a fresh shell. A different local server socket has its own
-graphical client and saved layout.
+Teatime opens a terminal with built-in defaults when no preferences are saved.
+It discovers or starts the local server and restores any saved layout and shell
+sessions. Launch Teatime again while the app is running to open a new window with
+a fresh shell. A different local server socket has its own graphical client and
+saved layout.
 
 Open Settings from the toolbar, with **Ctrl+,**, or with `teatime config`. Use the collapsible
 **Sidebar** (`Ctrl+Shift+B` or `Prefix S`) to browse local and remote hosts,

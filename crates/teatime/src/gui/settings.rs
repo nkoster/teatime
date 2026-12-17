@@ -5,8 +5,6 @@ use eframe::egui::{
     Stroke, StrokeKind, Ui, pos2, vec2,
 };
 
-use teatime_config::migration::{Migration, Source};
-
 use super::{
     SystemFonts,
     ascii_logo::AsciiLogo,
@@ -252,7 +250,7 @@ impl Settings {
                         match self.page {
                             Page::General => {
                                 chrome.card_frame().show(ui, |ui| {
-                                    appearance(ui, config, chrome, false);
+                                    appearance(ui, config, chrome);
                                 });
                                 ui.add_space(12.0);
                                 chrome.card_frame().show(ui, |ui| {
@@ -1409,239 +1407,6 @@ fn font_file_text(config: &Config) -> String {
         .unwrap_or_default()
 }
 
-pub struct Onboarding {
-    imports: Vec<(Source, PathBuf)>,
-    preview: Option<Migration>,
-    feedback: Option<String>,
-}
-
-impl Default for Onboarding {
-    fn default() -> Self {
-        Self {
-            imports: [Source::Tmux, Source::Ghostty, Source::Herd]
-                .into_iter()
-                .filter_map(|source| source.discover().map(|path| (source, path)))
-                .collect(),
-            preview: None,
-            feedback: None,
-        }
-    }
-}
-
-impl Onboarding {
-    pub fn show(
-        &mut self,
-        ui: &mut Ui,
-        config: &mut Config,
-        chrome: Chrome,
-        error: Option<&str>,
-    ) -> bool {
-        let mut finish = false;
-        egui::CentralPanel::default()
-            .frame(
-                Frame::new()
-                    .fill(chrome.base)
-                    .inner_margin(Margin::symmetric(36, 28)),
-            )
-            .show(ui, |ui| {
-                egui::ScrollArea::vertical().show(ui, |ui| {
-                    ui.set_max_width(ui.available_width().min(880.0));
-                    ui.horizontal(|ui| {
-                        mark(ui, chrome, 30.0);
-                        ui.add_space(6.0);
-                        ui.label(
-                            RichText::new("Teatime")
-                                .size(18.0)
-                                .strong()
-                                .color(chrome.text),
-                        );
-                    });
-                    ui.add_space(16.0);
-                    ui.label(
-                        RichText::new("Make Teatime yours")
-                            .size(28.0)
-                            .strong()
-                            .color(chrome.text),
-                    );
-                    ui.add_space(4.0);
-                    ui.label(
-                        RichText::new(
-                            "Choose your appearance and terminal theme. Everything can be adjusted anytime in Settings.",
-                        )
-                        .size(13.5)
-                        .color(chrome.text_muted),
-                    );
-                    ui.add_space(20.0);
-
-                    if ui.available_width() >= 700.0 {
-                        ui.columns(2, |columns| {
-                            chrome.card_frame().show(&mut columns[0], |ui| {
-                                appearance(ui, config, chrome, true);
-                                ui.add_space(12.0);
-                                icon_picker(ui, config, chrome);
-                            });
-                            chrome.card_frame().show(&mut columns[1], |ui| {
-                                section_heading(ui, chrome, "Terminal preview");
-                                let theme = selected_theme(ui.ctx(), config).clone();
-                                theme_preview(ui, &theme, chrome, 14.5);
-                                ui.add_space(14.0);
-                                theme_selectors(ui, config, chrome);
-                            });
-                        });
-                    } else {
-                        chrome.card_frame().show(ui, |ui| {
-                            appearance(ui, config, chrome, true);
-                            ui.add_space(12.0);
-                            icon_picker(ui, config, chrome);
-                        });
-                        ui.add_space(12.0);
-                        chrome.card_frame().show(ui, |ui| {
-                            section_heading(ui, chrome, "Terminal preview");
-                            let theme = selected_theme(ui.ctx(), config).clone();
-                            theme_preview(ui, &theme, chrome, 14.5);
-                            ui.add_space(14.0);
-                            theme_selectors(ui, config, chrome);
-                        });
-                    }
-
-                    ui.add_space(12.0);
-                    self.import(ui, config, chrome);
-                    self.integration(ui, chrome, config.appearance.icon);
-
-                    if let Some(error) = error {
-                        ui.add_space(10.0);
-                        ui.label(
-                            RichText::new(error)
-                                .size(12.5)
-                                .color(chrome.status_danger),
-                        );
-                    }
-                    ui.add_space(18.0);
-                    let (sep, _) =
-                        ui.allocate_exact_size(vec2(ui.available_width(), 1.0), Sense::hover());
-                    ui.painter()
-                        .hline(sep.x_range(), sep.center().y, chrome.hairline());
-                    ui.add_space(14.0);
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        finish = ui
-                            .add(
-                                primary_button(chrome, "Open terminal")
-                                    .min_size(vec2(148.0, 36.0)),
-                            )
-                            .clicked();
-                    });
-                });
-            });
-        finish
-    }
-
-    fn import(&mut self, ui: &mut Ui, config: &mut Config, chrome: Chrome) {
-        if self.imports.is_empty() {
-            return;
-        }
-        chrome.card_frame().show(ui, |ui| {
-            ui.collapsing("Import existing configuration", |ui| {
-                ui.add_space(4.0);
-                ui.horizontal_wrapped(|ui| {
-                    for (source, path) in &self.imports {
-                        if ui
-                            .add(secondary_button(chrome, &format!("Preview {source}")))
-                            .on_hover_text(path.display().to_string())
-                            .clicked()
-                        {
-                            match Migration::read(*source, path, config) {
-                                Ok(report) => {
-                                    self.preview = Some(report);
-                                    self.feedback = None;
-                                }
-                                Err(error) => {
-                                    self.preview = None;
-                                    self.feedback = Some(error.to_string());
-                                }
-                            }
-                        }
-                    }
-                });
-                if let Some(report) = &self.preview {
-                    ui.add_space(8.0);
-                    chrome.input_frame().show(ui, |ui| {
-                        egui::ScrollArea::vertical()
-                            .id_salt("import-preview")
-                            .max_height(140.0)
-                            .show(ui, |ui| {
-                                for entry in &report.entries {
-                                    let status =
-                                        entry.reason.as_deref().unwrap_or("Ready to import");
-                                    ui.label(
-                                        RichText::new(format!(
-                                            "{} · {} · {status}",
-                                            entry.line, entry.directive
-                                        ))
-                                        .monospace()
-                                        .size(11.5)
-                                        .color(chrome.text_muted),
-                                    );
-                                }
-                            });
-                    });
-                    ui.add_space(8.0);
-                    if ui
-                        .add(primary_button(chrome, "Use compatible settings"))
-                        .clicked()
-                        && let Some(report) = self.preview.take()
-                    {
-                        match Migration::read(report.source, &report.path, config) {
-                            Ok(latest) => {
-                                *config = latest.config;
-                                self.feedback = Some(
-                                    "Imported settings will be saved when you open the terminal."
-                                        .into(),
-                                );
-                            }
-                            Err(error) => self.feedback = Some(error.to_string()),
-                        }
-                    }
-                }
-            });
-        });
-        ui.add_space(8.0);
-    }
-
-    fn integration(&mut self, ui: &mut Ui, chrome: Chrome, variant: Icon) {
-        chrome.card_frame().show(ui, |ui| {
-            ui.collapsing("Desktop and command-line integration", |ui| {
-                ui.add_space(4.0);
-                ui.horizontal_wrapped(|ui| {
-                    #[cfg(target_os = "linux")]
-                    if ui
-                        .add(secondary_button(chrome, "Install desktop launcher"))
-                        .clicked()
-                    {
-                        self.feedback = Some(
-                            integration::install_desktop(variant)
-                                .unwrap_or_else(|error| error.to_string()),
-                        );
-                    }
-                    #[cfg(not(target_os = "linux"))]
-                    let _ = variant;
-                    if ui
-                        .add(secondary_button(chrome, "Add CLI to ~/.local/bin"))
-                        .clicked()
-                    {
-                        self.feedback = Some(
-                            integration::install_cli().unwrap_or_else(|error| error.to_string()),
-                        );
-                    }
-                });
-            });
-            if let Some(message) = &self.feedback {
-                ui.add_space(6.0);
-                ui.label(RichText::new(message).size(12.0).color(chrome.text_muted));
-            }
-        });
-    }
-}
-
 fn icon_picker(ui: &mut Ui, config: &mut Config, chrome: Chrome) {
     section_heading(ui, chrome, "Application icon");
     segmented_choices(
@@ -1656,7 +1421,7 @@ fn icon_picker(ui: &mut Ui, config: &mut Config, chrome: Chrome) {
     );
 }
 
-fn appearance(ui: &mut Ui, config: &mut Config, chrome: Chrome, include_toolbar: bool) {
+fn appearance(ui: &mut Ui, config: &mut Config, chrome: Chrome) {
     section_heading(ui, chrome, "Color scheme");
     segmented_choices(
         ui,
@@ -1690,11 +1455,6 @@ fn appearance(ui: &mut Ui, config: &mut Config, chrome: Chrome, include_toolbar:
                 ));
             },
         );
-    }
-    if include_toolbar {
-        ui.add_space(12.0);
-        section_heading(ui, chrome, "Chrome bar placement");
-        toolbar_picker(ui, chrome, &mut config.appearance.toolbar);
     }
 }
 

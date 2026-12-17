@@ -27,6 +27,5 @@ headless server to track desktop state. A client-side lock and explicit
 endpoint coordinate startup without either dependency.
 
 Forwarding requires the same desktop state and runtime directories. A busy
-client can fail to acknowledge a launch within the CLI timeout, including
-while first-run onboarding is open. An acknowledged action creates the
-window and starts the normal asynchronous shell connection.
+client can fail to acknowledge a launch within the CLI timeout. An acknowledged
+action creates the window and starts the normal asynchronous shell connection.

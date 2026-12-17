@@ -278,10 +278,11 @@ Closing a GUI window releases its attachments while server-owned sessions persis
 
 ## Native desktop and appearance
 
-The first-run wizard and dedicated settings window share one versioned,
-validated configuration model. Persist preferences through atomic writes and
-migrate supported older schemas. Follow XDG for configuration, layout state,
-cache, logs, launcher assets and runtime sockets on Linux.
+Open a terminal with built-in defaults on first launch. The dedicated settings
+window and CLI share one versioned, validated configuration model. Persist
+preferences through atomic writes and migrate supported older schemas. Follow
+XDG for configuration, layout state, cache, logs, launcher assets and runtime
+sockets on Linux.
 
 Offer automatic, light and dark application appearance independently from the
 terminal theme. Classic appearance is opaque. Glass can use translucency and

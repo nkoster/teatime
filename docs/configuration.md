@@ -6,6 +6,10 @@ fallback. Teatime starts with built-in defaults, overlays the JSON file, then
 applies Lua declarations in order. Settings and `teatime config set` edit
 JSON. `teatime config show` shows the effective configuration.
 
+The first launch opens a terminal with the built-in defaults. Existing
+configuration files remain compatible. Teatime ignores the former
+`onboarding_complete` field and drops it on the next settings save.
+
 The interface defaults to the dark color scheme. Use **Settings → General →
 Color scheme** to choose Light or Automatic. The terminal uses its own
 `appearance.terminal_scheme` setting.
@@ -123,10 +127,9 @@ Font families resolve against the installed fonts visible to the graphical
 client. Teatime uses its bundled monospace font if the requested face is absent
 or unusable. Window icon support depends on the compositor.
 
-The first-run wizard can preview and apply detected imports, select an icon
-variant, add a CLI symlink in `~/.local/bin`, and install a Linux launcher under
-`$XDG_DATA_HOME`. CLI and launcher setup run when their respective buttons are
-clicked. Existing files at those destinations are preserved.
+Choose an application icon in **Settings → General**. **Settings → Advanced**
+can add a CLI symlink in `~/.local/bin` and install a Linux launcher under
+`$XDG_DATA_HOME`. Existing files at those destinations are preserved.
 
 Source formats are documented in the [tmux manual](https://www.man7.org/linux/man-pages/man1/tmux.1.html),
 [Ghostty configuration reference](https://ghostty.org/docs/config/reference),

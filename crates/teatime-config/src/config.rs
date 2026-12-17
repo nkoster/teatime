@@ -163,7 +163,6 @@ pub struct Remote {
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
     pub version: u64,
-    pub onboarding_complete: bool,
     pub appearance: Appearance,
     pub window: Window,
     pub terminal: Terminal,
@@ -179,7 +178,6 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             version: VERSION,
-            onboarding_complete: false,
             appearance: Appearance::default(),
             window: Window::default(),
             terminal: Terminal::default(),
@@ -240,6 +238,8 @@ impl Config {
         if version != VERSION {
             return Err(invalid("unsupported configuration version"));
         }
+        // Earlier clients saved this flag in the same schema version.
+        object.remove("onboarding_complete");
         object.insert("version".into(), VERSION.into());
         let config: Self = serde_json::from_value(value)?;
         config.validate()?;
@@ -609,6 +609,32 @@ mod tests {
         assert!(defaults.save(&paths, &defaults).is_err());
         defaults.save(&paths, &old).unwrap();
         assert_eq!(Config::load(&paths).unwrap(), defaults);
+    }
+
+    #[test]
+    fn loads_and_saves_preferences_from_before_wizard_removal() {
+        let temp = Temp::new();
+        let paths = temp.paths();
+        let path = paths.config_file();
+        for complete in [false, true] {
+            storage::write(
+                &path,
+                &serde_json::json!({
+                    "version": VERSION,
+                    "onboarding_complete": complete,
+                    "terminal": { "font_size": 18.0 }
+                }),
+            )
+            .unwrap();
+            let previous = Config::load(&paths).unwrap();
+            assert_eq!(previous.terminal.font_size, 18.0);
+            let mut updated = previous.clone();
+            updated.terminal.cursor_blink = false;
+            updated.save(&paths, &previous).unwrap();
+            assert_eq!(Config::load(&paths).unwrap(), updated);
+            let saved = storage::read::<Value>(&path).unwrap().unwrap();
+            assert!(saved.get("onboarding_complete").is_none());
+        }
     }
 
     #[test]
