@@ -6,6 +6,10 @@ fallback. Teatime starts with built-in defaults, overlays the JSON file, then
 applies Lua declarations in order. Settings and `teatime config set` edit
 JSON. `teatime config show` shows the effective configuration.
 
+The interface defaults to the dark color scheme. Use **Settings → General →
+Color scheme** to choose Light or Automatic. The terminal uses its own
+`appearance.terminal_scheme` setting.
+
 ## Terminal font
 
 Open **Settings → Typography & Cursor** to choose an installed monospace

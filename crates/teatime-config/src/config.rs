@@ -68,7 +68,7 @@ pub struct Appearance {
 impl Default for Appearance {
     fn default() -> Self {
         Self {
-            scheme: Scheme::Automatic,
+            scheme: Scheme::Dark,
             terminal_scheme: Scheme::Automatic,
             interface: Interface::Classic,
             toolbar: Toolbar::Above,
@@ -670,6 +670,8 @@ mod tests {
     #[test]
     fn neutral_defaults_and_backward_compatible_appearance() {
         let defaults = Config::default();
+        assert_eq!(defaults.appearance.scheme, Scheme::Dark);
+        assert_eq!(defaults.appearance.terminal_scheme, Scheme::Automatic);
         assert_eq!(defaults.appearance.dark_theme, "Obsidian");
         assert_eq!(defaults.appearance.light_theme, "Paper");
         assert_eq!(defaults.appearance.padding, 4);
@@ -693,10 +695,20 @@ mod tests {
         )
         .unwrap();
         let loaded = Config::load(&paths).unwrap();
+        assert_eq!(loaded.appearance.scheme, Scheme::Dark);
         assert_eq!(loaded.appearance.light_theme, "Porcelain");
         assert_eq!(loaded.appearance.dark_theme, "Juniper");
         assert_eq!(loaded.appearance.padding, 4);
         assert!(!loaded.appearance.auto_hide_tab_bar);
+
+        for scheme in [Scheme::Light, Scheme::Automatic] {
+            storage::write(
+                &paths.config_file(),
+                &serde_json::json!({"appearance": {"scheme": scheme}}),
+            )
+            .unwrap();
+            assert_eq!(Config::load(&paths).unwrap().appearance.scheme, scheme);
+        }
 
         // Padding above 24px is rejected.
         let mut bad = defaults;
