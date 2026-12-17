@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [0.1.3] - 2026-12-17
 
+### Added
+- **Scroll-persistent drag selection**: Dragging past the top or bottom edge of
+  a terminal pane now auto-scrolls through scrollback, and scrolling with the
+  mouse wheel, touchpad, or keyboard while holding the left mouse button keeps
+  extending the selection until release—including across multiple scrollback
+  pages and between scrollback and the live screen. Settled selections stay
+  anchored to their scrollback lines and clear on click or paste.
+
 ### Removed
 - **First-run setup wizard**: Removed the first-run onboarding wizard so Teatime
   opens directly to a terminal with built-in defaults on first launch. Existing
