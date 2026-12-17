@@ -3693,6 +3693,7 @@ impl PaneView<'_> {
                         let zoomed = self.zoomed;
                         let remotes = &self.config.remote_hosts;
                         response.context_menu(|ui| {
+                            ui.set_min_width(224.0);
                             if let Some(uri) = ui
                                 .ctx()
                                 .data(|data| data.get_temp::<Option<String>>(link_id))

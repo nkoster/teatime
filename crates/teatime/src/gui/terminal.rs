@@ -2979,9 +2979,11 @@ mod tests {
         let copy_label = menu_text(&menu, "Copy").unwrap();
         let copy_hint = menu_text(&menu, "Ctrl+Shift+C").unwrap();
         let find_hint = menu_text(&menu, "Ctrl+Shift+F").unwrap();
-        assert!(copy_hint.left() - copy_label.right() >= 15.0);
+        let detach_label = menu_text(&menu, "Detach pane").unwrap();
+        let detach_hint = menu_text(&menu, "Ctrl+Shift+W").unwrap();
+        assert!(detach_hint.left() - detach_label.right() >= 28.0);
         assert!((copy_hint.right() - find_hint.right()).abs() < 0.5);
-        assert!(copy_hint.right() - copy_label.left() < 240.0);
+        assert!((207.0..240.0).contains(&(copy_hint.right() - copy_label.left())));
         let copy = menu_text(&menu, "Copy link address").unwrap().center();
         frame(vec![
             Event::PointerMoved(copy),

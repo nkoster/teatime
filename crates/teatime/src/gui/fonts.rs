@@ -7,13 +7,11 @@ use std::{
     sync::Arc,
 };
 
-use eframe::egui::{
-    self, FontData, FontDefinitions, FontFamily, FontId,
-    epaint::text::{HintingTarget, SmoothHinting},
-};
+use eframe::egui::{self, FontData, FontDefinitions, FontFamily, FontId};
 use fontdb::{Style, Weight};
 
 const MAX_FONT_FILE_BYTES: u64 = 16 * 1024 * 1024;
+const CANTARELL_REGULAR: &[u8] = include_bytes!("../../fonts/Cantarell-Regular.otf");
 const HACK_BOLD: &[u8] = include_bytes!("../../fonts/Hack-Bold.ttf");
 const TERMINAL_BOLD: &str = "terminal-bold";
 
@@ -23,21 +21,16 @@ pub(super) fn bold_id(size: f32) -> FontId {
 
 pub(super) fn definitions(custom: Option<(FontData, Option<FontData>)>) -> FontDefinitions {
     let mut fonts = FontDefinitions::default();
-    if let Some(bundled_sans) = fonts.font_data.get("Ubuntu-Light") {
-        let mut ui_sans = bundled_sans.as_ref().clone();
-        // Fit vertical stems to the pixel grid for small UI labels.
-        ui_sans.tweak.hinting_target = HintingTarget::Smooth(SmoothHinting {
-            preserve_linear_metrics: false,
-            ..SmoothHinting::default()
-        });
-        let name = "ui-sans".to_owned();
-        fonts.font_data.insert(name.clone(), Arc::new(ui_sans));
-        fonts
-            .families
-            .entry(FontFamily::Proportional)
-            .or_default()
-            .insert(0, name);
-    }
+    let name = "Cantarell".to_owned();
+    let mut ui_font = FontData::from_static(CANTARELL_REGULAR);
+    // Keep the outlines and fractional placement of small proportional glyphs.
+    ui_font.tweak.hinting = Some(false);
+    fonts.font_data.insert(name.clone(), Arc::new(ui_font));
+    fonts
+        .families
+        .entry(FontFamily::Proportional)
+        .or_default()
+        .insert(0, name);
 
     let bold = if let Some((regular, bold)) = custom {
         let name = "user-terminal".to_owned();
