@@ -42,9 +42,12 @@ drop events (such as X11 and macOS); Wayland file drag-and-drop depends on
 upstream `winit` support.
 
 Hover over an HTTP or HTTPS address on a terminal row to underline it.
-Right-click for **Open link** and **Copy link address**, or Ctrl-click to open
-it directly (Command-click also works on macOS). Use Shift-right-click when an
-application has enabled terminal mouse reporting. Plain-text recognition works
+Right-click opens the Teatime menu, including when a terminal application
+requests mouse input. Enable **Report right-clicks** under **Settings →
+Terminal & Scrollback** to send the button to those applications. In that case,
+use Shift-right-click for the Teatime menu.
+The menu offers **Open link** and **Copy link address**. Ctrl-click opens a link
+directly (Command-click also works on macOS). Plain-text recognition works
 on individual visible rows, including scrollback. For OSC 8 links, the
 context menu uses the configured destination even when the displayed text
 differs. Opening is available for HTTP and HTTPS destinations.

@@ -1187,6 +1187,19 @@ fn behavior_page(ui: &mut Ui, config: &mut Config, chrome: Chrome) {
         setting_row(
             ui,
             chrome,
+            "Report right-clicks",
+            "Send right-clicks to the terminal application when it requests mouse input. Shift-right-click opens the Teatime menu.",
+            |ui| {
+                ui.add_enabled(
+                    config.terminal.mouse_reporting,
+                    egui::Checkbox::without_text(&mut config.terminal.mouse_reporting_right_click),
+                );
+            },
+        );
+        ui.add_space(8.0);
+        setting_row(
+            ui,
+            chrome,
             "Copy on select",
             "Automatically copy selected terminal text to the clipboard",
             |ui| {

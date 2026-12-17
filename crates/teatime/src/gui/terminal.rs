@@ -1292,6 +1292,7 @@ impl Terminal {
         let events = ui.input(|input| input.events.clone());
         let tracking = config.terminal.mouse_reporting
             && screen.mouse_protocol_mode() != MouseProtocolMode::None;
+        let report_right_click = config.terminal.mouse_reporting_right_click;
         let shift = ui.input(|input| input.modifiers.shift);
         if style.accept_input
             && self.paste.is_none()
@@ -1335,7 +1336,10 @@ impl Terminal {
                     button,
                     pressed,
                     modifiers,
-                } if grid.contains(pos) => {
+                } if style.accept_input
+                    && grid.contains(pos)
+                    && ui.ctx().layer_id_at(pos) == Some(response.layer_id) =>
+                {
                     if button == PointerButton::Middle {
                         middle_press = (pressed && (!tracking || modifiers.shift)).then_some(pos);
                     }
@@ -1345,7 +1349,7 @@ impl Terminal {
                     let code = match button {
                         PointerButton::Primary => 0,
                         PointerButton::Middle => 1,
-                        PointerButton::Secondary => 2,
+                        PointerButton::Secondary if report_right_click => 2,
                         _ => continue,
                     };
                     if pressed || screen.mouse_protocol_mode() != MouseProtocolMode::Press {
@@ -1361,13 +1365,20 @@ impl Terminal {
                     self.paste_text(screen, text, Vec::new(), config);
                 }
                 Event::PointerMoved(pos)
-                    if tracking
+                    if style.accept_input
+                        && tracking
                         && !shift
                         && self.scroll.requested.is_none()
-                        && grid.contains(pos) =>
+                        && grid.contains(pos)
+                        && ui.ctx().layer_id_at(pos) == Some(response.layer_id) =>
                 {
-                    let (held, modifiers) =
-                        ui.input(|input| (input.pointer.any_down(), input.modifiers));
+                    let (held, modifiers) = ui.input(|input| {
+                        let pointer = &input.pointer;
+                        let held = pointer.primary_down()
+                            || pointer.button_down(PointerButton::Middle)
+                            || (report_right_click && pointer.secondary_down());
+                        (held, input.modifiers)
+                    });
                     let mode = screen.mouse_protocol_mode();
                     let point = position(pos);
                     if self.last_mouse != Some(point)
@@ -1389,7 +1400,7 @@ impl Terminal {
                     unit,
                     modifiers,
                     ..
-                } if response.hovered() && delta.y != 0.0 => {
+                } if style.accept_input && response.hovered() && delta.y != 0.0 => {
                     if tracking && !modifiers.shift && self.scroll.requested.is_none() {
                         if let Some(pos) = ui.input(|input| input.pointer.hover_pos()) {
                             self.send(mouse_bytes(
@@ -2874,7 +2885,7 @@ mod tests {
     }
 
     #[test]
-    fn terminal_context_menu_sizes_to_its_content_and_copies_the_right_clicked_address() {
+    fn terminal_context_menu_works_with_mouse_reporting_enabled() {
         use super::super::{Pane, PaneView, build_shortcut_hints, fonts, theme};
         use std::collections::BTreeMap;
 
@@ -2905,7 +2916,9 @@ mod tests {
             Launch::Attach,
         );
         let mut projection = Projection::new();
-        projection.parser.process(b"http://localhost");
+        projection
+            .parser
+            .process(b"\x1b[?1002h\x1b[?1006hhttp://localhost");
         let (_display_tx, display) = watch::channel(Display {
             status: Status::Attached,
             generation: 0,
@@ -2914,10 +2927,14 @@ mod tests {
             title: String::new(),
             hyperlinks: Vec::new(),
         });
+        let (input, mut inbox) = mpsc::channel(INPUT_QUEUE);
         terminal.display = display;
+        terminal.input = input;
         let mut terminals = BTreeMap::from([(session.clone(), terminal)]);
         let mut pane = Pane::Terminal(session.clone());
         let config = Config::default();
+        let mut forward_right_click = config.clone();
+        forward_right_click.terminal.mouse_reporting_right_click = true;
         let hints = build_shortcut_hints(&config);
         let padding = f32::from(config.appearance.padding);
         let region = Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0));
@@ -2940,7 +2957,9 @@ mod tests {
             zoomed: false,
             is_split: false,
         };
-        let mut frame = |events| {
+        let mut frame = |mut events: Vec<Event>, config, modifiers| {
+            view.config = config;
+            events.insert(0, Event::ModifiersChanged(modifiers));
             let mut output = ctx.run_ui(
                 egui::RawInput {
                     focused: true,
@@ -2953,11 +2972,11 @@ mod tests {
             output.textures_delta.clear();
             output
         };
-        let button_event = |pos, button, pressed| Event::PointerButton {
+        let button_event = |pos, button, pressed, modifiers| Event::PointerButton {
             pos,
             button,
             pressed,
-            modifiers: Modifiers::NONE,
+            modifiers,
         };
         let menu_text = |output: &egui::FullOutput, label| {
             output.shapes.iter().find_map(|shape| match &shape.shape {
@@ -2967,14 +2986,17 @@ mod tests {
                 _ => None,
             })
         };
-        frame(vec![]);
+        let mut show = |events| frame(events, &config, Modifiers::NONE);
+        let button = |pos, button, pressed| button_event(pos, button, pressed, Modifiers::NONE);
+        show(vec![]);
         let link = pos2(padding + 15.0, padding + 4.0);
-        frame(vec![
+        show(vec![
             Event::PointerMoved(link),
-            button_event(link, PointerButton::Secondary, true),
+            button(link, PointerButton::Secondary, true),
         ]);
-        frame(vec![button_event(link, PointerButton::Secondary, false)]);
-        let menu = frame(vec![]);
+        show(vec![button(link, PointerButton::Secondary, false)]);
+        let menu = show(vec![]);
+        assert!(inbox.try_recv().is_err());
         assert!(menu_text(&menu, "Open link").is_some());
         let copy_label = menu_text(&menu, "Copy").unwrap();
         let copy_hint = menu_text(&menu, "Ctrl+Shift+C").unwrap();
@@ -2985,22 +3007,64 @@ mod tests {
         assert!((copy_hint.right() - find_hint.right()).abs() < 0.5);
         assert!((207.0..240.0).contains(&(copy_hint.right() - copy_label.left())));
         let copy = menu_text(&menu, "Copy link address").unwrap().center();
-        frame(vec![
+        show(vec![
             Event::PointerMoved(copy),
-            button_event(copy, PointerButton::Primary, true),
+            button(copy, PointerButton::Primary, true),
         ]);
-        let output = frame(vec![button_event(copy, PointerButton::Primary, false)]);
+        let output = show(vec![button(copy, PointerButton::Primary, false)]);
         assert!(output.platform_output.commands.iter().any(|command| {
             matches!(command, egui::OutputCommand::CopyText(text) if text == "http://localhost")
         }));
+        assert!(inbox.try_recv().is_err());
 
         let blank = pos2(450.0, 50.0);
-        frame(vec![Event::PointerMoved(blank)]);
-        frame(vec![button_event(blank, PointerButton::Secondary, true)]);
-        frame(vec![button_event(blank, PointerButton::Secondary, false)]);
-        let menu = frame(vec![]);
-        assert!(menu_text(&menu, "Copy").is_some());
+        show(vec![Event::PointerMoved(blank)]);
+        show(vec![button(blank, PointerButton::Secondary, true)]);
+        show(vec![button(blank, PointerButton::Secondary, false)]);
+        let menu = show(vec![]);
+        let copy = menu_text(&menu, "Copy").unwrap().center();
         assert!(menu_text(&menu, "Copy link address").is_none());
+        show(vec![
+            Event::PointerMoved(copy),
+            button(copy, PointerButton::Primary, true),
+        ]);
+        show(vec![button(copy, PointerButton::Primary, false)]);
+        assert!(inbox.try_recv().is_err());
+
+        show(vec![Event::PointerMoved(blank)]);
+        for (mouse_button, code, preferences) in [
+            (PointerButton::Primary, 0, &config),
+            (PointerButton::Secondary, 2, &forward_right_click),
+        ] {
+            for (pressed, suffix) in [(true, b'M'), (false, b'm')] {
+                frame(
+                    vec![button(blank, mouse_button, pressed)],
+                    preferences,
+                    Modifiers::NONE,
+                );
+                let (_, bytes) = inbox.try_recv().unwrap();
+                assert!(bytes.starts_with(format!("\x1b[<{code};").as_bytes()));
+                assert_eq!(bytes.last(), Some(&suffix));
+            }
+        }
+        let closed = frame(vec![], &forward_right_click, Modifiers::NONE);
+        assert!(menu_text(&closed, "Copy").is_none());
+
+        for pressed in [true, false] {
+            frame(
+                vec![button_event(
+                    blank,
+                    PointerButton::Secondary,
+                    pressed,
+                    Modifiers::SHIFT,
+                )],
+                &forward_right_click,
+                Modifiers::SHIFT,
+            );
+        }
+        let menu = frame(vec![], &forward_right_click, Modifiers::NONE);
+        assert!(menu_text(&menu, "Copy").is_some());
+        assert!(inbox.try_recv().is_err());
     }
 
     #[test]

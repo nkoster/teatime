@@ -3665,8 +3665,9 @@ impl PaneView<'_> {
                             .layout(Layout::top_down(Align::Min)),
                     );
                     child.set_clip_rect(region);
-                    let tracking =
-                        self.config.terminal.mouse_reporting && terminal.mouse_tracking_active();
+                    let report_right_click = self.config.terminal.mouse_reporting
+                        && self.config.terminal.mouse_reporting_right_click
+                        && terminal.mouse_tracking_active();
                     let shift = ui.input(|i| i.modifiers.shift);
                     let (response, link) = terminal.show(&mut child, region, &style);
                     if response.clicked()
@@ -3683,7 +3684,9 @@ impl PaneView<'_> {
                     {
                         self.open_link = Some(uri.clone());
                     }
-                    if self.accept_input && (!tracking || shift || response.context_menu_opened()) {
+                    if self.accept_input
+                        && (!report_right_click || shift || response.context_menu_opened())
+                    {
                         let link_id = response.id.with("context-link");
                         if response.secondary_clicked() {
                             ui.ctx().data_mut(|data| data.insert_temp(link_id, link));
