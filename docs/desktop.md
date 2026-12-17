@@ -31,7 +31,8 @@ Drag selection skips trailing whitespace on each line and preserves indentation
 and spaces within the text.
 On X11 and Wayland desktops with primary selection support, middle-click a pane
 to paste the primary selection. Other applications can share this selection with
-Teatime. Use Shift with these gestures when a terminal application has enabled
+Teatime. Scrolling to a different position or pasting clears the highlight.
+Use Shift with these gestures when a terminal application has enabled
 mouse reporting. **Copy on select** also copies the text to the regular clipboard.
 
 Drag files from a file manager onto a Teatime window to paste their shell-quoted

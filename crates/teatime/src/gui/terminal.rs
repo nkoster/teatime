@@ -524,11 +524,18 @@ pub struct Terminal {
     scroll_cache: watch::Receiver<Arc<ScrollbackCache>>,
     scroll: ScrollViewport,
     focus_pending: bool,
-    selection: Option<((u16, u16), (u16, u16))>,
+    selection: Option<Selection>,
     paste: Option<Paste>,
     clipboard: Option<ClipboardRequest>,
     input_notice: Option<&'static str>,
     last_mouse: Option<(u16, u16)>,
+}
+
+#[derive(Clone, Copy)]
+struct Selection {
+    anchor: (u16, u16),
+    end: (u16, u16),
+    scroll_top: Option<u64>,
 }
 
 struct Projection {
@@ -888,6 +895,7 @@ impl Terminal {
             self.scroll.follow_live();
         }
         self.scroll.update(&cache, rows.get(), cols.get());
+        self.selection = self.visible_selection();
 
         let pointer = if response.clicked() || response.secondary_clicked() {
             response.interact_pointer_pos()
@@ -931,6 +939,7 @@ impl Terminal {
             self.interact(ui, &response, screen, &cache, grid, cell, style);
         }
         let request = self.scroll.update(&cache, rows.get(), cols.get());
+        self.selection = self.visible_selection();
         self.scroll_req.send_if_modified(|pending| {
             if request.is_none() && self.scroll.requested.is_some() || *pending == request {
                 return false;
@@ -1293,18 +1302,21 @@ impl Terminal {
             let primary = PointerButton::Primary;
             if response.double_clicked() && grid.contains(pointer) {
                 let (row, col) = point;
-                self.selection = self
-                    .row_source(screen, row)
-                    .word_at(col, cols.get())
-                    .map(|(start, end)| ((row, start), (row, end)));
+                if let Some((start, end)) = self.row_source(screen, row).word_at(col, cols.get()) {
+                    self.select((row, start), (row, end));
+                } else {
+                    self.selection = None;
+                }
                 self.publish_selection(ui, screen, config.terminal.copy_on_select);
             } else if response.drag_started_by(primary) {
                 let origin = ui
                     .input(|input| input.pointer.press_origin())
                     .map_or(point, position);
-                self.selection = Some((origin, point));
-            } else if response.dragged_by(primary) || response.drag_stopped_by(primary) {
-                self.selection = self.selection.map(|(first, _)| (first, point));
+                self.select(origin, point);
+            } else if (response.dragged_by(primary) || response.drag_stopped_by(primary))
+                && let Some(selection) = &mut self.selection
+            {
+                selection.end = point;
                 if response.drag_stopped_by(primary) {
                     self.publish_selection(ui, screen, config.terminal.copy_on_select);
                 }
@@ -1489,6 +1501,7 @@ impl Terminal {
     }
 
     fn finish_paste(&mut self, screen: &Screen, paste: Paste) {
+        self.selection = None;
         let mut bytes = paste_bytes(screen, &paste.text);
         bytes.extend(paste.after);
         self.send(bytes);
@@ -1518,9 +1531,24 @@ impl Terminal {
         };
     }
 
-    fn range(&self) -> Option<RangeInclusive<(u16, u16)>> {
+    fn select(&mut self, anchor: (u16, u16), end: (u16, u16)) {
+        self.selection = Some(Selection {
+            anchor,
+            end,
+            scroll_top: self.scroll.top,
+        });
+    }
+
+    fn visible_selection(&self) -> Option<Selection> {
+        // The endpoints are relative to the visible grid at selection time.
         self.selection
-            .map(|(anchor, end)| anchor.min(end)..=anchor.max(end))
+            .filter(|selection| selection.scroll_top == self.scroll.top)
+    }
+
+    fn range(&self) -> Option<RangeInclusive<(u16, u16)>> {
+        self.visible_selection().map(|selection| {
+            selection.anchor.min(selection.end)..=selection.anchor.max(selection.end)
+        })
     }
 
     fn row_source<'a>(&'a self, screen: &'a Screen, vrow: u16) -> RowSource<'a> {
@@ -3106,10 +3134,10 @@ mod tests {
             terminal.scroll.top = top;
             terminal.scroll.page = Arc::clone(&history);
 
-            terminal.selection = Some(((0, 7), (1, 11)));
+            terminal.select((0, 7), (1, 11));
             assert_eq!(terminal.selected_text(screen), None);
 
-            terminal.selection = Some(((2, 11), (0, 0)));
+            terminal.select((2, 11), (0, 0));
             assert_eq!(
                 terminal.selected_text(screen).as_deref(),
                 Some("  a  界\n\n  end")
@@ -3125,7 +3153,7 @@ mod tests {
             }
 
             for col in [5, 6] {
-                terminal.selection = Some(((0, col), (0, col)));
+                terminal.select((0, col), (0, col));
                 assert_eq!(terminal.selected_text(screen).as_deref(), Some("界"));
             }
         }
@@ -3134,7 +3162,7 @@ mod tests {
         let mut wrapped = vt100::Parser::new(size.rows(), size.cols(), 0);
         wrapped.process(b"ab  cd");
         terminal.scroll.follow_live();
-        terminal.selection = Some(((0, 0), (1, 3)));
+        terminal.select((0, 0), (1, 3));
         assert_eq!(
             terminal.selected_text(wrapped.screen()).as_deref(),
             Some("ab  cd")
@@ -3963,6 +3991,145 @@ fn scrollback_keeps_visible_page_until_new_anchor_and_confirms_live_edge() {
     viewport.move_lines(3);
     assert!(viewport.update(&advanced, 6, 80).is_some());
     assert_eq!(viewport.top, None);
+}
+
+#[test]
+fn middle_click_pastes_scrollback_selection_without_highlighting_live_text() {
+    let ctx = egui::Context::default();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let mut terminal = Terminal::spawn(
+        runtime.handle(),
+        &ctx,
+        egui::ViewportId::ROOT,
+        &Session {
+            name: "selection".into(),
+            host: None,
+        },
+        Connection {
+            target: Target::Local(PathBuf::new()),
+            local_state: PathBuf::new(),
+            auto_start: false,
+            scrollback_lines: 100,
+        },
+        Launch::Attach,
+    );
+    let size = Size::new(4, 40).unwrap();
+    let mut parser = vt100::Parser::new(size.rows(), size.cols(), 0);
+    parser.process(b"another-line\r\n\x1b[?2004h");
+    let screen = Arc::new(parser.screen().clone());
+    let (_display_tx, display) = watch::channel(Display {
+        status: Status::Attached,
+        generation: 0,
+        screen: Some(Arc::clone(&screen)),
+        pane_id: None,
+        title: String::new(),
+        hyperlinks: Vec::new(),
+    });
+    let (input, mut inbox) = mpsc::channel(INPUT_QUEUE);
+    terminal.display = display;
+    terminal.input = input;
+
+    let config = Config::default();
+    let theme = config::fallback_theme(true);
+    let style = Presentation {
+        config: &config,
+        theme,
+        chrome: Chrome::new(true),
+        opacity: 1.0,
+        active: true,
+        accept_input: true,
+        find_open: false,
+        pane_number: None,
+        search: None,
+        search_total_scrollback: None,
+    };
+    let region = Rect::from_min_size(Pos2::ZERO, vec2(400.0, 100.0));
+    let frame = |terminal: &mut Terminal, events| {
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                focused: true,
+                screen_rect: Some(region),
+                events,
+                ..Default::default()
+            },
+            |ui| {
+                terminal.show(ui, region, &style);
+            },
+        );
+        output.textures_delta.clear();
+        output
+    };
+
+    let path = "dir/values.yaml";
+    let mut history_parser = vt100::Parser::new(std::num::NonZeroU16::MIN, size.cols(), 0);
+    terminal.scroll.move_lines(1);
+    let request = terminal
+        .scroll
+        .request(size.rows().get(), size.cols().get());
+    let (_scroll_tx, cache) = watch::channel(Arc::new(ScrollbackCache {
+        live: 1,
+        rows: vec![Arc::new(RenderedRow::from_basic_ansi(
+            path,
+            size.cols().get(),
+            &mut history_parser,
+        ))],
+        request,
+        supported: true,
+        ..Default::default()
+    }));
+    terminal.scroll_cache = cache;
+    frame(&mut terminal, vec![]);
+    let cell_width = ctx
+        .fonts_mut(|fonts| fonts.glyph_width(&FontId::monospace(config.terminal.font_size), 'M'));
+    let padding = f32::from(config.appearance.padding);
+    let start = pos2(padding + cell_width * 0.5, padding + 2.0);
+    let end = start + vec2(cell_width * (path.len() - 1) as f32, 0.0);
+    let button = |pos, button, pressed| Event::PointerButton {
+        pos,
+        button,
+        pressed,
+        modifiers: Modifiers::NONE,
+    };
+    frame(
+        &mut terminal,
+        vec![
+            Event::PointerMoved(start),
+            button(start, PointerButton::Primary, true),
+        ],
+    );
+    frame(&mut terminal, vec![Event::PointerMoved(end)]);
+    let selected = frame(
+        &mut terminal,
+        vec![button(end, PointerButton::Primary, false)],
+    );
+    assert_eq!(terminal.selected_text(&screen).as_deref(), Some(path));
+    assert_eq!(
+        selected.platform_output.commands,
+        vec![egui::OutputCommand::TextSelectionSettled(path.into())]
+    );
+
+    let pasted = frame(
+        &mut terminal,
+        vec![
+            button(end, PointerButton::Middle, true),
+            Event::MiddleClickPaste {
+                pos: end,
+                text: path.into(),
+            },
+        ],
+    );
+    assert_eq!(
+        inbox.try_recv().unwrap().1,
+        b"\x1b[200~dir/values.yaml\x1b[201~"
+    );
+    assert_eq!(terminal.scroll.offset(), 0);
+    assert!(pasted.platform_output.commands.is_empty());
+    assert_eq!(terminal.selected_text(&screen), None);
+    assert!(!pasted.shapes.iter().any(|shape| matches!(
+        &shape.shape, egui::Shape::Rect(rect) if rect.fill == rgb(theme.selection)
+    )));
 }
 
 #[test]
