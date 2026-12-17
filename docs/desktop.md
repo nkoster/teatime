@@ -27,6 +27,8 @@ Visible terminal panes without keyboard focus use a subtle gray tint, including
 panes in inactive native windows.
 
 Double-click a word or drag with the left mouse button to select terminal text.
+Drag selection skips trailing whitespace on each line and preserves indentation
+and spaces within the text.
 On X11 and Wayland desktops with primary selection support, middle-click a pane
 to paste the primary selection. Other applications can share this selection with
 Teatime. Use Shift with these gestures when a terminal application has enabled

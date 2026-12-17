@@ -1,6 +1,6 @@
 use std::{
     io,
-    ops::Range,
+    ops::{Range, RangeInclusive},
     path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
@@ -326,23 +326,6 @@ impl RenderedRow {
             }
         }
         Self { cells }
-    }
-
-    fn plain_text_range(&self, start_col: u16, end_col_excl: u16) -> String {
-        let mut out = String::new();
-        let end = usize::from(end_col_excl).min(self.cells.len());
-        let start = usize::from(start_col).min(end);
-        for cell in &self.cells[start..end] {
-            if cell.wide_continuation {
-                continue;
-            }
-            if cell.contents.is_empty() {
-                out.push(' ');
-            } else {
-                out.push_str(&cell.contents);
-            }
-        }
-        out.trim_end().to_owned()
     }
 }
 
@@ -964,13 +947,15 @@ impl Terminal {
         } else {
             &[]
         };
-        let row_context = |vrow| RowRenderContext {
+        let row_context = |vrow, source: &RowSource<'_>| RowRenderContext {
             vrow,
             global_line: total_sb
                 .saturating_sub(scroll_offset)
                 .saturating_add(u32::from(vrow)),
             theme,
-            selection,
+            selection: selection
+                .as_ref()
+                .and_then(|range| source.selected_columns(vrow, cols.get(), range)),
             search: style.search,
             row_links,
             hover_link: hover_link.as_ref(),
@@ -992,7 +977,7 @@ impl Terminal {
                 cell,
                 cols.get(),
                 &row_source,
-                &row_context(vrow),
+                &row_context(vrow, &row_source),
                 &mut text,
             );
         }
@@ -1037,7 +1022,7 @@ impl Terminal {
                                 cell,
                                 screen,
                                 cur_col,
-                                &row_context(cur_row),
+                                &row_context(cur_row, &RowSource::Live(screen, cur_row)),
                                 &mut text,
                             );
                         }
@@ -1533,9 +1518,9 @@ impl Terminal {
         };
     }
 
-    fn range(&self) -> Option<((u16, u16), (u16, u16))> {
+    fn range(&self) -> Option<RangeInclusive<(u16, u16)>> {
         self.selection
-            .map(|(anchor, end)| (anchor.min(end), anchor.max(end)))
+            .map(|(anchor, end)| anchor.min(end)..=anchor.max(end))
     }
 
     fn row_source<'a>(&'a self, screen: &'a Screen, vrow: u16) -> RowSource<'a> {
@@ -1557,7 +1542,7 @@ impl Terminal {
     }
 
     fn publish_selection(&self, ui: &Ui, screen: &Screen, copy_on_select: bool) {
-        let Some(text) = self.selected_text(screen).filter(|text| !text.is_empty()) else {
+        let Some(text) = self.selected_text(screen) else {
             return;
         };
         if copy_on_select {
@@ -1568,28 +1553,22 @@ impl Terminal {
     }
 
     fn selected_text(&self, screen: &Screen) -> Option<String> {
-        let ((r1, c1), (r2, c2)) = self.range()?;
+        let range = self.range()?;
         let (rows, cols) = screen.size();
-        let r2 = r2.min(rows.get() - 1);
-        let c1 = c1.min(cols.get());
-        let end_col = (c2 + 1).min(cols.get());
-        if self.scroll.top.is_none() {
-            return Some(screen.contents_between(r1, c1, r2, end_col));
+        let last_row = range.end().0.min(rows.get() - 1);
+        let mut text = String::new();
+        let mut has_selected_cells = false;
+        for row in range.start().0..=last_row {
+            let source = self.row_source(screen, row);
+            if let Some(columns) = source.selected_columns(row, cols.get(), &range) {
+                source.write_text(&mut text, columns);
+                has_selected_cells = true;
+            }
+            if row < last_row && !source.wrapped() {
+                text.push('\n');
+            }
         }
-        let mut lines = Vec::new();
-        for vrow in r1..=r2 {
-            let start_col = if vrow == r1 { c1 } else { 0 };
-            let end_col_excl = if vrow == r2 { end_col } else { cols.get() };
-            lines.push(match self.row_source(screen, vrow) {
-                RowSource::Scrollback(row) => row.map_or_else(String::new, |row| {
-                    row.plain_text_range(start_col, end_col_excl)
-                }),
-                RowSource::Live(screen, row) => {
-                    screen.contents_between(row, start_col, row, end_col_excl)
-                }
-            });
-        }
-        Some(lines.join("\n"))
+        has_selected_cells.then_some(text)
     }
 }
 
@@ -1633,6 +1612,68 @@ impl RowSource<'_> {
             };
             (!continuation).then_some((col, contents, if wide { 2 } else { 1 }))
         })
+    }
+
+    fn wrapped(&self) -> bool {
+        matches!(self, Self::Live(screen, row) if screen.row_wrapped(*row))
+    }
+
+    fn selected_columns(
+        &self,
+        row: u16,
+        cols: u16,
+        selection: &RangeInclusive<(u16, u16)>,
+    ) -> Option<Range<u16>> {
+        let &(first_row, first_col) = selection.start();
+        let &(last_row, last_col) = selection.end();
+        if !(first_row..=last_row).contains(&row) {
+            return None;
+        }
+        let mut start = if row == first_row { first_col } else { 0 };
+        let mut end = if row == last_row {
+            last_col.saturating_add(1).min(cols)
+        } else {
+            cols
+        };
+        if start >= end {
+            return None;
+        }
+
+        // A space at a soft wrap belongs to the middle of the logical line.
+        let wrapped = self.wrapped();
+        let (col, _, width) = self.text_cells(0..cols).rfind(|&(_, text, _)| {
+            if wrapped {
+                !text.is_empty()
+            } else {
+                !text.trim_end().is_empty()
+            }
+        })?;
+        end = end.min(col + width);
+        if start >= end {
+            return None;
+        }
+
+        // Include both cells of a wide character when either half is selected.
+        if let Some(previous) = start.checked_sub(1)
+            && self
+                .text_cells(previous..start)
+                .any(|(_, _, width)| width == 2)
+        {
+            start = previous;
+        }
+        if self
+            .text_cells(end - 1..end)
+            .any(|(_, _, width)| width == 2)
+        {
+            end = (end + 1).min(cols);
+        }
+        Some(start..end)
+    }
+
+    fn write_text(&self, out: &mut String, columns: Range<u16>) {
+        for (_, contents, _) in self.text_cells(columns) {
+            out.push_str(if contents.is_empty() { " " } else { contents });
+        }
     }
 
     fn word_at(&self, col: u16, cols: u16) -> Option<(u16, u16)> {
@@ -1848,7 +1889,7 @@ struct RowRenderContext<'a> {
     vrow: u16,
     global_line: u32,
     theme: &'a Theme,
-    selection: Option<((u16, u16), (u16, u16))>,
+    selection: Option<Range<u16>>,
     search: Option<(&'a [SearchMatch], usize)>,
     row_links: &'a [HyperlinkSpan],
     hover_link: Option<&'a HyperlinkSpan>,
@@ -1863,7 +1904,7 @@ fn resolve_cell<'a>(
         vrow,
         global_line,
         theme,
-        selection,
+        ref selection,
         search,
         row_links,
         hover_link,
@@ -1903,7 +1944,9 @@ fn resolve_cell<'a>(
             RowSource::Scrollback(None) => return None,
         };
 
-    let selected = selection.is_some_and(|(first, last)| (first..=last).contains(&(vrow, col)));
+    let selected = selection
+        .as_ref()
+        .is_some_and(|columns| columns.contains(&col));
     let search_hit = search.and_then(|(matches, active_idx)| {
         matches.iter().enumerate().find_map(|(i, hit)| {
             (hit.line == global_line && col >= hit.col && col < hit.col.saturating_add(hit.len))
@@ -3016,6 +3059,89 @@ mod tests {
     }
 
     #[test]
+    fn selection_stops_at_text_in_live_rows_and_scrollback() {
+        let size = Size::new(4, 12).unwrap();
+        let cols = size.cols().get();
+        let lines = ["\x1b[3Ga\x1b[6G界  ", "   ", "  end  "];
+        let mut parser = vt100::Parser::new(size.rows(), size.cols(), 0);
+        parser.process(lines.join("\r\n").as_bytes());
+        let screen = parser.screen();
+        let ctx = egui::Context::default();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let mut terminal = Terminal::spawn(
+            runtime.handle(),
+            &ctx,
+            egui::ViewportId::ROOT,
+            &Session {
+                name: "selection".into(),
+                host: None,
+            },
+            Connection {
+                target: Target::Local(PathBuf::new()),
+                local_state: PathBuf::new(),
+                auto_start: false,
+                scrollback_lines: 0,
+            },
+            Launch::Attach,
+        );
+        let mut history_parser = vt100::Parser::new(std::num::NonZeroU16::MIN, size.cols(), 0);
+        let history = Arc::new(ScrollbackCache {
+            rows: lines
+                .iter()
+                .map(|line| {
+                    Arc::new(RenderedRow::from_basic_ansi(
+                        line,
+                        cols,
+                        &mut history_parser,
+                    ))
+                })
+                .collect(),
+            includes_live: true,
+            ..Default::default()
+        });
+
+        for top in [None, Some(0)] {
+            terminal.scroll.top = top;
+            terminal.scroll.page = Arc::clone(&history);
+
+            terminal.selection = Some(((0, 7), (1, 11)));
+            assert_eq!(terminal.selected_text(screen), None);
+
+            terminal.selection = Some(((2, 11), (0, 0)));
+            assert_eq!(
+                terminal.selected_text(screen).as_deref(),
+                Some("  a  界\n\n  end")
+            );
+            let range = terminal.range().unwrap();
+            for (row, expected) in [(0, Some(0..7)), (1, None), (2, Some(0..5))] {
+                assert_eq!(
+                    terminal
+                        .row_source(screen, row)
+                        .selected_columns(row, cols, &range),
+                    expected
+                );
+            }
+
+            for col in [5, 6] {
+                terminal.selection = Some(((0, col), (0, col)));
+                assert_eq!(terminal.selected_text(screen).as_deref(), Some("界"));
+            }
+        }
+
+        let size = Size::new(2, 4).unwrap();
+        let mut wrapped = vt100::Parser::new(size.rows(), size.cols(), 0);
+        wrapped.process(b"ab  cd");
+        terminal.scroll.follow_live();
+        terminal.selection = Some(((0, 0), (1, 3)));
+        assert_eq!(
+            terminal.selected_text(wrapped.screen()).as_deref(),
+            Some("ab  cd")
+        );
+    }
+
+    #[test]
     fn row_backgrounds_merge_across_wide_and_styled_cells() {
         let mut parser = vt100::Parser::new(
             std::num::NonZeroU16::new(2).unwrap(),
@@ -3046,7 +3172,7 @@ mod tests {
     }
 
     #[test]
-    fn rendered_row_parses_basic_sgr_and_copies_ranges() {
+    fn rendered_row_parses_basic_sgr() {
         let mut parser = vt100::Parser::new(
             std::num::NonZeroU16::new(1).unwrap(),
             std::num::NonZeroU16::new(30).unwrap(),
@@ -3057,8 +3183,6 @@ mod tests {
         assert!(row.cells[0].bold);
         assert!(row.cells[0].italic);
         assert_eq!(row.cells[0].fg, Color::Idx(1));
-        assert_eq!(row.plain_text_range(0, 11), "hello world");
-        assert_eq!(row.plain_text_range(6, 11), "world");
     }
 
     #[test]
