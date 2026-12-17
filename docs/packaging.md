@@ -33,4 +33,8 @@ service installation is available through systemd on Linux and LaunchAgents
 on macOS.
 
 The [platform workflow](../.github/workflows/platforms.yml) builds and tests
-Linux on x86_64 and aarch64 and uploads the packages as CI artifacts.
+Linux on x86_64 and aarch64 and uploads the packages as CI artifacts. Pushing a
+new annotated `v<major>.<minor>.<patch>` tag publishes those packages to GitHub
+Releases after both builds pass. The release uses the tag annotation as its
+notes and includes unversioned tarball aliases for the latest-release installer.
+See the release preparation instructions in [AGENTS.md](../AGENTS.md).
