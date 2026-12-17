@@ -8,7 +8,9 @@ use eframe::egui::{
 use teatime_config::migration::{Migration, Source};
 
 use super::{
-    SystemFonts, integration,
+    SystemFonts,
+    ascii_logo::AsciiLogo,
+    integration,
     terminal::rgb,
     theme::{
         Chrome, RADIUS_LG, RADIUS_MD, RADIUS_SM, destructive_button, draw_hairline_right, mark,
@@ -25,6 +27,16 @@ use crate::{
 pub(super) const WINDOW_SIZE: [f32; 2] = [960.0, 640.0];
 pub(super) const MIN_WINDOW_SIZE: [f32; 2] = [560.0, 400.0];
 
+const VERSION_TAG: &str = concat!("v", env!("CARGO_PKG_VERSION"));
+const WEBSITE_URL: &str = "https://teatime.w3b.net";
+const GITHUB_URL: &str = "https://github.com/nkoster/teatime";
+
+#[derive(Default)]
+pub struct SettingsOutcome {
+    pub reload: bool,
+    pub open_url: Option<String>,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Page {
     General,
@@ -36,6 +48,7 @@ enum Page {
     Remote,
     Server,
     Advanced,
+    About,
 }
 
 impl Page {
@@ -50,6 +63,7 @@ impl Page {
             Self::Remote => "Remote Hosts",
             Self::Server => "Server",
             Self::Advanced => "Advanced",
+            Self::About => "About",
         }
     }
 
@@ -64,6 +78,7 @@ impl Page {
             Self::Remote => "Saved SSH and Tailscale destinations for remote shells.",
             Self::Server => "Local headless daemon startup and socket location.",
             Self::Advanced => "Configuration files, live reload, and system integration.",
+            Self::About => "Teatime terminal emulator & persistent multiplexer.",
         }
     }
 }
@@ -91,6 +106,7 @@ pub struct Settings {
     bind_keys: String,
     bind_action: usize,
     feedback: Option<(String, bool)>,
+    ascii_logo: AsciiLogo,
 }
 
 impl Settings {
@@ -113,6 +129,7 @@ impl Settings {
             bind_keys: String::new(),
             bind_action: 0,
             feedback: None,
+            ascii_logo: AsciiLogo::new(),
         }
     }
 
@@ -128,7 +145,7 @@ impl Settings {
         paths: &Paths,
         desktop_file: &Path,
         persistence: Option<&str>,
-    ) -> bool {
+    ) -> SettingsOutcome {
         let compact = ui.available_width() < 720.0;
         let nav_panel = egui::Panel::left("settings-nav")
             .exact_size(if compact { 192.0 } else { 224.0 })
@@ -150,24 +167,46 @@ impl Settings {
                     );
                 });
                 ui.add_space(16.0);
-                egui::ScrollArea::vertical().show(ui, |ui| {
-                    for (group_idx, (group_name, pages)) in NAV_GROUPS.iter().enumerate() {
-                        if group_idx > 0 {
-                            ui.add_space(12.0);
-                        }
-                        section_heading(ui, chrome, group_name);
-                        for &page in *pages {
-                            if nav_item(ui, chrome, self.page == page, page.title()) {
-                                self.page = page;
-                                self.feedback = None;
+                let footer_height = 46.0;
+                let scroll_height = (ui.available_height() - footer_height).max(0.0);
+                egui::ScrollArea::vertical()
+                    .id_salt("settings-nav-scroll")
+                    .max_height(scroll_height)
+                    .show(ui, |ui| {
+                        for (group_idx, (group_name, pages)) in NAV_GROUPS.iter().enumerate() {
+                            if group_idx > 0 {
+                                ui.add_space(12.0);
+                            }
+                            section_heading(ui, chrome, group_name);
+                            for &page in *pages {
+                                if nav_item(ui, chrome, self.page == page, page.title()) {
+                                    self.page = page;
+                                    self.feedback = None;
+                                }
                             }
                         }
+                    });
+                ui.with_layout(Layout::bottom_up(Align::LEFT), |ui| {
+                    if nav_item_with_badge(
+                        ui,
+                        chrome,
+                        self.page == Page::About,
+                        Page::About.title(),
+                        Some(VERSION_TAG),
+                    ) {
+                        self.page = Page::About;
+                        self.feedback = None;
                     }
+                    ui.add_space(6.0);
+                    let (sep, _) =
+                        ui.allocate_exact_size(vec2(ui.available_width(), 1.0), Sense::hover());
+                    ui.painter()
+                        .hline(sep.x_range(), sep.center().y, chrome.hairline());
                 });
             });
         draw_hairline_right(ui, nav_panel.response.rect, chrome.edge);
 
-        let mut reload = false;
+        let mut outcome = SettingsOutcome::default();
         egui::CentralPanel::default()
             .frame(
                 Frame::new()
@@ -191,7 +230,7 @@ impl Settings {
                                 .size(13.0)
                                 .color(chrome.text_muted),
                         );
-                        if has_lua {
+                        if has_lua && self.page != Page::About {
                             ui.add_space(10.0);
                             Frame::new()
                                 .fill(chrome.accent_subtle)
@@ -233,7 +272,11 @@ impl Settings {
                             Page::Remote => self.remotes(ui, config, chrome),
                             Page::Server => self.server_page(ui, config, chrome),
                             Page::Advanced => {
-                                reload |= self.advanced_page(ui, config, chrome, paths, desktop_file);
+                                outcome.reload |=
+                                    self.advanced_page(ui, config, chrome, paths, desktop_file);
+                            }
+                            Page::About => {
+                                outcome.open_url = self.about_page(ui, effective, chrome);
                             }
                         }
 
@@ -269,7 +312,7 @@ impl Settings {
                                                     ))
                                                     .clicked()
                                                 {
-                                                    reload = true;
+                                                    outcome.reload = true;
                                                 }
                                             },
                                         );
@@ -278,7 +321,7 @@ impl Settings {
                         }
                     });
             });
-        reload
+        outcome
     }
 
     pub fn refresh_paths(&mut self, previous: &Config, live: &Config) {
@@ -1038,9 +1081,124 @@ impl Settings {
         });
         reload
     }
+
+    fn about_page(&mut self, ui: &mut Ui, effective: &Config, chrome: Chrome) -> Option<String> {
+        let mut open_url = None;
+        let theme = selected_theme(ui.ctx(), effective);
+        self.ascii_logo.show(ui, chrome, theme);
+
+        ui.add_space(12.0);
+        chrome.card_frame().show(ui, |ui| {
+            ui.horizontal(|ui| {
+                mark(ui, chrome, 28.0);
+                ui.add_space(6.0);
+                ui.vertical(|ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("Teatime")
+                                .size(16.0)
+                                .strong()
+                                .color(chrome.text),
+                        );
+                        Frame::new()
+                            .fill(chrome.base)
+                            .stroke(Stroke::new(1.0, chrome.edge))
+                            .corner_radius(CornerRadius::same(RADIUS_SM))
+                            .inner_margin(Margin::symmetric(6, 2))
+                            .show(ui, |ui| {
+                                ui.label(
+                                    RichText::new(VERSION_TAG)
+                                        .monospace()
+                                        .size(11.5)
+                                        .color(chrome.accent),
+                                );
+                            });
+                    });
+                    ui.label(
+                        RichText::new("It's terminal o'clock!")
+                            .size(12.0)
+                            .color(chrome.text_muted),
+                    );
+                });
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui
+                        .add(secondary_button(chrome, "Copy version").min_size(vec2(96.0, 26.0)))
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .clicked()
+                    {
+                        let info = format!(
+                            "teatime {} (protocol {})",
+                            env!("CARGO_PKG_VERSION"),
+                            teatime_protocol::VERSION
+                        );
+                        ui.ctx().copy_text(info);
+                        self.feedback = Some(("Version info copied to clipboard.".into(), false));
+                    }
+                });
+            });
+
+            ui.add_space(10.0);
+            let (sep, _) = ui.allocate_exact_size(vec2(ui.available_width(), 1.0), Sense::hover());
+            ui.painter()
+                .hline(sep.x_range(), sep.center().y, chrome.hairline());
+            ui.add_space(10.0);
+
+            let protocol_label = format!("v{}", teatime_protocol::VERSION);
+            for (label, value) in [
+                ("Version", env!("CARGO_PKG_VERSION")),
+                ("Wire protocol", protocol_label.as_str()),
+                ("License", "MIT"),
+            ] {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(label).size(12.5).color(chrome.text_muted));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.label(
+                            RichText::new(value)
+                                .monospace()
+                                .size(12.5)
+                                .color(chrome.text),
+                        );
+                    });
+                });
+                ui.add_space(4.0);
+            }
+
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .add(secondary_button(chrome, "Website").min_size(vec2(84.0, 28.0)))
+                    .on_hover_text(WEBSITE_URL)
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .clicked()
+                {
+                    open_url = Some(WEBSITE_URL.to_owned());
+                }
+                if ui
+                    .add(secondary_button(chrome, "GitHub").min_size(vec2(84.0, 28.0)))
+                    .on_hover_text(GITHUB_URL)
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .clicked()
+                {
+                    open_url = Some(GITHUB_URL.to_owned());
+                }
+            });
+        });
+
+        open_url
+    }
 }
 
 fn nav_item(ui: &mut Ui, chrome: Chrome, selected: bool, label: &str) -> bool {
+    nav_item_with_badge(ui, chrome, selected, label, None)
+}
+
+fn nav_item_with_badge(
+    ui: &mut Ui,
+    chrome: Chrome,
+    selected: bool,
+    label: &str,
+    badge: Option<&str>,
+) -> bool {
     let desired = vec2(ui.available_width(), 28.0);
     let (rect, response) = ui.allocate_exact_size(desired, Sense::click());
     if selected {
@@ -1066,6 +1224,19 @@ fn nav_item(ui: &mut Ui, chrome: Chrome, selected: bool, label: &str) -> bool {
             chrome.text_muted
         },
     );
+    if let Some(badge) = badge {
+        ui.painter().text(
+            pos2(rect.right() - 10.0, rect.center().y),
+            Align2::RIGHT_CENTER,
+            badge,
+            FontId::monospace(11.0),
+            if selected {
+                chrome.accent
+            } else {
+                chrome.text_faint
+            },
+        );
+    }
     response
         .on_hover_cursor(egui::CursorIcon::PointingHand)
         .clicked()
@@ -1944,6 +2115,131 @@ mod tests {
                     "{label} is clipped at width {width}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn about_footer_and_page_render_without_clipping() {
+        let paths = Paths {
+            config: PathBuf::new(),
+            state: PathBuf::new(),
+            cache: PathBuf::new(),
+        };
+        let effective = Config::default();
+        let chrome = Chrome::new(true);
+        let ctx = egui::Context::default();
+        chrome.apply(
+            &ctx,
+            super::super::theme::terminal_text_transfer(selected_theme(&ctx, &effective)),
+        );
+        let mut config = effective.clone();
+        let mut settings = Settings::new(&config);
+        settings.page = Page::About;
+        let mut fonts = Some(SystemFonts::from_database(fontdb::Database::new()));
+
+        for [width, height] in [WINDOW_SIZE, MIN_WINDOW_SIZE] {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    vec2(width, height),
+                )),
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                settings.show(
+                    ui,
+                    &mut config,
+                    &effective,
+                    chrome,
+                    true,
+                    &mut fonts,
+                    &paths,
+                    &paths.desktop_file(),
+                    None,
+                );
+            });
+            output.textures_delta.clear();
+
+            // Sidebar footer is always visible and unclipped at both default and minimum height.
+            for label in ["About", VERSION_TAG] {
+                let (bounds, clip) = output
+                    .shapes
+                    .iter()
+                    .find_map(|clipped| match &clipped.shape {
+                        egui::Shape::Text(text) if text.galley.text() == label => {
+                            Some((text.visual_bounding_rect(), clipped.clip_rect))
+                        }
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| panic!("missing {label} at {width}x{height}"));
+                assert!(
+                    clip.contains_rect(bounds),
+                    "{label} is clipped at {width}x{height}"
+                );
+            }
+
+            // ASCII teapot rendered hundreds of glyph shapes.
+            let text_shapes = output
+                .shapes
+                .iter()
+                .filter(|clipped| matches!(clipped.shape, egui::Shape::Text(_)))
+                .count();
+            assert!(
+                text_shapes > 500,
+                "expected animated ASCII teapot glyphs, got only {text_shapes}"
+            );
+
+            // Lua override notice is hidden on the About page.
+            assert!(
+                !output.shapes.iter().any(|clipped| match &clipped.shape {
+                    egui::Shape::Text(text) => text.galley.text().contains("init.lua"),
+                    _ => false,
+                }),
+                "init.lua banner should not appear on About page"
+            );
+        }
+
+        // At default height, controls and project details render cleanly in view.
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                vec2(WINDOW_SIZE[0], 820.0),
+            )),
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(input, |ui| {
+            settings.show(
+                ui,
+                &mut config,
+                &effective,
+                chrome,
+                false,
+                &mut fonts,
+                &paths,
+                &paths.desktop_file(),
+                None,
+            );
+        });
+        output.textures_delta.clear();
+        for label in [
+            "Pulse",
+            "Pause",
+            "Copy version",
+            "Website",
+            "GitHub",
+            env!("CARGO_PKG_VERSION"),
+        ] {
+            let (bounds, clip) = output
+                .shapes
+                .iter()
+                .find_map(|clipped| match &clipped.shape {
+                    egui::Shape::Text(text) if text.galley.text() == label => {
+                        Some((text.visual_bounding_rect(), clipped.clip_rect))
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("missing About control {label}"));
+            assert!(clip.contains_rect(bounds), "{label} is clipped on About");
         }
     }
 }

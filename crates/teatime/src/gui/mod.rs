@@ -1,3 +1,4 @@
+mod ascii_logo;
 mod box_drawing;
 mod fonts;
 mod instance;
@@ -1045,7 +1046,7 @@ impl App {
             ctx.send_viewport_cmd(ViewportCommand::RequestPaste);
         }
         let before = self.preferences.clone();
-        if self.settings.show(
+        let outcome = self.settings.show(
             ui,
             &mut self.preferences,
             &self.config,
@@ -1055,7 +1056,11 @@ impl App {
             &self.paths,
             &self.desktop_file,
             self.config_error.as_deref(),
-        ) {
+        );
+        if let Some(url) = outcome.open_url {
+            self.browser.open(ui.ctx(), self.runtime.handle(), url);
+        }
+        if outcome.reload {
             self.reload_config_now(ui.ctx());
             self.settings = Settings::new(&self.preferences);
         }
