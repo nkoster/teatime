@@ -24,6 +24,15 @@ selected font and bundled fonts, Teatime loads installed system fonts on
 demand. The selected monospace font determines the terminal grid. If no font
 provides a Braille pattern, Teatime draws it within the cell.
 
+## Terminal cursor
+
+The cursor follows the active terminal theme's default text color. Open
+**Settings → Typography & Cursor → Cursor color** to choose **Custom** and
+pick a color for all panes, or choose **Theme color** to use the cursor color
+saved in each theme. Changes apply immediately. Select **Text color** to
+restore the default. In JSON and Lua, set `terminal.cursor_color` to
+`"foreground"`, `"theme"`, or a `"#RRGGBB"` color.
+
 ## init.lua
 
 ```lua

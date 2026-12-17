@@ -17,7 +17,7 @@ use super::{
 };
 use crate::{
     action::{Action, Direction, SplitDirection, TabMoveDirection},
-    config::{Config, Cursor, Icon, Interface, Remote, Scheme, Theme, Toolbar},
+    config::{Config, Cursor, CursorColor, Icon, Interface, Remote, Rgb, Scheme, Theme, Toolbar},
     keybind::BindingEntry,
     storage::Paths,
 };
@@ -407,12 +407,36 @@ impl Settings {
                     ui.checkbox(&mut config.terminal.cursor_blink, "");
                 },
             );
+            ui.add_space(8.0);
+            let theme = selected_theme(ui.ctx(), config);
+            let initial_color = config.terminal.cursor_color.resolve(theme);
+            setting_row(ui, chrome, "Cursor color", "", |ui| {
+                let color = &mut config.terminal.cursor_color;
+                egui::ComboBox::from_id_salt("terminal-cursor-color")
+                    .width(120.0)
+                    .selected_text(match color {
+                        CursorColor::Foreground => "Text color",
+                        CursorColor::Theme => "Theme color",
+                        CursorColor::Custom(_) => "Custom",
+                    })
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(color, CursorColor::Foreground, "Text color");
+                        ui.selectable_value(color, CursorColor::Theme, "Theme color");
+                        ui.selectable_value(color, CursorColor::Custom(initial_color), "Custom");
+                    });
+                if let CursorColor::Custom(color) = color {
+                    ui.color_edit_button_srgb(&mut color.0)
+                        .on_hover_text("Choose cursor color");
+                }
+            });
         });
 
         ui.add_space(12.0);
+        let theme = selected_theme(ui.ctx(), config);
         theme_preview(
             ui,
-            selected_theme(ui.ctx(), config),
+            theme,
+            config.terminal.cursor_color.resolve(theme),
             chrome,
             config.terminal.font_size,
         );
@@ -690,7 +714,13 @@ impl Settings {
         });
         ui.add_space(12.0);
         let current = selected_theme(ui.ctx(), config).clone();
-        theme_preview(ui, &current, chrome, config.terminal.font_size);
+        theme_preview(
+            ui,
+            &current,
+            config.terminal.cursor_color.resolve(&current),
+            chrome,
+            config.terminal.font_size,
+        );
         ui.add_space(10.0);
 
         let name = current.name.clone();
@@ -764,7 +794,7 @@ impl Settings {
                     }
                 });
                 ui.add_space(10.0);
-                theme_preview(ui, draft, chrome, config.terminal.font_size);
+                theme_preview(ui, draft, draft.cursor, chrome, config.terminal.font_size);
                 ui.add_space(10.0);
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if ui
@@ -1627,7 +1657,7 @@ pub fn selected_theme<'a>(ctx: &egui::Context, config: &'a Config) -> &'a Theme 
         .unwrap_or_else(|| crate::config::fallback_theme(dark))
 }
 
-fn theme_preview(ui: &mut Ui, theme: &Theme, chrome: Chrome, font: f32) {
+fn theme_preview(ui: &mut Ui, theme: &Theme, cursor_color: Rgb, chrome: Chrome, font: f32) {
     Frame::new()
         .fill(rgb(theme.background))
         .stroke(Stroke::new(1.0, chrome.edge_strong))
@@ -1655,7 +1685,6 @@ fn theme_preview(ui: &mut Ui, theme: &Theme, chrome: Chrome, font: f32) {
             for (text, color) in [
                 ("~/work  $ cargo test --workspace", theme.palette[6]),
                 ("test result: ok. 142 passed; 0 failed", theme.palette[2]),
-                ("~/work  $ ▋", theme.cursor),
             ] {
                 ui.label(
                     RichText::new(text)
@@ -1664,6 +1693,15 @@ fn theme_preview(ui: &mut Ui, theme: &Theme, chrome: Chrome, font: f32) {
                         .color(rgb(color)),
                 );
             }
+            let mut prompt = egui::text::LayoutJob::default();
+            for (text, color) in [("~/work  $ ", theme.foreground), ("▋", cursor_color)] {
+                prompt.append(
+                    text,
+                    0.0,
+                    egui::TextFormat::simple(FontId::monospace(font.min(18.0)), rgb(color)),
+                );
+            }
+            ui.label(prompt);
             ui.add_space(10.0);
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
@@ -1812,7 +1850,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn typography_controls_fit_the_settings_width() {
+    fn typography_controls_fit_and_allow_changing_cursor_color() {
         let paths = Paths {
             config: PathBuf::new(),
             state: PathBuf::new(),
@@ -1831,18 +1869,19 @@ mod tests {
         settings.page = Page::Typography;
         let mut fonts = Some(SystemFonts::from_database(fontdb::Database::new()));
 
-        for width in [WINDOW_SIZE[0], MIN_WINDOW_SIZE[0], WINDOW_SIZE[0]] {
+        let mut frame = |config: &mut Config, width, events| {
             let input = egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(
                     egui::Pos2::ZERO,
                     vec2(width, 760.0),
                 )),
+                events,
                 ..Default::default()
             };
             let mut output = ctx.run_ui(input, |ui| {
                 settings.show(
                     ui,
-                    &mut config,
+                    config,
                     &effective,
                     chrome,
                     false,
@@ -1853,29 +1892,64 @@ mod tests {
                 );
             });
             output.textures_delta.clear();
+            output
+        };
+        let label_bounds = |output: &egui::FullOutput, label| {
+            output
+                .shapes
+                .iter()
+                .find_map(|clipped| match &clipped.shape {
+                    egui::Shape::Text(text) if text.galley.text() == label => {
+                        Some((text.visual_bounding_rect(), clipped.clip_rect))
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("missing {label}"))
+        };
+        for width in [WINDOW_SIZE[0], MIN_WINDOW_SIZE[0], WINDOW_SIZE[0]] {
+            let output = frame(&mut config, width, vec![]);
             for label in [
                 "/fonts/mono.ttf",
                 "Apply file",
                 "Block",
                 "Beam",
                 "Underline",
+                "Cursor color",
+                "Text color",
             ] {
-                let (bounds, clip) = output
-                    .shapes
-                    .iter()
-                    .find_map(|clipped| match &clipped.shape {
-                        egui::Shape::Text(text) if text.galley.text() == label => {
-                            Some((text.visual_bounding_rect(), clipped.clip_rect))
-                        }
-                        _ => None,
-                    })
-                    .unwrap_or_else(|| panic!("missing {label} at width {width}"));
+                let (bounds, clip) = label_bounds(&output, label);
                 assert!(
                     clip.contains_rect(bounds),
                     "{label} is clipped at width {width}"
                 );
             }
         }
+
+        let output = frame(&mut config, WINDOW_SIZE[0], vec![]);
+        let mut click = |config: &mut Config, pos| {
+            let button = |pressed| egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            frame(
+                config,
+                WINDOW_SIZE[0],
+                vec![egui::Event::PointerMoved(pos), button(true)],
+            );
+            frame(config, WINDOW_SIZE[0], vec![button(false)]);
+            frame(config, WINDOW_SIZE[0], vec![])
+        };
+        let output = click(&mut config, label_bounds(&output, "Text color").0.center());
+        let output = click(&mut config, label_bounds(&output, "Custom").0.center());
+        assert_eq!(
+            config.terminal.cursor_color,
+            CursorColor::Custom(selected_theme(&ctx, &config).foreground)
+        );
+        let output = click(&mut config, label_bounds(&output, "Custom").0.center());
+        click(&mut config, label_bounds(&output, "Text color").0.center());
+        assert_eq!(config.terminal.cursor_color, CursorColor::Foreground);
     }
 
     #[test]

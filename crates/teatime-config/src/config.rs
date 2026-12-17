@@ -50,6 +50,26 @@ options!(Cursor {
     Underline
 });
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CursorColor {
+    #[default]
+    Foreground,
+    Theme,
+    #[serde(untagged)]
+    Custom(Rgb),
+}
+
+impl CursorColor {
+    pub fn resolve(self, theme: &Theme) -> Rgb {
+        match self {
+            Self::Foreground => theme.foreground,
+            Self::Theme => theme.cursor,
+            Self::Custom(color) => color,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Appearance {
@@ -110,6 +130,7 @@ pub struct Terminal {
     pub font_size: f32,
     pub line_height: f32,
     pub cursor: Cursor,
+    pub cursor_color: CursorColor,
     pub cursor_blink: bool,
     pub confirm_multiline_paste: bool,
     pub copy_on_select: bool,
@@ -127,6 +148,7 @@ impl Default for Terminal {
             font_size: 16.0,
             line_height: 1.3,
             cursor: Cursor::Block,
+            cursor_color: CursorColor::default(),
             cursor_blink: true,
             confirm_multiline_paste: true,
             copy_on_select: false,
@@ -693,6 +715,42 @@ mod tests {
         json["theme"]["palette"][1] = "red".into();
         storage::write(&path, &json).unwrap();
         assert!(Theme::import(&path).is_err());
+    }
+
+    #[test]
+    fn cursor_color_defaults_to_theme_foreground_and_saves_overrides() {
+        let temp = Temp::new();
+        let paths = temp.paths();
+        storage::write(&paths.config_file(), &serde_json::json!({"version": 3})).unwrap();
+        let mut config = Config::load(&paths).unwrap();
+        assert_eq!(config.terminal.cursor_color, CursorColor::Foreground);
+        for theme in config.themes() {
+            assert_eq!(
+                config.terminal.cursor_color.resolve(theme),
+                theme.foreground
+            );
+        }
+
+        let custom = Rgb::hex(0xFF8800);
+        for (setting, json) in [
+            (CursorColor::Custom(custom), "#FF8800"),
+            (CursorColor::Theme, "theme"),
+            (CursorColor::Foreground, "foreground"),
+        ] {
+            let previous = config.clone();
+            config.terminal.cursor_color = setting;
+            config.save(&paths, &previous).unwrap();
+            let saved = storage::read::<Value>(&paths.config_file())
+                .unwrap()
+                .unwrap();
+            assert_eq!(saved["terminal"]["cursor_color"], json);
+            assert_eq!(Config::load(&paths).unwrap(), config);
+        }
+        for theme in config.themes() {
+            assert_eq!(CursorColor::Theme.resolve(theme), theme.cursor);
+            assert_eq!(CursorColor::Custom(custom).resolve(theme), custom);
+        }
+        assert!(serde_json::from_value::<CursorColor>("#GG8800".into()).is_err());
     }
 
     #[test]

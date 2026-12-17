@@ -1088,7 +1088,7 @@ impl Terminal {
                 }
                 if visible {
                     let rect = cell_span_rect(grid.min, cell, cur_row, cur_col, cur_col + 1);
-                    let color = rgb(theme.cursor);
+                    let color = rgb(style.config.terminal.cursor_color.resolve(theme));
                     match (style.config.terminal.cursor, focused) {
                         (_, false) => {
                             painter.rect_stroke(
@@ -1114,8 +1114,8 @@ impl Terminal {
                                 grid.min,
                                 cell,
                                 screen,
-                                cur_col,
                                 &row_context(cur_row, &RowSource::Live(screen, cur_row)),
+                                color,
                                 &mut text,
                             );
                         }
@@ -2533,13 +2533,13 @@ fn render_block_cursor(
     origin: Pos2,
     cell_size: Vec2,
     screen: &Screen,
-    col: u16,
     ctx: &RowRenderContext<'_>,
+    color: Color32,
     text: &mut CellText<'_>,
 ) {
     let cols = screen.size().1.get();
     // The parser can report the column just past the right margin while waiting to wrap.
-    let mut col = col.min(cols - 1);
+    let mut col = screen.cursor_position().1.min(cols - 1);
     let source = RowSource::Live(screen, ctx.vrow);
     let mut cell = resolve_cell(&source, col, ctx);
     if cell.is_some_and(|cell| cell.wide_continuation)
@@ -2559,7 +2559,7 @@ fn render_block_cursor(
     let scale = painter.pixels_per_point();
     let bounds = rect.round_to_pixels(scale);
     let cursor = painter.with_clip_rect(bounds);
-    cursor.rect_filled(bounds, 0, rgb(ctx.theme.cursor));
+    cursor.rect_filled(bounds, 0, color);
     if let Some(mut cell) = cell.filter(ResolvedCell::has_foreground) {
         // Keep the original rectangle for layout. Only the overlay's color and clip change.
         cell.fg = rgb(ctx.theme.background);
@@ -3906,6 +3906,7 @@ mod tests {
         let origin = pos2(8.3, 5.5);
         let cell_size = vec2(9.625, 16.0);
         let theme = config::fallback_theme(true);
+        let cursor_color = rgb(config::CursorColor::default().resolve(theme));
         let row_ctx = RowRenderContext {
             vrow: 0,
             global_line: 0,
@@ -3948,8 +3949,8 @@ mod tests {
                         origin,
                         cell_size,
                         screen,
-                        *col,
                         &row_ctx,
+                        cursor_color,
                         &mut text,
                     );
                 });
@@ -3959,7 +3960,7 @@ mod tests {
                     .iter()
                     .position(|shape| matches!(
                         shape.shape,
-                        Shape::Rect(ref rect) if rect.fill == rgb(theme.cursor) && rect.rect == cursor_bounds
+                        Shape::Rect(ref rect) if rect.fill == rgb(theme.foreground) && rect.rect == cursor_bounds
                     ))
                     .expect("block cursor fills its entire span");
                 let normal: Vec<_> = output.shapes[..cursor_fill]
