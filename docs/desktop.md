@@ -31,8 +31,8 @@ Drag selection skips trailing whitespace on each line and preserves indentation
 and spaces within the text. Dragging past the top or bottom edge of a pane
 auto-scrolls through scrollback, and scrolling with the mouse wheel or keyboard
 while holding the left mouse button keeps extending the selection until you
-release it. Settled selections remain anchored to their scrollback lines;
-clicking or pasting clears the highlight.
+release it. Settled selections remain anchored to their scrollback lines.
+Clicking the terminal, typing into it, or pasting clears the highlight.
 On X11 and Wayland desktops with primary selection support, middle-click a pane
 to paste the primary selection. Other applications can share this selection with
 Teatime. Use Shift with these gestures when a terminal application has enabled

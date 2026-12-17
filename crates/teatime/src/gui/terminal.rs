@@ -750,6 +750,10 @@ impl Terminal {
     }
 
     pub fn send_raw(&mut self, bytes: Vec<u8>) {
+        if bytes.is_empty() {
+            return;
+        }
+        self.clear_selection();
         self.scroll.follow_live();
         self.send(bytes);
     }
@@ -879,8 +883,7 @@ impl Terminal {
             self.generation = display.generation;
             self.clipboard = None;
             self.paste = None;
-            self.selection = None;
-            self.drag_scroll_fraction = 0.0;
+            self.clear_selection();
             self.scroll.follow_live();
         }
         let theme = style.theme;
@@ -1429,8 +1432,7 @@ impl Terminal {
                 self.auto_scroll_selection(ui, screen, cache, grid, cell, pointer);
             }
         } else if allow_select && response.clicked_by(primary) {
-            self.selection = None;
-            self.drag_scroll_fraction = 0.0;
+            self.clear_selection();
         }
         let mut middle_press = None;
         let mut alt_text = false;
@@ -1544,15 +1546,13 @@ impl Terminal {
                     }
                 }
                 Event::Text(text) if focused => {
-                    self.scroll.follow_live();
                     let mut bytes = if alt_text { vec![0x1b] } else { Vec::new() };
                     bytes.extend(text.into_bytes());
-                    self.send(bytes);
+                    self.send_raw(bytes);
                     alt_text = false;
                 }
                 Event::Ime(egui::ImeEvent::Commit(text)) if focused => {
-                    self.scroll.follow_live();
-                    self.send(text.into_bytes());
+                    self.send_raw(text.into_bytes());
                 }
                 Event::Paste(text) if focused => {
                     let after = self
@@ -1594,8 +1594,7 @@ impl Terminal {
                     } else if key == Key::Paste {
                         self.trigger_paste(ui);
                     } else if let Some(bytes) = key_bytes(screen, key, modifiers) {
-                        self.scroll.follow_live();
-                        self.send(bytes);
+                        self.send_raw(bytes);
                     } else {
                         alt_text = modifiers.alt && !modifiers.ctrl && !modifiers.command;
                     }
@@ -1640,11 +1639,15 @@ impl Terminal {
     }
 
     fn finish_paste(&mut self, screen: &Screen, paste: Paste) {
-        self.selection = None;
-        self.drag_scroll_fraction = 0.0;
+        self.clear_selection();
         let mut bytes = paste_bytes(screen, &paste.text);
         bytes.extend(paste.after);
         self.send(bytes);
+    }
+
+    fn clear_selection(&mut self) {
+        self.selection = None;
+        self.drag_scroll_fraction = 0.0;
     }
 
     fn send(&mut self, bytes: Vec<u8>) {
@@ -4641,7 +4644,9 @@ fn terminal_views_route_input_and_tint_unfocused_panes() {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .build()
         .unwrap();
-    let screen = Arc::new(Projection::new().parser.screen().clone());
+    let mut projection = Projection::new();
+    projection.parser.process(b"selected text");
+    let screen = Arc::new(projection.parser.screen().clone());
     let mut panes: Vec<_> = (0..3)
         .map(|index| {
             let session = Session {
@@ -4740,17 +4745,33 @@ fn terminal_views_route_input_and_tint_unfocused_panes() {
                 display.status = Status::Attached;
             });
         }
-        let marker = format!("input-{index}");
-        frame(
-            &mut panes,
-            &mut ids,
-            active,
-            true,
-            vec![Event::Text(marker.clone())],
-        );
-        for (i, (_, _, receiver)) in panes.iter_mut().enumerate() {
+        let (event, expected): (_, &[u8]) = match index % 3 {
+            0 => (Event::Text("input".into()), b"input"),
+            1 => (
+                Event::Ime(egui::ImeEvent::Commit("é".into())),
+                "é".as_bytes(),
+            ),
+            _ => (
+                Event::Key {
+                    key: Key::D,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: Modifiers::CTRL,
+                },
+                b"\x04",
+            ),
+        };
+        for (terminal, _, _) in &mut panes {
+            terminal.select_with_drag((0, 0), (0, 7), Size::DEFAULT.cols().get(), false);
+        }
+        frame(&mut panes, &mut ids, active, true, vec![event]);
+        for (i, (terminal, _, receiver)) in panes.iter_mut().enumerate() {
             if i == active {
-                assert_eq!(receiver.try_recv().unwrap().1, marker.as_bytes());
+                assert_eq!(receiver.try_recv().unwrap().1, expected);
+                assert!(terminal.selection.is_none());
+            } else {
+                assert!(terminal.selection.is_some());
             }
             assert!(receiver.try_recv().is_err());
         }
