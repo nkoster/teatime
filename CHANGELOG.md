@@ -5,6 +5,13 @@ All notable changes to Teatime are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.4] - 2026-12-17
+
+### Fixed
+- **Terminal selection while typing**: Keyboard input now clears the selection
+  highlight in the active pane. Typing, committing IME text, and sending
+  control keys all clear the highlight before forwarding input to the shell.
+
 ## [0.1.3] - 2026-12-17
 
 ### Added
@@ -93,6 +100,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   multi-client attach with backpressure, and Linux release packaging (tarballs
   and `.deb`).
 
+[0.1.4]: https://github.com/nkoster/teatime/compare/v0.1.3...v0.1.4
 [0.1.3]: https://github.com/nkoster/teatime/compare/v0.1.2...v0.1.3
 [0.1.2]: https://github.com/nkoster/teatime/compare/v0.1.1...v0.1.2
 [0.1.1]: https://github.com/nkoster/teatime/compare/v0.1.0...v0.1.1

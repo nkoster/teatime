@@ -2,12 +2,12 @@
 # Teatime installer for Linux (x86_64 and aarch64)
 # Usage:
 #   curl -fsSL https://teatime.w3b.net/install.sh | sh
-#   curl -fsSL https://teatime.w3b.net/install.sh | sh -s -- --version v0.1.3
+#   curl -fsSL https://teatime.w3b.net/install.sh | sh -s -- --version v0.1.4
 set -eu
 
 REPO="${TEATIME_REPO:-nkoster/teatime}"
 VERSION="${TEATIME_VERSION:-latest}"
-FALLBACK_VERSION="v0.1.3"
+FALLBACK_VERSION="v0.1.4"
 PREFIX="${TEATIME_PREFIX:-$HOME/.local}"
 INSTALL_DESKTOP=1
 DRY_RUN=0
@@ -20,7 +20,7 @@ Usage:
   install.sh [OPTIONS]
 
 Options:
-  --version TAG   Install a specific release tag (e.g. v0.1.3). Default: latest
+  --version TAG   Install a specific release tag (e.g. v0.1.4). Default: latest
   --prefix DIR    Install prefix (binaries go in DIR/bin). Default: ~/.local
   --no-desktop    Skip installing the Linux desktop entry and icon
   --dry-run       Print planned actions without downloading or modifying files

@@ -33,7 +33,8 @@ one when the request leaves the version open.
    comparison link. The notes file is local and supplies the tag annotation.
 3. Run the checks in `PROJECT.md`, build the host packages with `make package`,
    and verify the binary version and package names against the website links.
-4. Commit the release files locally and create a new annotated `v<version>` tag
-   at that commit using `.stuff/release-notes.md` as its message. Verify the tag
-   target and report the commit, tag, notes, and package paths. The maintainer
-   can then push the branch and tag to trigger the release job.
+4. Commit the release files locally and create a new annotated tag at that
+   commit with `git tag -a v<version> --cleanup=verbatim -F .stuff/release-notes.md`.
+   Verify the tag target and that its annotation matches the notes file.
+   Report the commit, tag, notes, and package paths. The maintainer can then
+   push the branch and tag to trigger the release job.
