@@ -1,7 +1,11 @@
 (function () {
   "use strict";
 
-  const RELEASE_VERSION = "0.1.1";
+  const RELEASE_VERSION = (
+    document.documentElement.dataset.releaseVersion || "0.1.1"
+  )
+    .trim()
+    .replace(/^v/, "");
   const RELEASE_TAG = `v${RELEASE_VERSION}`;
   const RELEASE_BASE_URL = `https://github.com/nkoster/teatime/releases/download/${RELEASE_TAG}`;
   const INSTALL_SCRIPT_URL = "https://teatime.w3b.net/install.sh";
