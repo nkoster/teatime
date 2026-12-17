@@ -63,7 +63,10 @@ declarative API and no standard-library access. The daemon does not execute Lua.
 External imports read their input as configuration data and only apply compatible
 values and actions. See [ADR 0010](adr/0010-layered-configuration-and-lua.md).
 
-Agent setup embeds its skills and optional Codex hook in the local client.
-Installation uses the invoking user's provider directories. The Codex hook
-checks CLI availability and emits fixed text. Codex requires its own hook
-trust review. See [ADR 0012](adr/0012-agent-skill-and-hook-registry.md).
+Agent setup embeds its skills and optional provider startup hooks (`codex`,
+`claude`, `copilot`, `gemini`, `antigravity`, and `cursor`) in the local client.
+Installation uses the invoking user's provider directories. Each startup hook
+only checks CLI availability on `PATH` and emits fixed output without executing
+`teatime`. Each provider retains its own hook trust boundary (for example,
+Codex requires its own hook trust review). See
+[ADR 0012](adr/0012-agent-skill-and-hook-registry.md).

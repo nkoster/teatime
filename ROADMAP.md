@@ -147,7 +147,7 @@ Every feature and table entry in [FEATURES.md](FEATURES.md) is mapped below to i
 | Feature (`FEATURES.md`) | Status | Evidence in Codebase | Gap & Engineering Notes |
 |---|---|---|---|
 | Skill setup and installation status | **Implemented** | [Agent guide](docs/agents.md), `crates/teatime/src/skill.rs` | The installer embeds skills, compares SHA-256 hashes, and reports `unchanged` on idempotent runs. Check mode reports the on-disk status. |
-| Provider-specific paths and command hooks | **Implemented** | [ADR 0012](docs/adr/0012-agent-skill-and-hook-registry.md) | Codex is the default adapter and installs a startup hook. OpenCode uses its own skill directory and reports `skipped` for hooks. |
+| Provider-specific paths and command hooks | **Implemented** | [ADR 0012](docs/adr/0012-agent-skill-and-hook-registry.md) | Adapters for `codex` (default), `claude`, `copilot`, `gemini`, `antigravity`, and `cursor` install skills and startup hooks; `opencode` and generic `agents` (`~/.agents/skills`) install skills and report `skipped` for hooks. |
 | Scriptable terminal and configuration management | **Implemented** | `crates/teatime/src/main.rs`, `crates/teatime/tests/commands.rs` | JSON management results, GUI actions, bounded capture, and one-shot pane input use local or remote targets as appropriate. |
 | Agent-assisted migration and remote setup | **Implemented** | `packaging/skills/` | The bundled workflows use migration preview, validated import, remote deployment and connectivity checks. |
 

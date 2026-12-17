@@ -3,18 +3,39 @@
 ```sh
 teatime skill setup --check --json
 teatime skill setup --agent codex --json
+teatime skill setup --agent claude --json
+teatime skill setup --agent copilot --json
+teatime skill setup --agent gemini --json
+teatime skill setup --agent antigravity --json
+teatime skill setup --agent cursor --json
 teatime skill setup --agent opencode --json
+teatime skill setup --agent agents --json
 ```
 
-The Codex adapter is the default. It installs `teatime`, `teatime-migrate`,
-and `teatime-remote` under `$HOME/.agents/skills` and merges its startup
-hook into `$CODEX_HOME/hooks.json` (default `$HOME/.codex/hooks.json`).
-The hook reports Teatime CLI availability when `teatime` is on PATH.
-Review it in Codex with `/hooks`. OpenCode installs into
-`${XDG_CONFIG_HOME:-$HOME/.config}/opencode/skills` and reports hooks
-as `skipped`. Its compatibility discovery can also see skills in
-`$HOME/.agents/skills`. [Codex skills](https://learn.chatgpt.com/docs/build-skills),
-[Codex hooks](https://learn.chatgpt.com/docs/hooks), [OpenCode skills](https://opencode.ai/docs/skills/).
+All adapters install `teatime`, `teatime-migrate`, and `teatime-remote`:
+
+| Adapter | Skills directory | Startup hook |
+| --- | --- | --- |
+| `codex` (default) | `$HOME/.agents/skills` | Merges `SessionStart` into `${CODEX_HOME:-$HOME/.codex}/hooks.json` (review in Codex with `/hooks`). |
+| `claude` | `${CLAUDE_CONFIG_DIR:-$HOME/.claude}/skills` | Merges `SessionStart` into `${CLAUDE_CONFIG_DIR:-$HOME/.claude}/settings.json`. |
+| `copilot` | `${COPILOT_HOME:-$HOME/.copilot}/skills` | Writes a dedicated `sessionStart` file at `${COPILOT_HOME:-$HOME/.copilot}/hooks/teatime.json` emitting `additionalContext` JSON. |
+| `gemini` | `$HOME/.gemini/skills` | Merges a named `teatime` `SessionStart` handler into `$HOME/.gemini/settings.json` emitting `hookSpecificOutput.additionalContext` JSON. |
+| `antigravity` | `$HOME/.gemini/config/skills` | Merges a named `teatime` `SessionStart` entry into `$HOME/.gemini/config/hooks.json` emitting `injectSteps` protojson. |
+| `cursor` | `$HOME/.cursor/skills` | Merges `sessionStart` into `$HOME/.cursor/hooks.json` (`version: 1`) emitting `additional_context` JSON. |
+| `opencode` | `${XDG_CONFIG_HOME:-$HOME/.config}/opencode/skills` | `skipped` (OpenCode uses plugins; compatibility discovery also sees `$HOME/.agents/skills`). |
+| `agents` | `$HOME/.agents/skills` | `skipped` (generic Open Agent Skills target for Windsurf, Cline, Roo Code, Goose, Pi, Amp, and cross-tool discovery). |
+
+Each startup hook checks whether `teatime` is on `PATH` without executing the CLI
+and reports Teatime CLI availability using that provider's output contract.
+[Codex skills](https://learn.chatgpt.com/docs/build-skills),
+[Codex hooks](https://learn.chatgpt.com/docs/hooks),
+[Claude Code hooks](https://code.claude.com/docs/en/hooks),
+[GitHub Copilot hooks](https://docs.github.com/en/copilot/reference/hooks-configuration),
+[Gemini CLI hooks](https://geminicli.com/docs/hooks/reference/),
+[Antigravity skills](https://antigravity.google/docs/skills),
+[Antigravity hooks](https://antigravity.google/docs/hooks),
+[Cursor hooks](https://cursor.com/docs/agent/hooks),
+[OpenCode skills](https://opencode.ai/docs/skills/).
 
 Setup reports a top-level status and a status and expected SHA-256 for each
 managed artifact. Installation prints `installed`, `updated`, or

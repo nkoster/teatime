@@ -11,19 +11,36 @@ the pane actor. The same operations should work over the Unix socket and SSH.
 Use an in-process registry of provider adapters. Each adapter declares a
 skill destination and an optional hook configuration. The client embeds the
 same three Agent Skills documents for all adapters and installs them through
-`teatime skill setup`. Codex uses the standalone user hooks file and a
-`SessionStart` command that reports CLI availability. OpenCode uses its user
-skill directory and reports `skipped` for hooks. Its lifecycle extension
-mechanism uses plugins. See [Codex skill discovery](https://learn.chatgpt.com/docs/build-skills),
-[Codex hooks](https://learn.chatgpt.com/docs/hooks), and
+`teatime skill setup`. Grouped `SessionStart` adapters (`codex`, `claude`, and
+`gemini`) share one merge planner that updates only Teatime's managed handler
+inside `hooks.SessionStart` while preserving unrelated settings, events, and
+handlers: Codex writes `${CODEX_HOME:-$HOME/.codex}/hooks.json`, Claude Code
+writes `${CLAUDE_CONFIG_DIR:-$HOME/.claude}/settings.json`, and Gemini CLI
+writes `$HOME/.gemini/settings.json` with a 3000 ms timeout and strict
+`hookSpecificOutput.additionalContext` JSON output. GitHub Copilot CLI writes a
+dedicated `${COPILOT_HOME:-$HOME/.copilot}/hooks/teatime.json` file with
+`sessionStart` `additionalContext` JSON output. Antigravity merges a dedicated
+named `teatime` `SessionStart` entry into `$HOME/.gemini/config/hooks.json`
+emitting Antigravity's strict `injectSteps` protojson contract. Cursor merges a
+`sessionStart` command entry into `$HOME/.cursor/hooks.json` (`version: 1`)
+emitting `additional_context` JSON. OpenCode (`${XDG_CONFIG_HOME:-$HOME/.config}/opencode/skills`)
+and the generic `agents` target (`$HOME/.agents/skills`, covering Open Agent
+Skills harnesses such as Windsurf, Cline, Goose, Pi, and Amp) report `skipped`
+for hooks. See [Codex skill discovery](https://learn.chatgpt.com/docs/build-skills),
+[Codex hooks](https://learn.chatgpt.com/docs/hooks),
+[Claude Code hooks](https://code.claude.com/docs/en/hooks),
+[GitHub Copilot hooks](https://docs.github.com/en/copilot/reference/hooks-configuration),
+[Gemini CLI hooks](https://geminicli.com/docs/hooks/reference/),
+[Antigravity skills](https://antigravity.google/docs/skills) and [hooks](https://antigravity.google/docs/hooks),
+[Cursor hooks](https://cursor.com/docs/agent/hooks), and
 [OpenCode skills](https://opencode.ai/docs/skills/) and [plugins](https://opencode.ai/docs/plugins/).
 
 Compute SHA-256 from the installed and bundled skill bytes and from the
-canonical JSON representation of the managed hook handler. A provider lock
-serializes installers, and each modified file is replaced atomically. Use a
-dedicated startup group when adding the Codex hook and preserve unrelated
-settings, events, and handlers. The hook relies on Codex's own trust review
-and keeps configuration writes local to the selected adapter.
+canonical JSON representation of the managed hook definition. A provider lock
+serializes installers, and each modified file is replaced atomically. Each hook
+adapter preserves unrelated settings, events, and handlers, rejects incompatible
+schema structures without overwriting, relies on the target agent's own trust
+model, and keeps configuration writes local to the selected adapter.
 
 Negotiate the optional v1 `AGENT_IO` capability to expose capture and
 one-shot input over the existing authenticated transports. The server

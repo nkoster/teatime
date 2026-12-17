@@ -89,7 +89,8 @@ snapshot. Use a `tailscale://USER@HOST` destination for Tailscale SSH.
 See the [remote guide](docs/remote.md) for deployment and tailnet setup.
 
 Run `teatime skill setup` to install the Codex workflows for session control,
-migration and remote setup. Use `--agent opencode` for OpenCode. See the
+migration and remote setup, or pass `--agent` for `claude`, `copilot`, `gemini`,
+`antigravity`, `cursor`, `opencode`, or `agents`. See the
 [agent guide](docs/agents.md) for JSON commands, capture and pane input.
 
 On Linux, `make release` builds the workspace in release mode and installs both
