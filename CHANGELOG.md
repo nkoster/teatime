@@ -5,6 +5,42 @@ All notable changes to Teatime are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.2] - 2026-12-17
+
+### Added
+- **Agent skill and hook adapters**: `teatime skill setup` now supports
+  `claude`, `copilot`, `gemini`, `antigravity`, `cursor`, and `agents`
+  adapters alongside `codex` and `opencode`, with corresponding startup hook
+  configuration and documentation.
+- **Settings About page**: Added an **About** page in the GUI Settings window
+  featuring an animated ASCII logo, version information, and links to the
+  website and repository.
+
+### Changed
+- **Default dark interface and Obsidian palette**: The GUI now defaults to dark
+  mode (with Light and Automatic still selectable under **Settings → General →
+  Color scheme**), and the default Obsidian terminal foreground is softened to
+  `#AAAAAA`.
+- **UI typography and context menus**: Bundled Cantarell for sharper UI
+  typography and refined terminal context menu layout and width.
+
+### Fixed
+- **Right-click context menu during mouse reporting**: Right-clicking a
+  terminal pane now opens Teatime's context menu even when an application
+  requests mouse reporting. Added a **Report right-clicks** setting
+  (`mouse_reporting_right_click`) under **Settings → Terminal & Scrollback** to
+  forward right-clicks to terminal applications (with Shift-right-click opening
+  Teatime's menu).
+- **Terminal selection behavior**: Drag selection trims trailing whitespace on
+  each line while preserving indentation and internal spaces, and stale
+  selection highlights are cleared when scrolling or pasting.
+- **Backward tab stops (`CSI Z`)**: `teatimed` now honors backward tab stops in
+  the server terminal model so incremental prompt redraws preserve cursor
+  position and existing text, including across split sequences, repeated tab
+  stops, and screen margins.
+- **Website asset caching**: Cache-busted website stylesheet and scripts per
+  release version and read the release version from `www/index.html`.
+
 ## [0.1.1] - 2026-12-17
 
 ### Added
@@ -39,5 +75,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   multi-client attach with backpressure, and Linux release packaging (tarballs
   and `.deb`).
 
+[0.1.2]: https://github.com/nkoster/teatime/compare/v0.1.1...v0.1.2
 [0.1.1]: https://github.com/nkoster/teatime/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/nkoster/teatime/releases/tag/v0.1.0
