@@ -1,4 +1,5 @@
 use std::{
+    collections::BTreeMap,
     io,
     ops::{Range, RangeInclusive},
     path::{Path, PathBuf},
@@ -41,6 +42,10 @@ const INPUT_QUEUE: usize = 32;
 const MAX_PASTE: usize = 64 * 1024;
 const PRINTABLE_ASCII: usize = (b'~' - b' ' + 1) as usize;
 const SCROLL_WHEEL_LINES: f32 = 3.0;
+const MAX_SELECTED_ROWS: usize = 4096;
+const DRAG_SCROLL_BASE_LINES_PER_SEC: f32 = 6.0;
+const DRAG_SCROLL_OVERSHOOT_LINES_PER_SEC: f32 = 10.0;
+const DRAG_SCROLL_MAX_LINES_PER_SEC: f32 = 60.0;
 const INACTIVE_PANE_TINT: Color32 = Color32::from_rgba_unmultiplied_const(128, 128, 128, 40);
 const TERMINAL_FOCUS_FILTER: EventFilter = EventFilter {
     tab: true,
@@ -297,20 +302,14 @@ struct StyledCell {
 #[derive(Clone, Debug, Default)]
 struct RenderedRow {
     cells: Vec<StyledCell>,
+    wrapped: bool,
 }
 
 impl RenderedRow {
-    fn from_basic_ansi(ansi: &str, cols: u16, parser: &mut vt100::Parser) -> Self {
-        let cols_nz = std::num::NonZeroU16::new(cols.max(1)).unwrap_or(Size::DEFAULT.cols());
-        if parser.screen().size().1 != cols_nz {
-            *parser = vt100::Parser::new(std::num::NonZeroU16::new(1).unwrap(), cols_nz, 0);
-        }
-        parser.process(b"\x1b[0m\x1b[2J\x1b[H");
-        parser.process(ansi.as_bytes());
-        let screen = parser.screen();
+    fn from_screen_row(screen: &Screen, row: u16, cols: u16) -> Self {
         let mut cells = Vec::with_capacity(usize::from(cols));
         for col in 0..cols {
-            if let Some(cell) = screen.cell(0, col) {
+            if let Some(cell) = screen.cell(row, col) {
                 cells.push(StyledCell {
                     contents: cell.contents().to_owned(),
                     fg: cell.fgcolor(),
@@ -325,7 +324,22 @@ impl RenderedRow {
                 });
             }
         }
-        Self { cells }
+        Self {
+            cells,
+            wrapped: screen.row_wrapped(row),
+        }
+    }
+
+    fn from_basic_ansi(ansi: &str, cols: u16, parser: &mut vt100::Parser) -> Self {
+        let cols_nz = std::num::NonZeroU16::new(cols.max(1)).unwrap_or(Size::DEFAULT.cols());
+        if parser.screen().size().1 != cols_nz {
+            *parser = vt100::Parser::new(std::num::NonZeroU16::new(1).unwrap(), cols_nz, 0);
+        }
+        parser.process(b"\x1b[0m\x1b[2J\x1b[H");
+        parser.process(ansi.as_bytes());
+        let mut rendered = Self::from_screen_row(parser.screen(), 0, cols);
+        rendered.wrapped = false;
+        rendered
     }
 }
 
@@ -511,6 +525,14 @@ impl ScrollViewport {
     fn offset(&self) -> u32 {
         self.top.map_or(0, |top| (self.page.live - top) as u32)
     }
+
+    fn is_pending(&self) -> bool {
+        match self.requested {
+            None => false,
+            Some(ScrollbackPosition::BeforeLive(_)) => true,
+            Some(ScrollbackPosition::Line(req)) => self.top != Some(req),
+        }
+    }
 }
 
 pub struct Terminal {
@@ -525,17 +547,54 @@ pub struct Terminal {
     scroll: ScrollViewport,
     focus_pending: bool,
     selection: Option<Selection>,
+    drag_scroll_fraction: f32,
     paste: Option<Paste>,
     clipboard: Option<ClipboardRequest>,
     input_notice: Option<&'static str>,
     last_mouse: Option<(u16, u16)>,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SelectionSpan {
+    /// Endpoints relative to the live screen (`0..rows`) before scrolling into scrollback.
+    Live { anchor: (u16, u16), end: (u16, u16) },
+    /// Endpoints in monotonic absolute line numbers from `ScrollbackPage`.
+    /// `live` records the `page.live` line number used to map live rows when `scroll.top == None`.
+    Absolute {
+        anchor: (u64, u16),
+        end: (u64, u16),
+        live: u64,
+    },
+}
+
+#[derive(Clone, Debug)]
 struct Selection {
-    anchor: (u16, u16),
-    end: (u16, u16),
-    scroll_top: Option<u64>,
+    span: SelectionSpan,
+    dragging: bool,
+    captured_rows: BTreeMap<u64, Arc<RenderedRow>>,
+    cols: u16,
+}
+
+impl Selection {
+    fn range(&self) -> RangeInclusive<(u64, u16)> {
+        match self.span {
+            SelectionSpan::Live { anchor, end } => {
+                let first = anchor.min(end);
+                let last = anchor.max(end);
+                (u64::from(first.0), first.1)..=(u64::from(last.0), last.1)
+            }
+            SelectionSpan::Absolute { anchor, end, .. } => anchor.min(end)..=anchor.max(end),
+        }
+    }
+
+    fn visible_line(&self, scroll_top: Option<u64>, vrow: u16) -> Option<u64> {
+        match self.span {
+            SelectionSpan::Live { .. } => scroll_top.is_none().then_some(u64::from(vrow)),
+            SelectionSpan::Absolute { live, .. } => {
+                Some(scroll_top.unwrap_or(live).saturating_add(u64::from(vrow)))
+            }
+        }
+    }
 }
 
 struct Projection {
@@ -665,6 +724,7 @@ impl Terminal {
             scroll: ScrollViewport::default(),
             focus_pending: true,
             selection: None,
+            drag_scroll_fraction: 0.0,
             paste: None,
             clipboard: None,
             input_notice: None,
@@ -820,6 +880,7 @@ impl Terminal {
             self.clipboard = None;
             self.paste = None;
             self.selection = None;
+            self.drag_scroll_fraction = 0.0;
             self.scroll.follow_live();
         }
         let theme = style.theme;
@@ -895,7 +956,7 @@ impl Terminal {
             self.scroll.follow_live();
         }
         self.scroll.update(&cache, rows.get(), cols.get());
-        self.selection = self.visible_selection();
+        self.sync_selection(screen, cols.get());
 
         let pointer = if response.clicked() || response.secondary_clicked() {
             response.interact_pointer_pos()
@@ -939,7 +1000,25 @@ impl Terminal {
             self.interact(ui, &response, screen, &cache, grid, cell, style);
         }
         let request = self.scroll.update(&cache, rows.get(), cols.get());
-        self.selection = self.visible_selection();
+        self.sync_selection(screen, cols.get());
+        if matches!(display.status, Status::Attached)
+            && self.selection.as_ref().is_some_and(|s| s.dragging)
+        {
+            let pointer = response
+                .interact_pointer_pos()
+                .or_else(|| ui.input(|i| i.pointer.latest_pos()));
+            if let Some(pointer) = pointer {
+                let point = (
+                    ((pointer.y - grid.top()) / cell.y)
+                        .floor()
+                        .clamp(0.0, f32::from(rows.get() - 1)) as u16,
+                    ((pointer.x - grid.left()) / cell.x)
+                        .floor()
+                        .clamp(0.0, f32::from(cols.get() - 1)) as u16,
+                );
+                self.update_selection_end(screen, point, cols.get());
+            }
+        }
         self.scroll_req.send_if_modified(|pending| {
             if request.is_none() && self.scroll.requested.is_some() || *pending == request {
                 return false;
@@ -949,7 +1028,8 @@ impl Terminal {
         });
 
         let total_sb = style.search_total_scrollback.unwrap_or(cache.retained());
-        let selection = self.range();
+        let selection_range = self.range();
+        let scroll_top = self.scroll.top;
         let scroll_offset = self.scroll.offset();
         let row_links: &[HyperlinkSpan] = if scroll_offset == 0 {
             &display.hyperlinks
@@ -962,9 +1042,10 @@ impl Terminal {
                 .saturating_sub(scroll_offset)
                 .saturating_add(u32::from(vrow)),
             theme,
-            selection: selection
-                .as_ref()
-                .and_then(|range| source.selected_columns(vrow, cols.get(), range)),
+            selection: selection_range.as_ref().and_then(|range| {
+                let line = self.selection.as_ref()?.visible_line(scroll_top, vrow)?;
+                source.selected_columns(line, cols.get(), range)
+            }),
             search: style.search,
             row_links,
             hover_link: hover_link.as_ref(),
@@ -1294,36 +1375,62 @@ impl Terminal {
             && screen.mouse_protocol_mode() != MouseProtocolMode::None;
         let report_right_click = config.terminal.mouse_reporting_right_click;
         let shift = ui.input(|input| input.modifiers.shift);
-        if style.accept_input
-            && self.paste.is_none()
-            && (!tracking || shift)
-            && let Some(pointer) = response.interact_pointer_pos()
+        let primary = PointerButton::Primary;
+        let primary_down = ui.input(|input| input.pointer.primary_down());
+        let allow_select = style.accept_input && self.paste.is_none() && (!tracking || shift);
+        let active_drag = self.selection.as_ref().is_some_and(|s| s.dragging);
+        let pointer = response.interact_pointer_pos().or_else(|| {
+            active_drag
+                .then(|| ui.input(|i| i.pointer.latest_pos()))
+                .flatten()
+        });
+        if allow_select
+            && response.double_clicked()
+            && let Some(pointer) = pointer
+            && grid.contains(pointer)
         {
-            let point = position(pointer);
-            let primary = PointerButton::Primary;
-            if response.double_clicked() && grid.contains(pointer) {
-                let (row, col) = point;
-                if let Some((start, end)) = self.row_source(screen, row).word_at(col, cols.get()) {
-                    self.select((row, start), (row, end));
-                } else {
-                    self.selection = None;
-                }
-                self.publish_selection(ui, screen, config.terminal.copy_on_select);
-            } else if response.drag_started_by(primary) {
-                let origin = ui
-                    .input(|input| input.pointer.press_origin())
-                    .map_or(point, position);
-                self.select(origin, point);
-            } else if (response.dragged_by(primary) || response.drag_stopped_by(primary))
-                && let Some(selection) = &mut self.selection
-            {
-                selection.end = point;
-                if response.drag_stopped_by(primary) {
-                    self.publish_selection(ui, screen, config.terminal.copy_on_select);
-                }
-            } else if response.clicked_by(primary) {
+            let (row, col) = position(pointer);
+            if let Some((start, end)) = self.row_source(screen, row).word_at(col, cols.get()) {
+                self.select_with_drag((row, start), (row, end), cols.get(), false);
+            } else {
                 self.selection = None;
             }
+            self.drag_scroll_fraction = 0.0;
+            self.publish_selection(ui, screen, config.terminal.copy_on_select);
+        } else if !active_drag
+            && allow_select
+            && response.drag_started_by(primary)
+            && let Some(pointer) = pointer
+        {
+            let point = position(pointer);
+            let origin = ui
+                .input(|input| input.pointer.press_origin())
+                .map_or(point, position);
+            self.select_with_drag(origin, point, cols.get(), true);
+            self.drag_scroll_fraction = 0.0;
+            self.auto_scroll_selection(ui, screen, cache, grid, cell, pointer);
+        } else if active_drag
+            && (response.drag_stopped_by(primary)
+                || !primary_down
+                || !style.accept_input
+                || self.paste.is_some())
+        {
+            if let Some(pointer) = pointer {
+                self.update_selection_end(screen, position(pointer), cols.get());
+            }
+            if let Some(selection) = &mut self.selection {
+                selection.dragging = false;
+            }
+            self.drag_scroll_fraction = 0.0;
+            self.publish_selection(ui, screen, config.terminal.copy_on_select);
+        } else if active_drag && (response.dragged_by(primary) || primary_down) {
+            if let Some(pointer) = pointer {
+                self.update_selection_end(screen, position(pointer), cols.get());
+                self.auto_scroll_selection(ui, screen, cache, grid, cell, pointer);
+            }
+        } else if allow_select && response.clicked_by(primary) {
+            self.selection = None;
+            self.drag_scroll_fraction = 0.0;
         }
         let mut middle_press = None;
         let mut alt_text = false;
@@ -1400,8 +1507,18 @@ impl Terminal {
                     unit,
                     modifiers,
                     ..
-                } if style.accept_input && response.hovered() && delta.y != 0.0 => {
-                    if tracking && !modifiers.shift && self.scroll.requested.is_none() {
+                } if style.accept_input
+                    && (response.hovered()
+                        || response.dragged_by(primary)
+                        || self.selection.as_ref().is_some_and(|s| s.dragging))
+                    && delta.y != 0.0 =>
+                {
+                    let drag_active = self.selection.as_ref().is_some_and(|s| s.dragging);
+                    if tracking
+                        && !modifiers.shift
+                        && !drag_active
+                        && self.scroll.requested.is_none()
+                    {
                         if let Some(pos) = ui.input(|input| input.pointer.hover_pos()) {
                             self.send(mouse_bytes(
                                 screen,
@@ -1412,6 +1529,17 @@ impl Terminal {
                             ));
                         }
                     } else if !screen.alternate_screen() && cache.supported {
+                        if !drag_active
+                            && allow_select
+                            && response.is_pointer_button_down_on()
+                            && primary_down
+                            && let Some(origin_pos) = ui
+                                .input(|input| input.pointer.press_origin())
+                                .or_else(|| response.interact_pointer_pos())
+                        {
+                            let origin = position(origin_pos);
+                            self.select_with_drag(origin, origin, cols.get(), true);
+                        }
                         self.scroll.wheel(unit, delta.y, cell.y, rows.get());
                     }
                 }
@@ -1513,6 +1641,7 @@ impl Terminal {
 
     fn finish_paste(&mut self, screen: &Screen, paste: Paste) {
         self.selection = None;
+        self.drag_scroll_fraction = 0.0;
         let mut bytes = paste_bytes(screen, &paste.text);
         bytes.extend(paste.after);
         self.send(bytes);
@@ -1542,24 +1671,206 @@ impl Terminal {
         };
     }
 
+    #[cfg(test)]
     fn select(&mut self, anchor: (u16, u16), end: (u16, u16)) {
-        self.selection = Some(Selection {
-            anchor,
-            end,
-            scroll_top: self.scroll.top,
-        });
+        let cols = self.scroll.page.request.map_or(0, |req| req.cols);
+        self.select_with_drag(anchor, end, cols, false);
     }
 
-    fn visible_selection(&self) -> Option<Selection> {
-        // The endpoints are relative to the visible grid at selection time.
-        self.selection
-            .filter(|selection| selection.scroll_top == self.scroll.top)
+    fn select_with_drag(&mut self, anchor: (u16, u16), end: (u16, u16), cols: u16, dragging: bool) {
+        let span = if let Some(top) = self.scroll.top {
+            SelectionSpan::Absolute {
+                anchor: (top.saturating_add(u64::from(anchor.0)), anchor.1),
+                end: (top.saturating_add(u64::from(end.0)), end.1),
+                live: self.scroll.page.live,
+            }
+        } else {
+            SelectionSpan::Live { anchor, end }
+        };
+        let mut selection = Selection {
+            span,
+            dragging,
+            captured_rows: BTreeMap::new(),
+            cols,
+        };
+        if let SelectionSpan::Absolute { anchor, end, .. } = selection.span {
+            capture_page_rows(
+                &mut selection.captured_rows,
+                &self.scroll.page,
+                anchor.0,
+                end.0,
+            );
+        }
+        self.selection = Some(selection);
     }
 
-    fn range(&self) -> Option<RangeInclusive<(u16, u16)>> {
-        self.visible_selection().map(|selection| {
-            selection.anchor.min(selection.end)..=selection.anchor.max(selection.end)
-        })
+    fn sync_selection(&mut self, screen: &Screen, cols: u16) {
+        if screen.alternate_screen()
+            && matches!(
+                self.selection.as_ref().map(|s| s.span),
+                Some(SelectionSpan::Absolute { .. })
+            )
+        {
+            self.selection = None;
+            self.drag_scroll_fraction = 0.0;
+            return;
+        }
+        let Some(selection) = &mut self.selection else {
+            return;
+        };
+        if selection.cols != 0 && selection.cols != cols {
+            selection.captured_rows.clear();
+            selection.cols = cols;
+        }
+        match (selection.span, self.scroll.top) {
+            (SelectionSpan::Live { .. }, None) => {}
+            (SelectionSpan::Live { anchor, end }, Some(_)) => {
+                if selection.dragging {
+                    let live = self.scroll.page.live;
+                    let abs_anchor = (live.saturating_add(u64::from(anchor.0)), anchor.1);
+                    let abs_end = (live.saturating_add(u64::from(end.0)), end.1);
+                    selection.span = SelectionSpan::Absolute {
+                        anchor: abs_anchor,
+                        end: abs_end,
+                        live,
+                    };
+                    capture_page_rows(
+                        &mut selection.captured_rows,
+                        &self.scroll.page,
+                        abs_anchor.0,
+                        abs_end.0,
+                    );
+                    capture_live_rows(
+                        &mut selection.captured_rows,
+                        screen,
+                        live,
+                        abs_anchor.0,
+                        abs_end.0,
+                        cols,
+                    );
+                } else {
+                    self.selection = None;
+                }
+            }
+            (SelectionSpan::Absolute { anchor, end, .. }, Some(_)) => {
+                capture_page_rows(
+                    &mut selection.captured_rows,
+                    &self.scroll.page,
+                    anchor.0,
+                    end.0,
+                );
+            }
+            (
+                SelectionSpan::Absolute {
+                    anchor,
+                    end,
+                    ref mut live,
+                },
+                None,
+            ) => {
+                if self.scroll.page.request.is_some() {
+                    *live = self.scroll.page.live;
+                }
+                capture_page_rows(
+                    &mut selection.captured_rows,
+                    &self.scroll.page,
+                    anchor.0,
+                    end.0,
+                );
+            }
+        }
+    }
+
+    fn update_selection_end(&mut self, screen: &Screen, point: (u16, u16), cols: u16) {
+        let Some(selection) = &mut self.selection else {
+            return;
+        };
+        match &mut selection.span {
+            SelectionSpan::Live { end, .. } => {
+                *end = point;
+            }
+            SelectionSpan::Absolute { anchor, end, live } => {
+                let base = self.scroll.top.unwrap_or(*live);
+                *end = (base.saturating_add(u64::from(point.0)), point.1);
+                capture_page_rows(
+                    &mut selection.captured_rows,
+                    &self.scroll.page,
+                    anchor.0,
+                    end.0,
+                );
+                if self.scroll.top.is_none() {
+                    capture_live_rows(
+                        &mut selection.captured_rows,
+                        screen,
+                        *live,
+                        anchor.0,
+                        end.0,
+                        cols,
+                    );
+                }
+            }
+        }
+    }
+
+    fn auto_scroll_selection(
+        &mut self,
+        ui: &Ui,
+        screen: &Screen,
+        cache: &ScrollbackCache,
+        grid: Rect,
+        cell: Vec2,
+        pointer: Pos2,
+    ) {
+        if screen.alternate_screen() || !cache.supported {
+            self.drag_scroll_fraction = 0.0;
+            return;
+        }
+        let scroll_pending = self.scroll.is_pending();
+        if pointer.y < grid.top() {
+            let at_top = self
+                .scroll
+                .top
+                .is_some_and(|top| top <= self.scroll.page.first)
+                && self.scroll.requested == Some(ScrollbackPosition::Line(self.scroll.page.first));
+            if at_top || scroll_pending {
+                return;
+            }
+            let overshoot = grid.top() - pointer.y;
+            let dt = ui.input(|i| i.stable_dt).clamp(1.0 / 240.0, 0.1);
+            let rate = (DRAG_SCROLL_BASE_LINES_PER_SEC
+                + (overshoot / cell.y) * DRAG_SCROLL_OVERSHOOT_LINES_PER_SEC)
+                .min(DRAG_SCROLL_MAX_LINES_PER_SEC);
+            self.drag_scroll_fraction = self.drag_scroll_fraction.max(0.0) + rate * dt;
+            let whole = self.drag_scroll_fraction.floor() as i32;
+            if whole > 0 {
+                self.drag_scroll_fraction -= whole as f32;
+                self.scroll.move_lines(whole);
+            }
+            ui.ctx().request_repaint_after(Duration::from_millis(16));
+        } else if pointer.y >= grid.bottom() {
+            if self.scroll.requested.is_none() || scroll_pending {
+                self.drag_scroll_fraction = 0.0;
+                return;
+            }
+            let overshoot = pointer.y - grid.bottom();
+            let dt = ui.input(|i| i.stable_dt).clamp(1.0 / 240.0, 0.1);
+            let rate = (DRAG_SCROLL_BASE_LINES_PER_SEC
+                + (overshoot / cell.y) * DRAG_SCROLL_OVERSHOOT_LINES_PER_SEC)
+                .min(DRAG_SCROLL_MAX_LINES_PER_SEC);
+            self.drag_scroll_fraction = self.drag_scroll_fraction.min(0.0) - rate * dt;
+            let whole = self.drag_scroll_fraction.ceil() as i32;
+            if whole < 0 {
+                self.drag_scroll_fraction -= whole as f32;
+                self.scroll.move_lines(whole);
+            }
+            ui.ctx().request_repaint_after(Duration::from_millis(16));
+        } else {
+            self.drag_scroll_fraction = 0.0;
+        }
+    }
+
+    fn range(&self) -> Option<RangeInclusive<(u64, u16)>> {
+        self.selection.as_ref().map(Selection::range)
     }
 
     fn row_source<'a>(&'a self, screen: &'a Screen, vrow: u16) -> RowSource<'a> {
@@ -1572,6 +1883,38 @@ impl Terminal {
             return RowSource::Live(screen, vrow - self.scroll.offset() as u16);
         }
         RowSource::Live(screen, vrow)
+    }
+
+    fn selection_row_source<'a>(
+        &'a self,
+        screen: &'a Screen,
+        selection: &'a Selection,
+        line: u64,
+        live: u64,
+    ) -> RowSource<'a> {
+        let rows = u64::from(screen.size().0.get());
+        if self.scroll.top.is_none() && line >= live {
+            let offset = line - live;
+            if offset < rows {
+                return RowSource::Live(screen, offset as u16);
+            }
+        }
+        let page = &self.scroll.page;
+        if (page.includes_live || line < page.live)
+            && let Some(row) = page.row(line)
+        {
+            return RowSource::Scrollback(Some(row));
+        }
+        if let Some(row) = selection.captured_rows.get(&line) {
+            return RowSource::Scrollback(Some(row.as_ref()));
+        }
+        if line >= live {
+            let offset = line - live;
+            if offset < rows {
+                return RowSource::Live(screen, offset as u16);
+            }
+        }
+        RowSource::Scrollback(None)
     }
 
     fn copy(&self, ui: &Ui, screen: &Screen) {
@@ -1592,22 +1935,102 @@ impl Terminal {
     }
 
     fn selected_text(&self, screen: &Screen) -> Option<String> {
-        let range = self.range()?;
+        let selection = self.selection.as_ref()?;
+        let range = selection.range();
         let (rows, cols) = screen.size();
-        let last_row = range.end().0.min(rows.get() - 1);
         let mut text = String::new();
         let mut has_selected_cells = false;
-        for row in range.start().0..=last_row {
-            let source = self.row_source(screen, row);
-            if let Some(columns) = source.selected_columns(row, cols.get(), &range) {
-                source.write_text(&mut text, columns);
-                has_selected_cells = true;
+        match selection.span {
+            SelectionSpan::Live { .. } => {
+                if self.scroll.top.is_some() {
+                    return None;
+                }
+                let first_row = range.start().0 as u16;
+                let last_row = (range.end().0 as u16).min(rows.get() - 1);
+                for row in first_row..=last_row {
+                    let source = RowSource::Live(screen, row);
+                    if let Some(columns) =
+                        source.selected_columns(u64::from(row), cols.get(), &range)
+                    {
+                        source.write_text(&mut text, columns);
+                        has_selected_cells = true;
+                    }
+                    if row < last_row && !source.wrapped() {
+                        text.push('\n');
+                    }
+                }
             }
-            if row < last_row && !source.wrapped() {
-                text.push('\n');
+            SelectionSpan::Absolute { live, .. } => {
+                let first_line = range.start().0;
+                let last_line = range
+                    .end()
+                    .0
+                    .min(first_line.saturating_add((MAX_SELECTED_ROWS - 1) as u64));
+                for line in first_line..=last_line {
+                    let source = self.selection_row_source(screen, selection, line, live);
+                    if let Some(columns) = source.selected_columns(line, cols.get(), &range) {
+                        source.write_text(&mut text, columns);
+                        has_selected_cells = true;
+                    }
+                    if line < last_line && !source.wrapped() {
+                        text.push('\n');
+                    }
+                }
             }
         }
         has_selected_cells.then_some(text)
+    }
+}
+
+fn capture_page_rows(
+    captured: &mut BTreeMap<u64, Arc<RenderedRow>>,
+    page: &ScrollbackCache,
+    a: u64,
+    b: u64,
+) {
+    let min_line = a.min(b);
+    let max_line = a.max(b);
+    captured.retain(|&line, _| (min_line..=max_line).contains(&line));
+    if page.rows.is_empty() {
+        return;
+    }
+    let page_end = page.start.saturating_add(page.rows.len() as u64);
+    let from = min_line.max(page.start);
+    let to = max_line.saturating_add(1).min(page_end);
+    for line in from..to {
+        if captured.len() >= MAX_SELECTED_ROWS {
+            break;
+        }
+        if !captured.contains_key(&line)
+            && let Some(idx) = usize::try_from(line - page.start).ok()
+            && let Some(row) = page.rows.get(idx)
+        {
+            captured.insert(line, Arc::clone(row));
+        }
+    }
+}
+
+fn capture_live_rows(
+    captured: &mut BTreeMap<u64, Arc<RenderedRow>>,
+    screen: &Screen,
+    live: u64,
+    a: u64,
+    b: u64,
+    cols: u16,
+) {
+    let min_line = a.min(b);
+    let max_line = a.max(b);
+    let rows = u64::from(screen.size().0.get());
+    let from = min_line.max(live);
+    let to = max_line.saturating_add(1).min(live.saturating_add(rows));
+    for line in from..to {
+        if captured.len() >= MAX_SELECTED_ROWS {
+            break;
+        }
+        captured.entry(line).or_insert_with(|| {
+            let vrow = (line - live) as u16;
+            Arc::new(RenderedRow::from_screen_row(screen, vrow, cols))
+        });
     }
 }
 
@@ -1654,14 +2077,17 @@ impl RowSource<'_> {
     }
 
     fn wrapped(&self) -> bool {
-        matches!(self, Self::Live(screen, row) if screen.row_wrapped(*row))
+        match self {
+            Self::Live(screen, row) => screen.row_wrapped(*row),
+            Self::Scrollback(row) => row.is_some_and(|row| row.wrapped),
+        }
     }
 
     fn selected_columns(
         &self,
-        row: u16,
+        row: u64,
         cols: u16,
-        selection: &RangeInclusive<(u16, u16)>,
+        selection: &RangeInclusive<(u64, u16)>,
     ) -> Option<Range<u16>> {
         let &(first_row, first_col) = selection.start();
         let &(last_row, last_col) = selection.end();
@@ -3224,7 +3650,7 @@ mod tests {
                 assert_eq!(
                     terminal
                         .row_source(screen, row)
-                        .selected_columns(row, cols, &range),
+                        .selected_columns(u64::from(row), cols, &range),
                     expected
                 );
             }
@@ -4031,7 +4457,7 @@ fn scrollback_wheel_scales_by_unit_and_accumulates_touchpad_motion() {
 #[test]
 fn scrollback_keeps_visible_page_until_new_anchor_and_confirms_live_edge() {
     let mut viewport = ScrollViewport::default();
-    let empty_row = Arc::new(RenderedRow { cells: Vec::new() });
+    let empty_row = Arc::new(RenderedRow::default());
     let page = |request, first, live, start, count| {
         Arc::new(ScrollbackCache {
             first,
@@ -4539,4 +4965,385 @@ fn terminal_file_drop_routes_to_active_pane_even_when_unfocused() {
     );
     assert!(panes[1].1.try_recv().is_err());
     assert!(panes[1].0.paste.is_some());
+}
+
+#[test]
+fn drag_selection_auto_scrolls_and_extends_until_mouse_release() {
+    let ctx = egui::Context::default();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let mut terminal = Terminal::spawn(
+        runtime.handle(),
+        &ctx,
+        egui::ViewportId::ROOT,
+        &Session {
+            name: "drag-autoscroll".into(),
+            host: None,
+        },
+        Connection {
+            target: Target::Local(PathBuf::new()),
+            local_state: PathBuf::new(),
+            auto_start: false,
+            scrollback_lines: 100,
+        },
+        Launch::Attach,
+    );
+    let size = Size::new(4, 30).unwrap();
+    let cols = size.cols().get();
+    let mut parser = vt100::Parser::new(size.rows(), size.cols(), 0);
+    parser.process(b"live-0\r\nlive-1\r\nlive-2\r\nlive-3");
+    let screen = Arc::new(parser.screen().clone());
+    let (_display_tx, display) = watch::channel(Display {
+        status: Status::Attached,
+        generation: 0,
+        screen: Some(Arc::clone(&screen)),
+        pane_id: None,
+        title: String::new(),
+        hyperlinks: Vec::new(),
+    });
+    terminal.display = display;
+
+    let live_line: u64 = 12;
+    let mut history_parser = vt100::Parser::new(std::num::NonZeroU16::MIN, size.cols(), 0);
+    let all_rows: Vec<Arc<RenderedRow>> = (0..live_line)
+        .map(|i| format!("sb-{i:02}"))
+        .chain((0..4).map(|i| format!("live-{i}")))
+        .map(|text| {
+            Arc::new(RenderedRow::from_basic_ansi(
+                &text,
+                cols,
+                &mut history_parser,
+            ))
+        })
+        .collect();
+    let (scroll_tx, scroll_cache) = watch::channel(Arc::new(ScrollbackCache {
+        supported: true,
+        ..Default::default()
+    }));
+    terminal.scroll_cache = scroll_cache;
+
+    let config = Config::default();
+    let theme = config::fallback_theme(true);
+    let style = Presentation {
+        config: &config,
+        theme,
+        chrome: Chrome::new(true),
+        opacity: 1.0,
+        active: true,
+        accept_input: true,
+        find_open: false,
+        pane_number: None,
+        search: None,
+        search_total_scrollback: None,
+    };
+    let cell_height =
+        (config.terminal.font_size * config.terminal.line_height).max(config.terminal.font_size);
+    let padding = f32::from(config.appearance.padding);
+    let region = Rect::from_min_size(Pos2::ZERO, vec2(300.0, padding * 2.0 + cell_height * 4.0));
+    let mut now = 0.0_f64;
+    let mut run = |terminal: &mut Terminal, events: Vec<Event>| {
+        now += 0.05;
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                focused: true,
+                time: Some(now),
+                predicted_dt: 0.05,
+                screen_rect: Some(region),
+                events,
+                ..Default::default()
+            },
+            |ui| {
+                terminal.show(ui, region, &style);
+            },
+        );
+        output.textures_delta.clear();
+        if let Some(req) = *terminal.scroll_req.borrow() {
+            let _ = scroll_tx.send_replace(Arc::new(ScrollbackCache {
+                first: 0,
+                live: live_line,
+                start: 0,
+                rows: all_rows.clone(),
+                request: Some(req),
+                includes_live: true,
+                supported: true,
+            }));
+        }
+        output
+    };
+
+    run(&mut terminal, vec![]);
+    let cell_width = ctx
+        .fonts_mut(|fonts| fonts.glyph_width(&FontId::monospace(config.terminal.font_size), 'M'));
+    let button = |pos, pressed| Event::PointerButton {
+        pos,
+        button: PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    };
+
+    // Start dragging on live row 1 ("live-1") and drag above the top edge to auto-scroll into scrollback.
+    let anchor = pos2(padding + cell_width * 5.5, padding + cell_height * 1.5);
+    let above_top = pos2(padding + cell_width * 0.5, padding - cell_height * 2.0);
+    run(
+        &mut terminal,
+        vec![Event::PointerMoved(anchor), button(anchor, true)],
+    );
+    run(&mut terminal, vec![Event::PointerMoved(above_top)]);
+    for _ in 0..8 {
+        run(&mut terminal, vec![]);
+    }
+    assert!(
+        terminal.scroll.top.is_some(),
+        "dragging above the top edge should scroll into scrollback"
+    );
+    let top_after_scroll = terminal.scroll.top.unwrap();
+    assert!(
+        top_after_scroll < live_line,
+        "viewport top {top_after_scroll} should be above live line {live_line}"
+    );
+    assert!(
+        terminal.selection.as_ref().is_some_and(|s| s.dragging),
+        "selection must remain active while mouse button is held"
+    );
+
+    // Release mouse button; selection should settle with all scrolled lines through live-1.
+    let settled = run(&mut terminal, vec![button(above_top, false)]);
+    assert!(
+        terminal.selection.as_ref().is_some_and(|s| !s.dragging),
+        "selection should stop dragging on release"
+    );
+    let expected: String = (top_after_scroll..live_line)
+        .map(|i| format!("sb-{i:02}"))
+        .chain(["live-0".to_owned(), "live-1".to_owned()])
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert_eq!(
+        terminal.selected_text(&screen).as_deref(),
+        Some(expected.as_str())
+    );
+    assert_eq!(
+        settled.platform_output.commands,
+        vec![egui::OutputCommand::TextSelectionSettled(expected)]
+    );
+
+    // Now start dragging in scrollback and drag below the bottom edge to auto-scroll back to live.
+    let sb_anchor = pos2(padding + cell_width * 0.5, padding + cell_height * 0.5);
+    let below_bottom = pos2(
+        padding + cell_width * 5.5,
+        region.bottom() + cell_height * 2.0,
+    );
+    run(
+        &mut terminal,
+        vec![Event::PointerMoved(sb_anchor), button(sb_anchor, true)],
+    );
+    run(&mut terminal, vec![Event::PointerMoved(below_bottom)]);
+    for _ in 0..16 {
+        run(&mut terminal, vec![]);
+    }
+    assert_eq!(
+        terminal.scroll.top, None,
+        "dragging below the bottom edge should auto-scroll back to the live screen"
+    );
+    let settled_down = run(&mut terminal, vec![button(below_bottom, false)]);
+    let expected_down: String = (top_after_scroll..live_line)
+        .map(|i| format!("sb-{i:02}"))
+        .chain((0..4).map(|i| format!("live-{i}")))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert_eq!(
+        terminal.selected_text(&screen).as_deref(),
+        Some(expected_down.as_str())
+    );
+    assert_eq!(
+        settled_down.platform_output.commands,
+        vec![egui::OutputCommand::TextSelectionSettled(expected_down)]
+    );
+}
+
+#[test]
+fn drag_selection_persists_across_mouse_wheel_scrolling_and_pages() {
+    let ctx = egui::Context::default();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let mut terminal = Terminal::spawn(
+        runtime.handle(),
+        &ctx,
+        egui::ViewportId::ROOT,
+        &Session {
+            name: "wheel-select".into(),
+            host: None,
+        },
+        Connection {
+            target: Target::Local(PathBuf::new()),
+            local_state: PathBuf::new(),
+            auto_start: false,
+            scrollback_lines: 300,
+        },
+        Launch::Attach,
+    );
+    let size = Size::new(4, 30).unwrap();
+    let cols = size.cols().get();
+    let mut parser = vt100::Parser::new(size.rows(), size.cols(), 0);
+    parser.process(b"live-0\r\nlive-1\r\nlive-2\r\nlive-3");
+    let screen = Arc::new(parser.screen().clone());
+    let (_display_tx, display) = watch::channel(Display {
+        status: Status::Attached,
+        generation: 0,
+        screen: Some(Arc::clone(&screen)),
+        pane_id: None,
+        title: String::new(),
+        hyperlinks: Vec::new(),
+    });
+    terminal.display = display;
+
+    let live_line: u64 = 180;
+    let mut history_parser = vt100::Parser::new(std::num::NonZeroU16::MIN, size.cols(), 0);
+    let all_rows: Vec<Arc<RenderedRow>> = (0..live_line)
+        .map(|i| format!("row-{i:03}"))
+        .chain((0..4).map(|i| format!("live-{i}")))
+        .map(|text| {
+            Arc::new(RenderedRow::from_basic_ansi(
+                &text,
+                cols,
+                &mut history_parser,
+            ))
+        })
+        .collect();
+    let (scroll_tx, scroll_cache) = watch::channel(Arc::new(ScrollbackCache {
+        supported: true,
+        ..Default::default()
+    }));
+    terminal.scroll_cache = scroll_cache;
+
+    let config = Config::default();
+    let theme = config::fallback_theme(true);
+    let style = Presentation {
+        config: &config,
+        theme,
+        chrome: Chrome::new(true),
+        opacity: 1.0,
+        active: true,
+        accept_input: true,
+        find_open: false,
+        pane_number: None,
+        search: None,
+        search_total_scrollback: None,
+    };
+    let cell_height =
+        (config.terminal.font_size * config.terminal.line_height).max(config.terminal.font_size);
+    let padding = f32::from(config.appearance.padding);
+    let region = Rect::from_min_size(Pos2::ZERO, vec2(300.0, padding * 2.0 + cell_height * 4.0));
+    let deliver_page = |req: ScrollRequest| {
+        let target = match req.position {
+            ScrollbackPosition::BeforeLive(offset) => live_line.saturating_sub(u64::from(offset)),
+            ScrollbackPosition::Line(line) => line,
+        }
+        .clamp(0, live_line);
+        let start = target.saturating_sub(u64::from(req.before));
+        let end = start
+            .saturating_add(u64::from(req.limit))
+            .min(all_rows.len() as u64);
+        let rows = all_rows[start as usize..end as usize].to_vec();
+        let _ = scroll_tx.send_replace(Arc::new(ScrollbackCache {
+            first: 0,
+            live: live_line,
+            start,
+            rows,
+            request: Some(req),
+            includes_live: true,
+            supported: true,
+        }));
+    };
+    let mut now = 0.0_f64;
+    let mut run = |terminal: &mut Terminal, events: Vec<Event>| {
+        now += 0.02;
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                focused: true,
+                time: Some(now),
+                predicted_dt: 0.02,
+                screen_rect: Some(region),
+                events,
+                ..Default::default()
+            },
+            |ui| {
+                terminal.show(ui, region, &style);
+            },
+        );
+        output.textures_delta.clear();
+        if let Some(req) = *terminal.scroll_req.borrow() {
+            deliver_page(req);
+        }
+        output
+    };
+
+    run(&mut terminal, vec![]);
+    let cell_width = ctx
+        .fonts_mut(|fonts| fonts.glyph_width(&FontId::monospace(config.terminal.font_size), 'M'));
+    let button = |pos, pressed| Event::PointerButton {
+        pos,
+        button: PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    };
+
+    // Press without moving the pointer, then scroll up across multiple scrollback pages with the wheel.
+    let start_pos = pos2(padding + cell_width * 5.5, padding + cell_height * 0.5);
+    run(
+        &mut terminal,
+        vec![Event::PointerMoved(start_pos), button(start_pos, true)],
+    );
+    for _ in 0..55 {
+        run(
+            &mut terminal,
+            vec![Event::MouseWheel {
+                unit: MouseWheelUnit::Line,
+                delta: vec2(0.0, 1.0),
+                phase: egui::TouchPhase::Move,
+                modifiers: Modifiers::NONE,
+                source: egui::MouseWheelSource::Wheel,
+            }],
+        );
+    }
+    // Deliver any final in-flight page and release at column 0 of the top visible row.
+    run(&mut terminal, vec![]);
+    let top = terminal
+        .scroll
+        .top
+        .expect("should be scrolled into history");
+    assert!(
+        top + 128 < live_line,
+        "scrollback page ({top}..{}) should no longer include live line {live_line}",
+        top + 128
+    );
+
+    let end_pos = pos2(padding + cell_width * 0.5, padding + cell_height * 0.5);
+    let settled = run(
+        &mut terminal,
+        vec![Event::PointerMoved(end_pos), button(end_pos, false)],
+    );
+    let expected: String = (top..live_line)
+        .map(|i| format!("row-{i:03}"))
+        .chain(std::iter::once("live-0".to_owned()))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert_eq!(
+        terminal.selected_text(&screen).as_deref(),
+        Some(expected.as_str())
+    );
+    assert_eq!(
+        settled.platform_output.commands,
+        vec![egui::OutputCommand::TextSelectionSettled(expected)]
+    );
+
+    // Scrolling back to live with a settled scrollback-only selection does not highlight live rows.
+    terminal.select_with_drag((0, 0), (0, 6), cols, false);
+    terminal.scroll.follow_live();
+    let live_frame = run(&mut terminal, vec![]);
+    assert!(!live_frame.shapes.iter().any(|shape| matches!(
+        &shape.shape,
+        egui::Shape::Rect(rect) if rect.fill == rgb(theme.selection)
+    )));
 }
