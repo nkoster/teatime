@@ -1039,6 +1039,455 @@ fn skill_setup_checks_installs_and_merges_provider_files() {
 }
 
 #[test]
+fn skill_setup_installs_and_merges_antigravity_skills_and_hooks() {
+    use serde_json::{Value, json};
+
+    let fixture = Fixture::new();
+    let call = |args: &[&str], code| {
+        let output = fixture
+            .command(&["--json", "skill", "setup"])
+            .args(args)
+            .env("HOME", &fixture.0)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(code), "{output:?}");
+        serde_json::from_slice::<Value>(&output.stdout).unwrap()
+    };
+
+    let gemini_config = fixture.0.join(".gemini/config");
+    let skill = gemini_config.join("skills/teatime/SKILL.md");
+    let hooks_path = gemini_config.join("hooks.json");
+
+    assert_eq!(
+        call(&["--agent", "antigravity", "--check"], 3)["status"],
+        "missing"
+    );
+    assert!(!fixture.0.join(".gemini").exists());
+
+    fs::create_dir_all(&gemini_config).unwrap();
+    let unrelated = json!({
+        "PostToolUse": [
+            {
+                "matcher": "run_command",
+                "hooks": [{"type": "command", "command": "./scripts/lint.sh", "timeout": 10}]
+            }
+        ]
+    });
+    fs::write(
+        &hooks_path,
+        serde_json::to_vec(&json!({ "lint-checker": unrelated })).unwrap(),
+    )
+    .unwrap();
+
+    let installed = call(&["--agent", "antigravity"], 0);
+    assert_eq!(installed["agent"], "antigravity");
+    assert_eq!(installed["status"], "installed");
+    assert_eq!(installed["skills"][0]["path"], skill.to_str().unwrap());
+    assert_eq!(installed["hooks"]["status"], "installed");
+    assert_eq!(installed["hooks"]["path"], hooks_path.to_str().unwrap());
+    assert!(
+        gemini_config
+            .join("skills/teatime-migrate/SKILL.md")
+            .is_file()
+    );
+    assert!(
+        gemini_config
+            .join("skills/teatime-remote/SKILL.md")
+            .is_file()
+    );
+
+    let bytes = fs::read(&hooks_path).unwrap();
+    let hooks: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(hooks["lint-checker"], unrelated);
+    let session_start = hooks["teatime"]["SessionStart"].as_array().unwrap();
+    assert_eq!(session_start.len(), 1);
+    assert_eq!(session_start[0]["type"], "command");
+    assert_eq!(session_start[0]["timeout"], 3);
+    let command = session_start[0]["command"].as_str().unwrap();
+
+    let bin_dir = fixture.0.join("bin");
+    fs::create_dir(&bin_dir).unwrap();
+    std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_teatime"), bin_dir.join("teatime")).unwrap();
+    let ran_with_cli = Command::new("/bin/sh")
+        .args(["-c", command])
+        .env("PATH", &bin_dir)
+        .current_dir(&fixture.0)
+        .output()
+        .unwrap();
+    assert!(ran_with_cli.status.success(), "{ran_with_cli:?}");
+    let payload: Value = serde_json::from_slice(&ran_with_cli.stdout).unwrap();
+    assert!(
+        payload["injectSteps"][0]["systemMessage"]["systemMessage"]
+            .as_str()
+            .unwrap()
+            .starts_with("Teatime CLI is available.")
+    );
+
+    let empty_bin = fixture.0.join("empty-bin");
+    fs::create_dir(&empty_bin).unwrap();
+    let ran_without_cli = Command::new("/bin/sh")
+        .args(["-c", command])
+        .env("PATH", &empty_bin)
+        .current_dir(&fixture.0)
+        .output()
+        .unwrap();
+    assert!(ran_without_cli.status.success(), "{ran_without_cli:?}");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&ran_without_cli.stdout).unwrap(),
+        json!({})
+    );
+
+    let before = fs::metadata(&hooks_path).unwrap().modified().unwrap();
+    let rerun = call(&["--agent=antigravity"], 0);
+    assert_eq!(rerun["status"], "unchanged");
+    assert_eq!(rerun["hooks"]["sha256"], installed["hooks"]["sha256"]);
+    assert_eq!(fs::read(&hooks_path).unwrap(), bytes);
+    assert_eq!(
+        fs::metadata(&hooks_path).unwrap().modified().unwrap(),
+        before
+    );
+    assert_eq!(
+        call(&["--agent=antigravity", "--check"], 0)["status"],
+        "unchanged"
+    );
+
+    fs::write(
+        &hooks_path,
+        serde_json::to_vec(&json!({
+            "lint-checker": unrelated,
+            "teatime": { "SessionStart": [{"type": "command", "command": "echo stale"}] }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        call(&["--agent", "antigravity", "--check"], 3)["status"],
+        "outdated"
+    );
+    let updated = call(&["--agent", "antigravity"], 0);
+    assert_eq!(updated["status"], "updated");
+    assert_eq!(updated["hooks"]["status"], "updated");
+    let after_update: Value = serde_json::from_slice(&fs::read(&hooks_path).unwrap()).unwrap();
+    assert_eq!(after_update["lint-checker"], unrelated);
+    assert_eq!(
+        after_update["teatime"]["SessionStart"][0]["command"],
+        command
+    );
+
+    // Reject malformed hooks.json and non-object managed entries without overwriting.
+    for malformed in [
+        b"[]".as_slice(),
+        b"{not json".as_slice(),
+        b"{\"teatime\":[]}".as_slice(),
+    ] {
+        fs::write(&hooks_path, malformed).unwrap();
+        let failed = fixture
+            .command(&["--json", "skill", "setup", "--agent", "antigravity"])
+            .env("HOME", &fixture.0)
+            .output()
+            .unwrap();
+        assert!(!failed.status.success(), "{failed:?}");
+        assert_eq!(fs::read(&hooks_path).unwrap(), malformed);
+    }
+
+    let unknown = fixture
+        .command(&["skill", "setup", "--agent", "unknown"])
+        .env("HOME", &fixture.0)
+        .output()
+        .unwrap();
+    assert!(!unknown.status.success());
+    let stderr = String::from_utf8_lossy(&unknown.stderr);
+    for name in [
+        "codex",
+        "claude",
+        "copilot",
+        "gemini",
+        "antigravity",
+        "cursor",
+        "opencode",
+        "agents",
+    ] {
+        assert!(stderr.contains(name), "missing {name} in {stderr}");
+    }
+}
+
+#[test]
+fn skill_setup_supports_claude_copilot_gemini_cursor_and_agents() {
+    use serde_json::{Value, json};
+
+    let fixture = Fixture::new();
+    let claude_dir = fixture.0.join("claude-custom");
+    let copilot_dir = fixture.0.join("copilot-custom");
+    let bin_dir = fixture.0.join("bin");
+    let empty_bin = fixture.0.join("empty-bin");
+    fs::create_dir(&bin_dir).unwrap();
+    fs::create_dir(&empty_bin).unwrap();
+    std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_teatime"), bin_dir.join("teatime")).unwrap();
+
+    let call = |args: &[&str], code| {
+        let output = fixture
+            .command(&["--json", "skill", "setup"])
+            .args(args)
+            .env("HOME", &fixture.0)
+            .env("CLAUDE_CONFIG_DIR", &claude_dir)
+            .env("COPILOT_HOME", &copilot_dir)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(code), "{output:?}");
+        serde_json::from_slice::<Value>(&output.stdout).unwrap()
+    };
+    let run_hook = |cmd: &str, path_dir: &std::path::Path| {
+        let out = Command::new("/bin/sh")
+            .args(["-c", cmd])
+            .env("PATH", path_dir)
+            .current_dir(&fixture.0)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        out.stdout
+    };
+
+    // 1. Claude Code (`CLAUDE_CONFIG_DIR/skills` + `CLAUDE_CONFIG_DIR/settings.json`)
+    assert_eq!(
+        call(&["--agent", "claude", "--check"], 3)["status"],
+        "missing"
+    );
+    assert!(!claude_dir.exists());
+    fs::create_dir_all(&claude_dir).unwrap();
+    let claude_settings = claude_dir.join("settings.json");
+    let claude_unrelated =
+        json!({"matcher": "resume", "hooks": [{"type": "command", "command": "echo hi"}]});
+    fs::write(
+        &claude_settings,
+        serde_json::to_vec(&json!({
+            "model": "sonnet",
+            "hooks": {"SessionStart": [claude_unrelated], "Stop": []}
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let claude = call(&["--agent", "claude"], 0);
+    assert_eq!(claude["status"], "installed");
+    assert!(claude_dir.join("skills/teatime/SKILL.md").is_file());
+    let claude_doc: Value = serde_json::from_slice(&fs::read(&claude_settings).unwrap()).unwrap();
+    assert_eq!(claude_doc["model"], "sonnet");
+    assert_eq!(claude_doc["hooks"]["SessionStart"][0], claude_unrelated);
+    assert_eq!(claude_doc["hooks"]["Stop"], json!([]));
+    let claude_cmd = claude_doc["hooks"]["SessionStart"][1]["hooks"][0]["command"]
+        .as_str()
+        .unwrap();
+    assert!(
+        String::from_utf8_lossy(&run_hook(claude_cmd, &bin_dir))
+            .starts_with("Teatime CLI is available.")
+    );
+    assert!(run_hook(claude_cmd, &empty_bin).is_empty());
+    assert_eq!(call(&["--agent", "claude"], 0)["status"], "unchanged");
+    assert_eq!(
+        call(&["--agent", "claude", "--check"], 0)["status"],
+        "unchanged"
+    );
+
+    // 2. GitHub Copilot CLI (`COPILOT_HOME/skills` + `COPILOT_HOME/hooks/teatime.json`)
+    assert_eq!(
+        call(&["--agent", "copilot", "--check"], 3)["status"],
+        "missing"
+    );
+    assert!(!copilot_dir.exists());
+    let copilot_hooks_dir = copilot_dir.join("hooks");
+    fs::create_dir_all(&copilot_hooks_dir).unwrap();
+    let user_copilot_hook = copilot_hooks_dir.join("user.json");
+    fs::write(&user_copilot_hook, b"{\"version\":1,\"hooks\":{}}\n").unwrap();
+    let copilot = call(&["--agent", "copilot"], 0);
+    assert_eq!(copilot["status"], "installed");
+    assert!(copilot_dir.join("skills/teatime/SKILL.md").is_file());
+    let copilot_hook_path = copilot_hooks_dir.join("teatime.json");
+    let copilot_doc: Value =
+        serde_json::from_slice(&fs::read(&copilot_hook_path).unwrap()).unwrap();
+    assert_eq!(copilot_doc["version"], 1);
+    assert_eq!(copilot_doc["hooks"]["sessionStart"][0]["timeoutSec"], 3);
+    let copilot_cmd = copilot_doc["hooks"]["sessionStart"][0]["bash"]
+        .as_str()
+        .unwrap();
+    let copilot_out: Value = serde_json::from_slice(&run_hook(copilot_cmd, &bin_dir)).unwrap();
+    assert!(
+        copilot_out["additionalContext"]
+            .as_str()
+            .unwrap()
+            .starts_with("Teatime CLI is available.")
+    );
+    assert_eq!(
+        serde_json::from_slice::<Value>(&run_hook(copilot_cmd, &empty_bin)).unwrap(),
+        json!({})
+    );
+    assert_eq!(
+        fs::read(&user_copilot_hook).unwrap(),
+        b"{\"version\":1,\"hooks\":{}}\n"
+    );
+    assert_eq!(call(&["--agent", "copilot"], 0)["status"], "unchanged");
+    assert_eq!(
+        call(&["--agent", "copilot", "--check"], 0)["status"],
+        "unchanged"
+    );
+
+    // 3. Gemini CLI (`~/.gemini/skills` + `~/.gemini/settings.json`, coexisting with Antigravity)
+    assert_eq!(
+        call(&["--agent", "gemini", "--check"], 3)["status"],
+        "missing"
+    );
+    let gemini_settings = fixture.0.join(".gemini/settings.json");
+    fs::create_dir_all(fixture.0.join(".gemini")).unwrap();
+    fs::write(
+        &gemini_settings,
+        serde_json::to_vec(&json!({"theme": "Default"})).unwrap(),
+    )
+    .unwrap();
+    let gemini = call(&["--agent", "gemini"], 0);
+    assert_eq!(gemini["status"], "installed");
+    assert!(fixture.0.join(".gemini/skills/teatime/SKILL.md").is_file());
+    assert!(!fixture.0.join(".gemini/config").exists());
+    let gemini_doc: Value = serde_json::from_slice(&fs::read(&gemini_settings).unwrap()).unwrap();
+    assert_eq!(gemini_doc["theme"], "Default");
+    let gemini_handler = &gemini_doc["hooks"]["SessionStart"][0]["hooks"][0];
+    assert_eq!(gemini_handler["name"], "teatime");
+    assert_eq!(gemini_handler["timeout"], 3000);
+    let gemini_cmd = gemini_handler["command"].as_str().unwrap();
+    let gemini_out: Value = serde_json::from_slice(&run_hook(gemini_cmd, &bin_dir)).unwrap();
+    assert_eq!(
+        gemini_out["hookSpecificOutput"]["hookEventName"],
+        "SessionStart"
+    );
+    assert!(
+        gemini_out["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .unwrap()
+            .starts_with("Teatime CLI is available.")
+    );
+    assert_eq!(
+        serde_json::from_slice::<Value>(&run_hook(gemini_cmd, &empty_bin)).unwrap(),
+        json!({})
+    );
+    assert_eq!(call(&["--agent", "gemini"], 0)["status"], "unchanged");
+    assert_eq!(
+        call(&["--agent", "gemini", "--check"], 0)["status"],
+        "unchanged"
+    );
+
+    // 4. Cursor (`~/.cursor/skills` + `~/.cursor/hooks.json`)
+    assert_eq!(
+        call(&["--agent", "cursor", "--check"], 3)["status"],
+        "missing"
+    );
+    let cursor_dir = fixture.0.join(".cursor");
+    let cursor_hooks = cursor_dir.join("hooks.json");
+    fs::create_dir_all(&cursor_dir).unwrap();
+    let cursor_unrelated = json!({"command": "~/.cursor/hooks/custom.sh"});
+    fs::write(
+        &cursor_hooks,
+        serde_json::to_vec(&json!({
+            "version": 1,
+            "hooks": {
+                "sessionStart": [cursor_unrelated],
+                "preToolUse": []
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let cursor = call(&["--agent", "cursor"], 0);
+    assert_eq!(cursor["status"], "installed");
+    assert!(cursor_dir.join("skills/teatime/SKILL.md").is_file());
+    let cursor_doc: Value = serde_json::from_slice(&fs::read(&cursor_hooks).unwrap()).unwrap();
+    assert_eq!(cursor_doc["version"], 1);
+    assert_eq!(cursor_doc["hooks"]["sessionStart"][0], cursor_unrelated);
+    assert_eq!(cursor_doc["hooks"]["preToolUse"], json!([]));
+    let cursor_cmd = cursor_doc["hooks"]["sessionStart"][1]["command"]
+        .as_str()
+        .unwrap();
+    let cursor_out: Value = serde_json::from_slice(&run_hook(cursor_cmd, &bin_dir)).unwrap();
+    assert!(
+        cursor_out["additional_context"]
+            .as_str()
+            .unwrap()
+            .starts_with("Teatime CLI is available.")
+    );
+    assert_eq!(
+        serde_json::from_slice::<Value>(&run_hook(cursor_cmd, &empty_bin)).unwrap(),
+        json!({})
+    );
+    assert_eq!(call(&["--agent", "cursor"], 0)["status"], "unchanged");
+    assert_eq!(
+        call(&["--agent", "cursor", "--check"], 0)["status"],
+        "unchanged"
+    );
+
+    // Drift detection & in-place update for Cursor hook
+    fs::write(
+        &cursor_hooks,
+        serde_json::to_vec(&json!({
+            "version": 1,
+            "hooks": {
+                "sessionStart": [
+                    cursor_unrelated,
+                    {"command": "echo 'Teatime CLI is available.'", "timeout": 1}
+                ]
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        call(&["--agent", "cursor", "--check"], 3)["status"],
+        "outdated"
+    );
+    assert_eq!(call(&["--agent", "cursor"], 0)["status"], "updated");
+    let cursor_after: Value = serde_json::from_slice(&fs::read(&cursor_hooks).unwrap()).unwrap();
+    assert_eq!(
+        cursor_after["hooks"]["sessionStart"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    assert_eq!(
+        cursor_after["hooks"]["sessionStart"][1]["command"],
+        cursor_cmd
+    );
+
+    // Reject unsupported Cursor schema version and duplicate Teatime hooks without overwriting.
+    for invalid_cursor in [
+        b"{\"version\":2,\"hooks\":{}}".as_slice(),
+        b"{\"version\":1,\"hooks\":{\"sessionStart\":[{\"command\":\"echo 'Teatime CLI is available.'\"},{\"command\":\"echo 'Teatime CLI is available.'\"}]}}".as_slice(),
+    ] {
+        fs::write(&cursor_hooks, invalid_cursor).unwrap();
+        let failed = fixture
+            .command(&["--json", "skill", "setup", "--agent", "cursor"])
+            .env("HOME", &fixture.0)
+            .output()
+            .unwrap();
+        assert!(!failed.status.success(), "{failed:?}");
+        assert_eq!(fs::read(&cursor_hooks).unwrap(), invalid_cursor);
+    }
+
+    // 5. Generic Open Agent Skills (`agents` -> `~/.agents/skills`, hooks skipped)
+    assert_eq!(
+        call(&["--agent", "agents", "--check"], 3)["status"],
+        "missing"
+    );
+    assert!(!fixture.0.join(".agents").exists());
+    let agents = call(&["--agent", "agents"], 0);
+    assert_eq!(agents["agent"], "agents");
+    assert_eq!(agents["status"], "installed");
+    assert_eq!(agents["hooks"]["status"], "skipped");
+    assert!(agents["hooks"]["path"].is_null());
+    assert!(fixture.0.join(".agents/skills/teatime/SKILL.md").is_file());
+    assert!(!fixture.0.join(".codex").exists());
+    assert_eq!(
+        call(&["--agent", "agents", "--check"], 0)["status"],
+        "unchanged"
+    );
+}
+
+#[test]
 fn lua_layers_override_json_with_exact_binding_provenance() {
     let fixture = Fixture::new();
     let folder = fixture.0.join("config/teatime");

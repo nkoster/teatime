@@ -222,7 +222,7 @@ Subcommands:
 
 const SKILL_USAGE: &str = "Usage: teatime skill setup [--agent NAME] [--check] [--json]
 
-  --agent NAME              Agent adapter: codex (default), opencode
+  --agent NAME              Agent adapter: codex (default), claude, copilot, gemini, antigravity, cursor, opencode, agents
   --check                   Report installation status without writing (exit 3 if needed)";
 
 const CLIENTS_USAGE: &str = "Usage: teatime clients [--json] [--timeout DURATION]
