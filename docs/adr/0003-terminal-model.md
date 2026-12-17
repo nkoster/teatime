@@ -19,6 +19,12 @@ The model answers basic device-attribute and cursor-position queries directly
 over the PTY. Remaining terminal queries and full application compatibility
 need further work and validation.
 
+Antigravity uses cursor backward tabulation (`CSI Ps Z`) when redrawing its
+prompt. The server handles it in vt100's unhandled CSI callback using the
+engine's fixed eight-column tab spacing. It applies the resulting horizontal
+cursor position before parsing the rest of the PTY output in the same read.
+Clients receive the resulting cursor and cell updates through the ANSI projection.
+
 References: [vt100 API](https://docs.rs/vt100/latest/vt100/struct.Screen.html),
 [vt100 changes](https://docs.rs/crate/vt100/latest/source/CHANGELOG.md),
 [alacritty_terminal](https://docs.rs/alacritty_terminal/latest/alacritty_terminal/).

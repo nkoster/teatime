@@ -1,4 +1,4 @@
-use std::{collections::VecDeque, fmt::Write as _, time::Instant};
+use std::{collections::VecDeque, fmt::Write as _, num::NonZeroU16, time::Instant};
 
 use regex::RegexBuilder;
 use teatime_protocol::{
@@ -644,6 +644,7 @@ struct FrozenDisplay {
 
 struct State {
     replies: String,
+    cursor_commands: vt100::Parser,
     scrollback: ScrollbackBuffer,
     title: String,
     hyperlinks: Vec<TrackedHyperlink>,
@@ -658,6 +659,7 @@ impl State {
     fn new(max_lines: usize, max_bytes: usize) -> Self {
         Self {
             replies: String::new(),
+            cursor_commands: vt100::Parser::new(NonZeroU16::MIN, NonZeroU16::MIN, 0),
             scrollback: ScrollbackBuffer::new(max_lines, max_bytes),
             title: String::new(),
             hyperlinks: Vec::new(),
@@ -667,6 +669,21 @@ impl State {
             frozen_display: None,
             focus_events: false,
         }
+    }
+
+    fn backward_tab(&mut self, screen: &mut vt100::Screen, count: u16) {
+        // Match vt100's fixed tab stops, with the first stop at column 9.
+        const TAB_WIDTH: u16 = 8;
+        let col = screen.cursor_position().1.min(screen.size().1.get() - 1);
+        let previous_stop = col.saturating_sub(1) / TAB_WIDTH;
+        let stop = previous_stop.saturating_sub(count.max(1) - 1);
+        let command = format!("\x1b[{}G", stop * TAB_WIDTH + 1);
+
+        // The callback has a Screen but vt100 exposes cursor movement through
+        // its parser. Apply CHA to the live screen using a separate parser.
+        std::mem::swap(self.cursor_commands.screen_mut(), screen);
+        self.cursor_commands.process(command.as_bytes());
+        std::mem::swap(self.cursor_commands.screen_mut(), screen);
     }
 
     fn meta(&self) -> (String, Vec<HyperlinkSpan>) {
@@ -843,6 +860,8 @@ impl vt100::Callbacks for State {
                     }
                 }
             }
+            (None, None, [], 'Z') => self.backward_tab(screen, 1),
+            (None, None, [[count]], 'Z') => self.backward_tab(screen, *count),
             _ if self.replies.len() > MAX_REPLY_BYTES - 48 => {}
             (None, None, [[5]], 'n') => self.replies.push_str("\x1b[0n"),
             (None, None, [[6]], 'n') => {
@@ -989,6 +1008,43 @@ mod tests {
         assert!(!projection.screen().hide_cursor());
         // OSC 2 title is captured cleanly in structured metadata, not on the raw ANSI stream.
         assert_eq!(terminal.meta().0, "not-on-the-wire");
+    }
+
+    #[test]
+    fn backward_tab_keeps_a_redrawn_prompt_suffix_at_the_cursor() {
+        let size = Size::DEFAULT;
+        let mut terminal = Terminal::new(size);
+        terminal.advance(b"> er be integratie\x1b[11D", false);
+        let mut projection = vt100::Parser::new(size.rows(), size.cols(), 0);
+        projection.process(terminal.snapshot().as_bytes());
+
+        assert!(
+            terminal
+                .advance(b"\x1b[?2026hs integratie\x1b[2", true)
+                .is_none()
+        );
+        let (full, diff) = terminal
+            .advance(b"Z\x1b[?2026lt integratie\x1b[11D", true)
+            .unwrap();
+        assert!(!full);
+        projection.process(diff.as_bytes());
+        assert_eq!(terminal.display_screen().contents(), "> er best integratie");
+        assert_eq!(projection.screen().contents(), "> er best integratie");
+        assert_eq!(projection.screen().cursor_position(), (0, 9));
+    }
+
+    #[test]
+    fn backward_tab_uses_default_stops_and_respects_the_margins() {
+        let mut terminal = Terminal::new(Size::new(4, 17).unwrap());
+        for (input, expected) in [
+            (&b"\x1b[2;14H\x1b[Z"[..], (1, 8)),
+            (b"\x1b[0Z", (1, 0)),
+            (b"\x1b[65535Z", (1, 0)),
+            (b"\x1b[2;17HX\x1b[Z", (1, 8)),
+        ] {
+            terminal.advance(input, false);
+            assert_eq!(terminal.display_screen().cursor_position(), expected);
+        }
     }
 
     #[test]
