@@ -2874,11 +2874,15 @@ mod tests {
     }
 
     #[test]
-    fn terminal_context_menu_copies_the_right_clicked_address() {
-        use super::super::{Pane, PaneView};
+    fn terminal_context_menu_sizes_to_its_content_and_copies_the_right_clicked_address() {
+        use super::super::{Pane, PaneView, build_shortcut_hints, fonts, theme};
         use std::collections::BTreeMap;
 
         let ctx = egui::Context::default();
+        let chrome = Chrome::new(true);
+        let palette = config::fallback_theme(true);
+        chrome.apply(&ctx, theme::terminal_text_transfer(palette));
+        ctx.set_fonts(fonts::definitions(None));
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -2914,19 +2918,20 @@ mod tests {
         let mut terminals = BTreeMap::from([(session.clone(), terminal)]);
         let mut pane = Pane::Terminal(session.clone());
         let config = Config::default();
+        let hints = build_shortcut_hints(&config);
         let padding = f32::from(config.appearance.padding);
         let region = Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0));
         let mut view = PaneView {
             config: &config,
-            theme: config::fallback_theme(true),
+            theme: palette,
             opacity: 1.0,
             active: Some(&session),
             focused: None,
             context_action: None,
             open_link: None,
             terminals: &mut terminals,
-            shortcut_hints: &BTreeMap::new(),
-            chrome: Chrome::new(true),
+            shortcut_hints: &hints,
+            chrome,
             accept_input: true,
             find_open: false,
             pane_numbers: &BTreeMap::new(),
@@ -2954,10 +2959,10 @@ mod tests {
             pressed,
             modifiers: Modifiers::NONE,
         };
-        let menu_label = |output: &egui::FullOutput, label| {
+        let menu_text = |output: &egui::FullOutput, label| {
             output.shapes.iter().find_map(|shape| match &shape.shape {
                 egui::Shape::Text(text) if text.galley.job.text == label => {
-                    Some(text.pos + text.galley.size() * 0.5)
+                    Some(Rect::from_min_size(text.pos, text.galley.size()))
                 }
                 _ => None,
             })
@@ -2970,8 +2975,14 @@ mod tests {
         ]);
         frame(vec![button_event(link, PointerButton::Secondary, false)]);
         let menu = frame(vec![]);
-        assert!(menu_label(&menu, "Open link").is_some());
-        let copy = menu_label(&menu, "Copy link address").unwrap();
+        assert!(menu_text(&menu, "Open link").is_some());
+        let copy_label = menu_text(&menu, "Copy").unwrap();
+        let copy_hint = menu_text(&menu, "Ctrl+Shift+C").unwrap();
+        let find_hint = menu_text(&menu, "Ctrl+Shift+F").unwrap();
+        assert!(copy_hint.left() - copy_label.right() >= 15.0);
+        assert!((copy_hint.right() - find_hint.right()).abs() < 0.5);
+        assert!(copy_hint.right() - copy_label.left() < 240.0);
+        let copy = menu_text(&menu, "Copy link address").unwrap().center();
         frame(vec![
             Event::PointerMoved(copy),
             button_event(copy, PointerButton::Primary, true),
@@ -2986,8 +2997,8 @@ mod tests {
         frame(vec![button_event(blank, PointerButton::Secondary, true)]);
         frame(vec![button_event(blank, PointerButton::Secondary, false)]);
         let menu = frame(vec![]);
-        assert!(menu_label(&menu, "Copy").is_some());
-        assert!(menu_label(&menu, "Copy link address").is_none());
+        assert!(menu_text(&menu, "Copy").is_some());
+        assert!(menu_text(&menu, "Copy link address").is_none());
     }
 
     #[test]
@@ -3322,7 +3333,7 @@ mod tests {
                 let ctx = egui::Context::default();
                 ctx.set_pixels_per_point(scale);
                 if native {
-                    ctx.set_fonts(super::super::fonts::terminal_definitions(None));
+                    ctx.set_fonts(super::super::fonts::definitions(None));
                 }
                 let mut width = 0.0;
                 let mut output = ctx.run_ui(Default::default(), |ui| {
@@ -3418,7 +3429,7 @@ mod tests {
         for scale in [1.0, 1.25, 1.5, 2.0] {
             let ctx = egui::Context::default();
             ctx.set_pixels_per_point(scale);
-            ctx.set_fonts(super::super::fonts::terminal_definitions(None));
+            ctx.set_fonts(super::super::fonts::definitions(None));
             for (ansi, col, span) in &fixtures {
                 let mut parser = vt100::Parser::new(NonZeroU16::MIN, cols, 0);
                 parser.process(ansi.as_bytes());

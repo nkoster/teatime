@@ -48,10 +48,10 @@ use terminal::{
     egui_key_stroke, with_opacity,
 };
 use theme::{
-    CHROME_HEIGHT, Chrome, RADIUS_MD, RADIUS_SM, SIDEBAR_WIDTH, VERTICAL_CHROME_WIDTH,
-    destructive_button, draw_hairline_bottom, draw_hairline_left, draw_hairline_right,
-    draw_hairline_top, mark, menu_divider, menu_item, menu_item_destructive, modal_shell,
-    primary_button, secondary_button, status_dot,
+    CHROME_HEIGHT, Chrome, RADIUS_MD, RADIUS_SM, SIDEBAR_WIDTH, UI_TEXT_SIZE,
+    VERTICAL_CHROME_WIDTH, destructive_button, draw_hairline_bottom, draw_hairline_left,
+    draw_hairline_right, draw_hairline_top, mark, menu_divider, menu_item, menu_item_destructive,
+    modal_shell, primary_button, secondary_button, status_dot,
 };
 
 const APP_ID: &str = "io.teatime.Terminal";
@@ -209,9 +209,7 @@ pub fn run(
         options,
         Box::new(move |creation| {
             creation.egui_ctx.set_embed_viewports(false);
-            creation
-                .egui_ctx
-                .set_fonts(fonts::terminal_definitions(None));
+            creation.egui_ctx.set_fonts(fonts::definitions(None));
             app.apply_style(&creation.egui_ctx);
             if !settings_only {
                 let wake_ctx = creation.egui_ctx.clone();
@@ -929,7 +927,7 @@ impl App {
             }
             None => None,
         };
-        ctx.set_fonts(fonts::terminal_definitions(custom));
+        ctx.set_fonts(fonts::definitions(custom));
     }
 
     fn apply_icon(&mut self, ctx: &egui::Context) {
@@ -2373,7 +2371,7 @@ impl App {
                                             pos2(rect.left() + 24.0, rect.center().y),
                                             Align2::LEFT_CENTER,
                                             &candidate.name,
-                                            FontId::proportional(13.5),
+                                            FontId::proportional(UI_TEXT_SIZE),
                                             chrome.text,
                                         );
                                         let meta = if already_open {
@@ -2385,7 +2383,7 @@ impl App {
                                             pos2(rect.right() - 10.0, rect.center().y),
                                             Align2::RIGHT_CENTER,
                                             meta,
-                                            FontId::monospace(11.5),
+                                            FontId::proportional(13.0),
                                             chrome.text_muted,
                                         );
                                         if response
@@ -2488,7 +2486,6 @@ impl App {
                             RichText::new(
                                 "To keep the shell running in the background, use Detach pane instead.",
                             )
-                            .size(12.5)
                             .color(chrome.text_muted),
                         );
                         ui.add_space(16.0);
@@ -2861,7 +2858,7 @@ fn draw_tab_item(
     };
     let galley = ui
         .painter()
-        .layout_no_wrap(title, FontId::proportional(12.5), text_color);
+        .layout_no_wrap(title, FontId::proportional(UI_TEXT_SIZE), text_color);
     let dot_space = if dot_color.is_some() { 13.0 } else { 0.0 };
     let desired = if vertical {
         vec2(ui.available_width().max(110.0), 28.0)
@@ -3071,11 +3068,11 @@ fn chrome_bar(
                     }
                     let mut menu_action = None;
                     ui.menu_button(
-                        RichText::new("S▾").size(11.5).color(chrome.text_muted),
+                        RichText::new("S▾").size(13.0).color(chrome.text_muted),
                         |ui| sessions_menu_body(ui, config, chrome, &mut menu_action),
                     );
                     ui.menu_button(
-                        RichText::new("V▾").size(11.5).color(chrome.text_muted),
+                        RichText::new("V▾").size(13.0).color(chrome.text_muted),
                         |ui| view_menu_body(ui, hints, chrome, &mut menu_action),
                     );
                     if let Some(act) = menu_action {
@@ -3183,16 +3180,12 @@ fn chrome_bar(
                             intent = Some(ChromeIntent::Action(Action::SettingsOpen));
                         }
                         let mut menu_action = None;
-                        ui.menu_button(
-                            RichText::new("View").size(12.0).color(chrome.text_muted),
-                            |ui| view_menu_body(ui, hints, chrome, &mut menu_action),
-                        );
-                        ui.menu_button(
-                            RichText::new("Sessions")
-                                .size(12.0)
-                                .color(chrome.text_muted),
-                            |ui| sessions_menu_body(ui, config, chrome, &mut menu_action),
-                        );
+                        ui.menu_button(RichText::new("View").color(chrome.text_muted), |ui| {
+                            view_menu_body(ui, hints, chrome, &mut menu_action)
+                        });
+                        ui.menu_button(RichText::new("Sessions").color(chrome.text_muted), |ui| {
+                            sessions_menu_body(ui, config, chrome, &mut menu_action)
+                        });
                         if let Some(act) = menu_action {
                             intent = Some(ChromeIntent::Action(act));
                         }

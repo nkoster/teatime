@@ -1,7 +1,7 @@
 use eframe::egui::{
     self, Align, Align2, Color32, CornerRadius, FontId, Frame, Key, Layout, Margin, Order, Rect,
-    Response, RichText, Sense, Stroke, StrokeKind, Ui, Vec2, epaint::FontColorTransferFunction,
-    pos2, vec2,
+    Response, RichText, Sense, Stroke, StrokeKind, TextStyle, Ui, Vec2,
+    epaint::FontColorTransferFunction, pos2, vec2,
 };
 
 use crate::config::Theme;
@@ -14,6 +14,7 @@ pub const RADIUS_LG: u8 = 10;
 pub const CHROME_HEIGHT: f32 = 32.0;
 pub const VERTICAL_CHROME_WIDTH: f32 = 160.0;
 pub const SIDEBAR_WIDTH: f32 = 216.0;
+pub(super) const UI_TEXT_SIZE: f32 = 14.0;
 
 pub(super) fn terminal_text_transfer(theme: &Theme) -> FontColorTransferFunction {
     if relative_luminance(rgb(theme.foreground)) > relative_luminance(rgb(theme.background)) {
@@ -106,6 +107,11 @@ impl Chrome {
             style.visuals = self.visuals();
             // egui shares one font atlas between terminal text and the interface.
             style.visuals.text_options.color_transfer_function = text_transfer;
+            for text_style in [TextStyle::Body, TextStyle::Button] {
+                style
+                    .text_styles
+                    .insert(text_style, FontId::proportional(UI_TEXT_SIZE));
+            }
             style.spacing.item_spacing = vec2(6.0, 6.0);
             style.spacing.button_padding = vec2(8.0, 4.0);
             style.spacing.window_margin = Margin::same(16);
@@ -136,9 +142,9 @@ impl Chrome {
         visuals.warn_fg_color = self.status_warn;
         visuals.error_fg_color = self.status_danger;
         visuals.hyperlink_color = self.accent;
-        visuals.window_corner_radius = CornerRadius::same(RADIUS_LG);
+        visuals.window_corner_radius = CornerRadius::ZERO;
         visuals.window_stroke = Stroke::new(1.0, self.edge);
-        visuals.menu_corner_radius = CornerRadius::same(RADIUS_MD);
+        visuals.menu_corner_radius = CornerRadius::ZERO;
 
         visuals.selection.bg_fill = self.accent_subtle;
         visuals.selection.stroke = Stroke::new(1.0, self.accent);
@@ -274,31 +280,15 @@ pub fn destructive_button(chrome: Chrome, label: &str) -> egui::Button<'_> {
         .corner_radius(CornerRadius::same(RADIUS_MD))
 }
 
-/// Clean menu row with an optional right-aligned shortcut hint.
 pub fn menu_item(ui: &mut Ui, chrome: Chrome, label: &str, shortcut: Option<&str>) -> bool {
-    let desired = vec2(ui.available_width().max(196.0), 26.0);
-    let (rect, response) = ui.allocate_exact_size(desired, Sense::click());
-    if response.hovered() {
-        ui.painter()
-            .rect_filled(rect, CornerRadius::same(RADIUS_SM), chrome.surface_hover);
-    }
-    ui.painter().text(
-        pos2(rect.left() + 8.0, rect.center().y),
-        Align2::LEFT_CENTER,
+    menu_row(
+        ui,
+        chrome,
         label,
-        FontId::proportional(13.0),
+        shortcut,
         chrome.text,
-    );
-    if let Some(hint) = shortcut {
-        ui.painter().text(
-            pos2(rect.right() - 8.0, rect.center().y),
-            Align2::RIGHT_CENTER,
-            hint,
-            FontId::monospace(11.0),
-            chrome.text_faint,
-        );
-    }
-    response.clicked()
+        chrome.surface_hover,
+    )
 }
 
 pub fn menu_item_destructive(
@@ -307,26 +297,63 @@ pub fn menu_item_destructive(
     label: &str,
     shortcut: Option<&str>,
 ) -> bool {
-    let desired = vec2(ui.available_width().max(196.0), 26.0);
-    let (rect, response) = ui.allocate_exact_size(desired, Sense::click());
-    if response.hovered() {
-        ui.painter()
-            .rect_filled(rect, CornerRadius::same(RADIUS_SM), chrome.danger_subtle);
-    }
-    ui.painter().text(
-        pos2(rect.left() + 8.0, rect.center().y),
-        Align2::LEFT_CENTER,
+    menu_row(
+        ui,
+        chrome,
         label,
-        FontId::proportional(13.0),
+        shortcut,
         chrome.status_danger,
+        chrome.danger_subtle,
+    )
+}
+
+fn menu_row(
+    ui: &mut Ui,
+    chrome: Chrome,
+    label: &str,
+    shortcut: Option<&str>,
+    label_color: Color32,
+    hover_fill: Color32,
+) -> bool {
+    const PADDING: f32 = 8.0;
+    const SHORTCUT_GAP: f32 = 16.0;
+    let label = ui.painter().layout_no_wrap(
+        label.into(),
+        FontId::proportional(UI_TEXT_SIZE),
+        label_color,
+    );
+    let shortcut = shortcut.map(|hint| {
+        ui.painter()
+            .layout_no_wrap(hint.into(), FontId::proportional(13.0), chrome.text)
+    });
+    let width = label.size().x
+        + 2.0 * PADDING
+        + shortcut
+            .as_ref()
+            .map_or(0.0, |hint| SHORTCUT_GAP + hint.size().x);
+    // The menu's justified layout fills each row to the widest item after sizing.
+    let (rect, response) =
+        ui.allocate_at_least(vec2(width, 26.0_f32.max(label.size().y)), Sense::click());
+    let painter = ui.painter();
+    if response.hovered() {
+        painter.rect_filled(rect, CornerRadius::ZERO, hover_fill);
+    }
+    painter.galley(
+        pos2(
+            rect.left() + PADDING,
+            rect.center().y - label.size().y * 0.5,
+        ),
+        label,
+        label_color,
     );
     if let Some(hint) = shortcut {
-        ui.painter().text(
-            pos2(rect.right() - 8.0, rect.center().y),
-            Align2::RIGHT_CENTER,
+        painter.galley(
+            pos2(
+                rect.right() - PADDING - hint.size().x,
+                rect.center().y - hint.size().y * 0.5,
+            ),
             hint,
-            FontId::monospace(11.0),
-            chrome.text_faint,
+            chrome.text,
         );
     }
     response.clicked()
@@ -334,8 +361,7 @@ pub fn menu_item_destructive(
 
 pub fn menu_divider(ui: &mut Ui, chrome: Chrome) {
     ui.add_space(3.0);
-    let (rect, _) =
-        ui.allocate_exact_size(vec2(ui.available_width().max(160.0), 1.0), Sense::hover());
+    let (rect, _) = ui.allocate_at_least(vec2(0.0, 1.0), Sense::hover());
     ui.painter().hline(
         rect.x_range(),
         rect.center().y,
@@ -386,12 +412,12 @@ pub fn modal_shell(
             Frame::new()
                 .fill(chrome.surface_raised)
                 .stroke(Stroke::new(1.0, chrome.edge_strong))
-                .corner_radius(CornerRadius::same(RADIUS_LG))
+                .corner_radius(CornerRadius::ZERO)
                 .inner_margin(Margin::same(20))
                 .show(ui, |ui| {
                     ui.set_width(modal_width);
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new(title).size(16.0).strong().color(chrome.text));
+                        ui.label(RichText::new(title).heading().strong().color(chrome.text));
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if ui
                                 .add(
@@ -411,7 +437,7 @@ pub fn modal_shell(
                     });
                     if let Some(sub) = subtitle {
                         ui.add_space(3.0);
-                        ui.label(RichText::new(sub).size(12.5).color(chrome.text_muted));
+                        ui.label(RichText::new(sub).color(chrome.text_muted));
                     }
                     ui.add_space(12.0);
                     let (sep, _) =
