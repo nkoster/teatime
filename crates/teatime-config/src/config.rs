@@ -559,7 +559,7 @@ static BUILTINS: std::sync::LazyLock<[Theme; 5]> = std::sync::LazyLock::new(|| {
     [
         builtin(
             "Obsidian",
-            [0xE4E6EB, 0x121316, 0x5B9BF8, 0x273952],
+            [0xAAAAAA, 0x121316, 0x5B9BF8, 0x273952],
             OBSIDIAN,
         ),
         builtin("Paper", [0x1A1D23, 0xFAFAFB, 0x2563EB, 0xD7E6FD], PAPER),
@@ -675,6 +675,7 @@ mod tests {
         assert_eq!(defaults.appearance.padding, 4);
         assert!(!defaults.appearance.auto_hide_tab_bar);
         assert_eq!(fallback_theme(true).name, "Obsidian");
+        assert_eq!(fallback_theme(true).foreground, Rgb::hex(0xAAAAAA));
         assert_eq!(fallback_theme(false).name, "Paper");
 
         // Legacy saved themes and configs missing newer appearance fields still load cleanly.
