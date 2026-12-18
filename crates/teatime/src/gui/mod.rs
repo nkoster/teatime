@@ -357,6 +357,7 @@ fn updates_pane_focus(action: &Action) -> bool {
             | Action::PaneFocusNext
             | Action::PaneFocusPrevious
             | Action::PaneGoTo { index: Some(_) }
+            | Action::TabLast
     )
 }
 
@@ -714,9 +715,7 @@ impl App {
                     while self.desktop.windows.len() > 1 {
                         self.close_window(self.desktop.windows.len() - 1);
                     }
-                    let root = &mut self.desktop.windows[0];
-                    root.tabs.clear();
-                    root.active = 0;
+                    self.desktop.windows[0].clear_tabs();
                     self.terminals.clear();
                     self.focused.clear();
                     self.pane_overlay = None;
@@ -1371,15 +1370,7 @@ impl App {
                 None => {}
             }
         }
-        if let Some(tab_idx) = close_tab_index
-            && tab_idx < window.tabs.len()
-        {
-            let tab = window.tabs.remove(tab_idx);
-            if window.active >= window.tabs.len() {
-                window.active = window.tabs.len().saturating_sub(1);
-            } else if tab_idx < window.active {
-                window.active = window.active.saturating_sub(1);
-            }
+        if let Some(tab) = close_tab_index.and_then(|index| window.remove_tab(index)) {
             let mut leaves = Vec::new();
             tab.root.collect(&mut leaves);
             for session in leaves {
@@ -1401,7 +1392,7 @@ impl App {
             );
             match intent {
                 Some(SidebarIntent::Focus(tab_idx, session)) => {
-                    window.active = tab_idx;
+                    window.select_tab(tab_idx);
                     self.focus_pane(window_id, session);
                 }
                 Some(SidebarIntent::Action(act)) => sidebar_action = Some(act),
@@ -2014,6 +2005,10 @@ impl App {
             }
             Action::TabPrevious => {
                 self.desktop.windows[index].previous_tab();
+                self.pane_overlay = None;
+            }
+            Action::TabLast => {
+                self.desktop.windows[index].select_last_tab();
                 self.pane_overlay = None;
             }
             Action::TabMove { direction } => {
@@ -4194,6 +4189,54 @@ mod tests {
             });
         let custom_hints = build_shortcut_hints(&config);
         assert_eq!(hint_for(&custom_hints, &Action::PaneZoom), Some("Alt+Z"));
+    }
+
+    #[test]
+    fn gui_keyboard_interception_dispatches_tmux_resize_and_last_tab() {
+        use crate::action::Direction;
+
+        let mut dispatcher = build_dispatcher(&Config::default());
+        let now = Instant::now();
+        let ctrl = egui::Modifiers {
+            ctrl: true,
+            ..egui::Modifiers::NONE
+        };
+        let key_press = |key, modifiers| Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        };
+
+        for (key, direction) in [
+            (Key::ArrowLeft, Direction::Left),
+            (Key::ArrowRight, Direction::Right),
+            (Key::ArrowUp, Direction::Up),
+            (Key::ArrowDown, Direction::Down),
+        ] {
+            let mut events = vec![key_press(key, ctrl)];
+            assert!(
+                dispatch_egui_events(&mut dispatcher, &mut events, now)
+                    .0
+                    .is_empty()
+            );
+            assert_eq!(events, vec![key_press(key, ctrl)]);
+
+            events.insert(0, key_press(Key::B, ctrl));
+            let (actions, _) = dispatch_egui_events(&mut dispatcher, &mut events, now);
+            assert_eq!(actions, vec![Action::PaneResize { direction }]);
+            assert!(events.is_empty());
+        }
+
+        let mut events = vec![
+            key_press(Key::B, ctrl),
+            key_press(Key::L, egui::Modifiers::NONE),
+            Event::Text("l".into()),
+        ];
+        let (actions, _) = dispatch_egui_events(&mut dispatcher, &mut events, now);
+        assert_eq!(actions, vec![Action::TabLast]);
+        assert!(events.is_empty());
     }
 
     #[test]

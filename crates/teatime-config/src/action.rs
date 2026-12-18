@@ -86,6 +86,8 @@ pub enum Action {
     TabPrevious,
     #[serde(rename = "client.tab.next")]
     TabNext,
+    #[serde(rename = "client.tab.last")]
+    TabLast,
     #[serde(rename = "client.tab.move")]
     TabMove { direction: TabMoveDirection },
     #[serde(rename = "client.tab.new")]
@@ -140,6 +142,7 @@ impl Action {
             Self::TabRename { .. } => "client.tab.rename",
             Self::TabPrevious => "client.tab.previous",
             Self::TabNext => "client.tab.next",
+            Self::TabLast => "client.tab.last",
             Self::TabMove { .. } => "client.tab.move",
             Self::TabNew { .. } => "client.tab.new",
             Self::FindOpen => "client.find.open",

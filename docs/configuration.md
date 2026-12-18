@@ -110,6 +110,23 @@ active binding and its source.
 | `Ctrl+Shift+F` | `client.find.open` | Open search overlay |
 | `Ctrl+Shift+B` / `Ctrl+,` / `F11` | Sidebar / Settings / Fullscreen | Desktop controls |
 
+The GUI also includes tmux-style shortcuts. Press `Ctrl+B` and release it
+before pressing the next key. A custom `keybindings.prefix` replaces `Ctrl+B`.
+
+| Shortcut | Behavior |
+| --- | --- |
+| `Prefix %` / `Prefix "` | Split into left/right or top/bottom panes |
+| `Prefix Arrow` | Focus the adjacent pane |
+| `Prefix Ctrl+Arrow` | Move the enclosing split divider by the same step as the direct resize shortcut |
+| `Prefix z` | Toggle pane zoom |
+| `Prefix c` / `Prefix n` / `Prefix p` | Open a tab or cycle to the next or previous tab |
+| `Prefix l` | Return to the last active tab in this window |
+| `Prefix x` | Detach the pane and leave its terminal process running |
+| `Prefix Prefix` | Send the prefix key to the terminal |
+
+Tab history starts when the GUI window opens. Press `Prefix l` again to
+switch back. The action is available as `client.tab.last` for custom bindings.
+
 ## Import settings
 
 ```sh

@@ -514,6 +514,30 @@ pub fn builtin_bindings(prefix: &str) -> Vec<BindingEntry> {
             },
         ),
         entry(
+            "Prefix Ctrl+Left",
+            Action::PaneResize {
+                direction: Direction::Left,
+            },
+        ),
+        entry(
+            "Prefix Ctrl+Right",
+            Action::PaneResize {
+                direction: Direction::Right,
+            },
+        ),
+        entry(
+            "Prefix Ctrl+Up",
+            Action::PaneResize {
+                direction: Direction::Up,
+            },
+        ),
+        entry(
+            "Prefix Ctrl+Down",
+            Action::PaneResize {
+                direction: Direction::Down,
+            },
+        ),
+        entry(
             "Prefix Shift+Left",
             Action::PaneMove {
                 direction: Direction::Left,
@@ -561,6 +585,7 @@ pub fn builtin_bindings(prefix: &str) -> Vec<BindingEntry> {
         entry("Prefix C", Action::TabNew { host: None }),
         entry("Prefix N", Action::TabNext),
         entry("Prefix P", Action::TabPrevious),
+        entry("Prefix L", Action::TabLast),
         entry("Prefix ,", Action::TabRename { title: None }),
         entry("Prefix &", Action::TabClose),
         entry("Prefix /", Action::FindOpen),
@@ -596,6 +621,11 @@ pub fn resolve_bindings(
 
     for builtin in builtin_bindings(&config.prefix) {
         let sequence = parse_sequence(&builtin.keys, prefix)?;
+        // A custom prefix can also be the second stroke of another built-in.
+        // Keep the double-prefix binding available for terminal pass-through.
+        if sequence == [prefix, prefix] && builtin.keys != "Prefix Prefix" {
+            continue;
+        }
         table.push(ActiveBinding {
             keys: builtin.keys,
             sequence,
@@ -797,6 +827,24 @@ mod tests {
             ModMask::from_flags(true, false, true),
             ModMask(ModMask::CTRL.0 | ModMask::ALT.0)
         );
+    }
+
+    #[test]
+    fn custom_arrow_prefix_keeps_double_prefix_passthrough() {
+        let config = KeybindingsConfig {
+            prefix: "Control+Left".into(),
+            ..KeybindingsConfig::default()
+        };
+        let prefix = config.prefix_stroke().unwrap();
+        let bindings = resolve_bindings(&config, None, &[]).unwrap();
+        let mut double_prefix = bindings
+            .iter()
+            .filter(|binding| binding.sequence == [prefix, prefix]);
+        assert_eq!(
+            double_prefix.next().unwrap().action,
+            Action::PaneSendKey { key: config.prefix }
+        );
+        assert!(double_prefix.next().is_none());
     }
 
     #[test]

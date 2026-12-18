@@ -547,6 +547,8 @@ pub struct Window {
     pub geometry: Geometry,
     pub active: usize,
     pub tabs: Vec<Tab>,
+    #[serde(skip)]
+    last_active_tab: Option<usize>,
     #[serde(default = "default_true")]
     pub sidebar_visible: bool,
 }
@@ -558,6 +560,7 @@ impl Window {
             geometry: Geometry::default(),
             active: 0,
             tabs: Vec::new(),
+            last_active_tab: None,
             sidebar_visible: false,
         }
     }
@@ -567,8 +570,15 @@ impl Window {
     }
 
     pub fn add(&mut self, session: Session) {
-        self.active = self.tabs.len();
+        let index = self.tabs.len();
         self.tabs.push(Tab::new(session));
+        self.select_tab(index);
+    }
+
+    pub fn clear_tabs(&mut self) {
+        self.tabs.clear();
+        self.active = 0;
+        self.last_active_tab = None;
     }
 
     pub fn detach(&mut self, session: &Session) {
@@ -580,14 +590,7 @@ impl Window {
             return false;
         };
         if matches!(&self.tabs[tab_idx].root, Pane::Terminal(candidate) if candidate == session) {
-            self.tabs.remove(tab_idx);
-            if self.tabs.is_empty() {
-                self.active = 0;
-            } else if tab_idx < self.active {
-                self.active -= 1;
-            } else {
-                self.active = self.active.min(self.tabs.len() - 1);
-            }
+            self.remove_tab(tab_idx);
         } else {
             let tab = &mut self.tabs[tab_idx];
             if tab.zoomed.as_ref() == Some(session) {
@@ -601,35 +604,59 @@ impl Window {
         true
     }
 
-    pub fn close_active_tab(&mut self) -> Vec<Session> {
-        if self.active >= self.tabs.len() {
-            return Vec::new();
+    pub fn remove_tab(&mut self, index: usize) -> Option<Tab> {
+        if index >= self.tabs.len() {
+            return None;
         }
-        let tab = self.tabs.remove(self.active);
-        self.active = self.active.min(self.tabs.len().saturating_sub(1));
+        let tab = self.tabs.remove(index);
+        self.active = if index < self.active {
+            self.active - 1
+        } else {
+            self.active.min(self.tabs.len().saturating_sub(1))
+        };
+        self.last_active_tab = self
+            .last_active_tab
+            .filter(|&last| last != index)
+            .map(|last| last - usize::from(index < last))
+            .filter(|&last| last != self.active);
+        Some(tab)
+    }
+
+    pub fn close_active_tab(&mut self) -> Vec<Session> {
+        let Some(tab) = self.remove_tab(self.active) else {
+            return Vec::new();
+        };
         let mut sessions = Vec::new();
         tab.root.collect(&mut sessions);
         sessions.into_iter().cloned().collect()
     }
 
     pub fn select_tab(&mut self, index: usize) -> bool {
-        if index < self.tabs.len() {
+        if index >= self.tabs.len() {
+            return false;
+        }
+        if index != self.active {
+            self.last_active_tab = Some(self.active);
             self.active = index;
-            true
-        } else {
-            false
+        }
+        true
+    }
+
+    pub fn select_last_tab(&mut self) {
+        if let Some(index) = self.last_active_tab {
+            self.select_tab(index);
         }
     }
 
     pub fn next_tab(&mut self) {
         if !self.tabs.is_empty() {
-            self.active = (self.active + 1) % self.tabs.len();
+            self.select_tab((self.active + 1) % self.tabs.len());
         }
     }
 
     pub fn previous_tab(&mut self) {
         if !self.tabs.is_empty() {
-            self.active = (self.active + self.tabs.len() - 1) % self.tabs.len();
+            self.select_tab((self.active + self.tabs.len() - 1) % self.tabs.len());
         }
     }
 
@@ -637,19 +664,17 @@ impl Window {
         if self.tabs.len() <= 1 || self.active >= self.tabs.len() {
             return false;
         }
-        match direction {
-            TabMoveDirection::Left if self.active > 0 => {
-                self.tabs.swap(self.active, self.active - 1);
-                self.active -= 1;
-                true
-            }
-            TabMoveDirection::Right if self.active + 1 < self.tabs.len() => {
-                self.tabs.swap(self.active, self.active + 1);
-                self.active += 1;
-                true
-            }
-            _ => false,
+        let destination = match direction {
+            TabMoveDirection::Left if self.active > 0 => self.active - 1,
+            TabMoveDirection::Right if self.active + 1 < self.tabs.len() => self.active + 1,
+            _ => return false,
+        };
+        self.tabs.swap(self.active, destination);
+        if self.last_active_tab == Some(destination) {
+            self.last_active_tab = Some(self.active);
         }
+        self.active = destination;
+        true
     }
 
     pub fn rename_active_tab(&mut self, title: Option<String>) {
@@ -1032,6 +1057,52 @@ mod tests {
         assert!(!win.move_active_tab(TabMoveDirection::Left));
         assert!(win.move_active_tab(TabMoveDirection::Right));
         assert_eq!(win.active, 1);
+    }
+
+    #[test]
+    fn last_tab_tracks_selection_through_reorder_and_removal() {
+        let mut window = Window::new(0);
+        let a = sess("a");
+        let b = sess("b");
+        let c = sess("c");
+        window.add(a.clone());
+        window.select_last_tab();
+        assert_eq!(window.active, 0);
+        window.add(b.clone());
+        window.add(c.clone());
+        window.add(sess("d"));
+        assert!(window.select_tab(2));
+
+        assert!(window.select_tab(0));
+        assert!(window.select_tab(0));
+        window.select_last_tab();
+        assert_eq!(window.tabs[window.active].root.first(), &c);
+        window.select_last_tab();
+        assert_eq!(window.tabs[window.active].root.first(), &a);
+
+        // Move the active tab across the remembered tab, then remove a tab
+        // before both. History follows the tabs as their indices change.
+        assert!(window.move_active_tab(TabMoveDirection::Right));
+        assert!(window.move_active_tab(TabMoveDirection::Right));
+        assert!(window.remove_session(&b));
+        window.select_last_tab();
+        assert_eq!(window.tabs[window.active].root.first(), &c);
+
+        // Closing the remembered tab leaves no target, even after its position
+        // has been reused by a different tab.
+        assert!(window.remove_tab(1).is_some());
+        window.select_last_tab();
+        assert_eq!(window.active, 0);
+        assert_eq!(window.tabs[0].root.first(), &c);
+
+        window.next_tab();
+        window.previous_tab();
+        window.select_last_tab();
+        assert_eq!(window.active, 1);
+        window.clear_tabs();
+        window.add(c);
+        window.select_last_tab();
+        assert_eq!(window.active, 0);
     }
 
     #[test]

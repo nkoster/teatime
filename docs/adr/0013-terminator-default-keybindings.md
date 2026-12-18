@@ -85,3 +85,16 @@ workflows without entering prefix mode first.
   terminal reset.
 - Terminal applications that rely on `Alt+Arrow` or `Ctrl+Tab` will have those
   chords intercepted unless the user disables or rebinds those entries.
+
+## tmux-style resize and tab switching
+
+`Prefix Ctrl+Arrow` invokes the same `pane.resize` action as the direct
+shortcut, including its 5% step. `Prefix l` invokes `client.tab.last`, which
+switches back to the last active tab in the current window. Selecting that tab
+remembers the one it came from. The history is kept in the GUI window for its
+lifetime and adjusted when tabs are removed or moved. It starts fresh when a
+saved layout is restored.
+
+When a configured prefix is also the second stroke of a built-in sequence,
+pressing it twice sends it through to the terminal. An explicit user binding
+can override this behavior.
