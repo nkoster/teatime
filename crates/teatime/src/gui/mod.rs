@@ -3362,42 +3362,42 @@ fn hidden_chrome_trigger(
                 .corner_radius(CornerRadius::same(RADIUS_SM))
                 .inner_margin(Margin::symmetric(4, 2))
                 .show(ui, |ui| {
-                    ui.menu_button(
-                        RichText::new("⋯").size(13.0).color(chrome.text_muted),
-                        |ui| {
-                            let new_cmd = Action::TabNew { host: None };
-                            if menu_item(ui, chrome, "New tab", hint_for(hints, &new_cmd)) {
-                                action = Some(new_cmd);
-                                ui.close();
-                            }
-                            if menu_item(
-                                ui,
-                                chrome,
-                                "Toggle sidebar",
-                                hint_for(hints, &Action::SidebarToggle),
-                            ) {
-                                action = Some(Action::SidebarToggle);
-                                ui.close();
+                    let trigger = ui.button(RichText::new("⋯").size(13.0).color(chrome.text_muted));
+                    let popup_frame = Frame::popup(ui.style());
+                    let max_height = ctx.content_rect().bottom()
+                        - trigger.rect.bottom()
+                        - popup_frame.total_margin().sum().y;
+                    egui::Popup::menu(&trigger)
+                        .align(egui::RectAlign::BOTTOM_END)
+                        .align_alternatives(&[])
+                        .frame(popup_frame)
+                        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                        .show(|ui| {
+                            ui.set_max_height(max_height.max(0.0));
+                            for (label, command) in [
+                                ("New tab", Action::TabNew { host: None }),
+                                ("Toggle sidebar", Action::SidebarToggle),
+                                ("Settings…", Action::SettingsOpen),
+                            ] {
+                                if menu_item(ui, chrome, label, hint_for(hints, &command)) {
+                                    action = Some(command);
+                                }
                             }
                             menu_divider(ui, chrome);
-                            ui.menu_button("Sessions", |ui| {
-                                sessions_menu_body(ui, config, chrome, &mut action);
+                            egui::ScrollArea::vertical().show(ui, |ui| {
+                                egui::CollapsingHeader::new("Sessions")
+                                    .show_background(true)
+                                    .show(ui, |ui| {
+                                        sessions_menu_body(ui, config, chrome, &mut action)
+                                    });
+                                egui::CollapsingHeader::new("View")
+                                    .show_background(true)
+                                    .show(ui, |ui| view_menu_body(ui, hints, chrome, &mut action));
                             });
-                            ui.menu_button("View", |ui| {
-                                view_menu_body(ui, hints, chrome, &mut action);
-                            });
-                            menu_divider(ui, chrome);
-                            if menu_item(
-                                ui,
-                                chrome,
-                                "Settings…",
-                                hint_for(hints, &Action::SettingsOpen),
-                            ) {
-                                action = Some(Action::SettingsOpen);
+                            if action.is_some() {
                                 ui.close();
                             }
-                        },
-                    );
+                        });
                 });
         });
     action
@@ -4119,6 +4119,94 @@ mod tests {
         win.sidebar_visible = false;
         win.add(new_session(None, 2));
         assert!(should_show_chrome(&win, &config));
+    }
+
+    #[test]
+    fn hidden_tab_bar_menu_keeps_settings_accessible() {
+        let ctx = egui::Context::default();
+        let chrome = Chrome::new(true);
+        let mut config = Config::default();
+        config.appearance.auto_hide_tab_bar = true;
+        chrome.apply(
+            &ctx,
+            theme::terminal_text_transfer(selected_theme(&ctx, &config)),
+        );
+        ctx.style_mut_of(egui::Theme::Dark, |style| style.animation_time = 0.0);
+        let canvas = Rect::from_min_size(pos2(0.0, 0.0), vec2(430.0, 320.0));
+        let hints = build_shortcut_hints(&config);
+        let frame = |events| {
+            let mut action = None;
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(canvas),
+                    events,
+                    ..Default::default()
+                },
+                |_| action = hidden_chrome_trigger(&ctx, 0, canvas, &config, &hints, chrome),
+            );
+            output.textures_delta.clear();
+            (output, action)
+        };
+        let visible_label = |output: &egui::FullOutput, label| {
+            output
+                .shapes
+                .iter()
+                .find_map(|clipped| match &clipped.shape {
+                    egui::Shape::Text(text) if text.galley.text() == label => {
+                        let bounds = text.visual_bounding_rect();
+                        clipped
+                            .clip_rect
+                            .contains_rect(bounds)
+                            .then(|| bounds.center())
+                    }
+                    _ => None,
+                })
+        };
+        let label_pos = |output: &egui::FullOutput, label| {
+            visible_label(output, label).unwrap_or_else(|| panic!("missing {label}"))
+        };
+        let click = |pos| {
+            let button = |pressed| Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            frame(vec![Event::PointerMoved(pos), button(true)]);
+            let (_, action) = frame(vec![button(false)]);
+            (frame(vec![]).0, action)
+        };
+
+        frame(vec![]);
+        let trigger = label_pos(&frame(vec![]).0, "⋯");
+        let (menu, _) = click(trigger);
+        for (section, first_item) in [
+            ("Sessions", "Attach local session…"),
+            ("View", "New window"),
+        ] {
+            let (hovered, _) = frame(vec![Event::PointerMoved(label_pos(&menu, section))]);
+            assert!(visible_label(&hovered, first_item).is_none());
+            let (hovered, _) = frame(vec![]);
+            assert!(visible_label(&hovered, first_item).is_none());
+        }
+        assert_eq!(
+            click(label_pos(&menu, "Settings…")).1,
+            Some(Action::SettingsOpen)
+        );
+
+        let (menu, _) = click(trigger);
+        let (expanded, _) = click(label_pos(&menu, "View"));
+        assert!(visible_label(&expanded, "New window").is_some());
+        assert_eq!(
+            click(label_pos(&expanded, "Settings…")).1,
+            Some(Action::SettingsOpen),
+        );
+
+        let (menu, _) = click(trigger);
+        let (expanded, _) = click(label_pos(&menu, "Sessions"));
+        let (closed, action) = click(label_pos(&expanded, "Attach local session…"));
+        assert_eq!(action, Some(Action::SessionsPick { host: None }));
+        assert!(visible_label(&closed, "Settings…").is_none());
     }
 
     #[test]
