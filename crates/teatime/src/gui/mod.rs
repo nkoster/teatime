@@ -3090,6 +3090,52 @@ fn draw_tab_item(
     });
 }
 
+fn toolbar_icon_button(
+    ui: &mut Ui,
+    chrome: Chrome,
+    icon: &str,
+    active: bool,
+    tip: &str,
+) -> egui::Response {
+    let (rect, response) =
+        ui.allocate_exact_size(vec2(30.0, ui.spacing().interact_size.y), Sense::click());
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), tip));
+
+    if ui.is_rect_visible(rect) {
+        let painter = ui.painter();
+        painter.rect(
+            rect,
+            CornerRadius::same(RADIUS_SM),
+            if active {
+                chrome.accent_subtle
+            } else {
+                Color32::TRANSPARENT
+            },
+            ui.style().interact(&response).bg_stroke,
+            StrokeKind::Inside,
+        );
+
+        // Fit the visible glyph inside the border with room for antialiasing.
+        let size = rect.shrink(3.0).size().min_elem();
+        let color = if active {
+            chrome.accent
+        } else {
+            chrome.text_muted
+        };
+        let galley = painter.layout_no_wrap(icon.into(), FontId::proportional(size * 1.5), color);
+        let bounds = galley.mesh_bounds;
+        let scale = size / bounds.size().max_elem();
+        let mut shape = egui::epaint::TextShape::new(pos2(0.0, 0.0), galley, color);
+        shape.transform(egui::emath::TSTransform::new(
+            rect.center().to_vec2() - bounds.center().to_vec2() * scale,
+            scale,
+        ));
+        painter.add(shape);
+    }
+
+    response.on_hover_text(tip)
+}
+
 /// Ultra-compact single-row chrome bar (tabs first, quiet edge-aligned icon triggers)
 /// supporting Above, Below, Left, and Right placements cleanly.
 #[allow(clippy::too_many_arguments)]
@@ -3124,24 +3170,12 @@ fn chrome_bar(
                 }),
         )
         .show(ui, |ui| {
-            let sidebar_icon = RichText::new("◧").size(15.0);
-            let settings_icon = RichText::new("⚙").size(15.0);
-            let new_tab_icon = RichText::new("+").size(13.0);
-            // egui compensates for the theme's stroke width when measuring each button.
-            let quiet_icon = |ui: &mut Ui, icon: RichText, active: bool, tip: &str| {
+            let new_tab_button = |ui: &mut Ui, tip: &str| {
                 ui.add(
-                    egui::Button::new(icon.color(if active {
-                        chrome.accent
-                    } else {
-                        chrome.text_muted
-                    }))
-                    .fill(if active {
-                        chrome.accent_subtle
-                    } else {
-                        Color32::TRANSPARENT
-                    })
-                    .corner_radius(CornerRadius::same(RADIUS_SM))
-                    .min_size(vec2(24.0, 22.0)),
+                    egui::Button::new(RichText::new("+").size(13.0).color(chrome.text_muted))
+                        .fill(Color32::TRANSPARENT)
+                        .corner_radius(CornerRadius::same(RADIUS_SM))
+                        .min_size(vec2(24.0, 22.0)),
                 )
                 .on_hover_text(tip)
             };
@@ -3158,13 +3192,15 @@ fn chrome_bar(
                     let sb_tip = hint_for(hints, &Action::SidebarToggle)
                         .map(|h| format!("Toggle sidebar ({h})"))
                         .unwrap_or_else(|| "Toggle sidebar".to_owned());
-                    if quiet_icon(ui, sidebar_icon, window.sidebar_visible, &sb_tip).clicked() {
+                    if toolbar_icon_button(ui, chrome, "◧", window.sidebar_visible, &sb_tip)
+                        .clicked()
+                    {
                         intent = Some(ChromeIntent::Action(Action::SidebarToggle));
                     }
                     let new_tip = hint_for(hints, &Action::TabNew { host: None })
                         .map(|h| format!("New tab ({h})"))
                         .unwrap_or_else(|| "New tab".to_owned());
-                    if quiet_icon(ui, new_tab_icon, false, &new_tip).clicked() {
+                    if new_tab_button(ui, &new_tip).clicked() {
                         intent = Some(ChromeIntent::Action(Action::TabNew { host: None }));
                     }
                     let mut menu_action = None;
@@ -3183,7 +3219,7 @@ fn chrome_bar(
                         let settings_tip = hint_for(hints, &Action::SettingsOpen)
                             .map(|h| format!("Settings ({h})"))
                             .unwrap_or_else(|| "Settings".to_owned());
-                        if quiet_icon(ui, settings_icon, false, &settings_tip).clicked() {
+                        if toolbar_icon_button(ui, chrome, "⚙", false, &settings_tip).clicked() {
                             intent = Some(ChromeIntent::Action(Action::SettingsOpen));
                         }
                     });
@@ -3225,7 +3261,9 @@ fn chrome_bar(
                     let sb_tip = hint_for(hints, &Action::SidebarToggle)
                         .map(|h| format!("Toggle sidebar ({h})"))
                         .unwrap_or_else(|| "Toggle sidebar".to_owned());
-                    if quiet_icon(ui, sidebar_icon, window.sidebar_visible, &sb_tip).clicked() {
+                    if toolbar_icon_button(ui, chrome, "◧", window.sidebar_visible, &sb_tip)
+                        .clicked()
+                    {
                         intent = Some(ChromeIntent::Action(Action::SidebarToggle));
                     }
 
@@ -3262,7 +3300,7 @@ fn chrome_bar(
                                             hint_for(hints, &Action::TabNew { host: None })
                                                 .map(|h| format!("New tab ({h})"))
                                                 .unwrap_or_else(|| "New tab".to_owned());
-                                        if quiet_icon(ui, new_tab_icon, false, &new_tip).clicked() {
+                                        if new_tab_button(ui, &new_tip).clicked() {
                                             intent = Some(ChromeIntent::Action(Action::TabNew {
                                                 host: None,
                                             }));
@@ -3277,7 +3315,7 @@ fn chrome_bar(
                         let settings_tip = hint_for(hints, &Action::SettingsOpen)
                             .map(|h| format!("Settings ({h})"))
                             .unwrap_or_else(|| "Settings".to_owned());
-                        if quiet_icon(ui, settings_icon, false, &settings_tip).clicked() {
+                        if toolbar_icon_button(ui, chrome, "⚙", false, &settings_tip).clicked() {
                             intent = Some(ChromeIntent::Action(Action::SettingsOpen));
                         }
                         let mut menu_action = None;
