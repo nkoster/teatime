@@ -29,6 +29,7 @@ pub(super) const MIN_WINDOW_SIZE: [f32; 2] = [560.0, 400.0];
 const CHECKBOX_WIDTH: f32 = 26.0;
 const SLIDER_WIDTH: f32 = 180.0;
 const SEGMENT_WIDTH: f32 = 72.0;
+const SCROLLBAR_GAP: f32 = 8.0;
 const VERSION_TAG: &str = concat!("v", env!("CARGO_PKG_VERSION"));
 const WEBSITE_URL: &str = "https://teatime.w3b.net";
 const GITHUB_URL: &str = "https://github.com/nkoster/teatime";
@@ -190,6 +191,7 @@ impl Settings {
                 ui.add_space(16.0);
                 let footer_height = 46.0;
                 let scroll_height = (ui.available_height() - footer_height).max(0.0);
+                reserve_scrollbar_space(ui);
                 egui::ScrollArea::vertical()
                     .id_salt("settings-nav-scroll")
                     .max_height(scroll_height)
@@ -235,6 +237,7 @@ impl Settings {
                     .inner_margin(Margin::symmetric(if compact { 16 } else { 28 }, 22)),
             )
             .show(ui, |ui| {
+                reserve_scrollbar_space(ui);
                 egui::ScrollArea::vertical()
                     .id_salt(self.page.title())
                     .show(ui, |ui| {
@@ -1257,6 +1260,11 @@ impl Settings {
     }
 }
 
+fn reserve_scrollbar_space(ui: &mut Ui) {
+    let scroll = &mut ui.spacing_mut().scroll;
+    scroll.floating_allocated_width = scroll.bar_width + scroll.bar_outer_margin + SCROLLBAR_GAP;
+}
+
 fn nav_item(ui: &mut Ui, chrome: Chrome, selected: bool, label: &str) -> bool {
     nav_item_with_badge(ui, chrome, selected, label, None)
 }
@@ -1992,6 +2000,85 @@ fn selectable_actions() -> Vec<(&'static str, Action)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn settings_scrollbars_leave_space_beside_content() {
+        let paths = Paths {
+            config: PathBuf::new(),
+            state: PathBuf::new(),
+            cache: PathBuf::new(),
+        };
+        let effective = Config::default();
+        let mut config = effective.clone();
+        let mut settings = Settings::new(&config);
+        settings.page = Page::Layout;
+
+        let chrome = Chrome::new(true);
+        let ctx = egui::Context::default();
+        chrome.apply(
+            &ctx,
+            super::super::theme::terminal_text_transfer(selected_theme(&ctx, &effective)),
+        );
+        let track_color = Color32::MAGENTA;
+        ctx.style_mut_of(egui::Theme::Dark, |style| {
+            style.animation_time = 0.0;
+            style.visuals.extreme_bg_color = track_color;
+            // Measure the widest track without moving the pointer between scroll areas.
+            style.spacing.scroll.floating_width = style.spacing.scroll.bar_width;
+            style.spacing.scroll.dormant_background_opacity = 1.0;
+        });
+
+        let mut frame = || {
+            ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        MIN_WINDOW_SIZE.into(),
+                    )),
+                    ..Default::default()
+                },
+                |ui| {
+                    settings.show(
+                        ui,
+                        &mut config,
+                        &effective,
+                        chrome,
+                        true,
+                        &mut None,
+                        &paths,
+                        &paths.desktop_file(),
+                        None,
+                    );
+                },
+            )
+        };
+        // Detect overflow before measuring the layout with both scrollbars.
+        frame().textures_delta.clear();
+        let mut output = frame();
+        output.textures_delta.clear();
+        let rectangles = || {
+            output.shapes.iter().filter_map(|clipped| {
+                if let egui::Shape::Rect(rect) = &clipped.shape {
+                    Some(rect)
+                } else {
+                    None
+                }
+            })
+        };
+        let selected_item = rectangles()
+            .find(|rect| rect.fill == chrome.surface_raised)
+            .expect("selected navigation item");
+        let card = rectangles()
+            .find(|rect| rect.fill == chrome.surface && rect.stroke.color == chrome.edge)
+            .expect("settings card");
+        let mut tracks = rectangles().filter(|rect| rect.fill == track_color);
+        for content in [selected_item, card] {
+            let track = tracks.next().expect("vertical scrollbar track");
+            let gap = track.rect.left() - content.rect.right();
+            assert!(gap >= SCROLLBAR_GAP - 1.0, "scrollbar gap was {gap}");
+        }
+        assert!(tracks.next().is_none());
+    }
 
     #[test]
     fn settings_controls_fit_at_native_and_embedded_widths() {
