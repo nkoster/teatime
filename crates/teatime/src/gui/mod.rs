@@ -3080,10 +3080,13 @@ fn chrome_bar(
                 }),
         )
         .show(ui, |ui| {
+            let sidebar_icon = RichText::new("◧").size(15.0);
+            let settings_icon = RichText::new("⚙").size(15.0);
+            let new_tab_icon = RichText::new("+").size(13.0);
             // egui compensates for the theme's stroke width when measuring each button.
-            let quiet_icon = |ui: &mut Ui, label: &str, active: bool, tip: &str| {
+            let quiet_icon = |ui: &mut Ui, icon: RichText, active: bool, tip: &str| {
                 ui.add(
-                    egui::Button::new(RichText::new(label).size(13.0).color(if active {
+                    egui::Button::new(icon.color(if active {
                         chrome.accent
                     } else {
                         chrome.text_muted
@@ -3111,13 +3114,13 @@ fn chrome_bar(
                     let sb_tip = hint_for(hints, &Action::SidebarToggle)
                         .map(|h| format!("Toggle sidebar ({h})"))
                         .unwrap_or_else(|| "Toggle sidebar".to_owned());
-                    if quiet_icon(ui, "◧", window.sidebar_visible, &sb_tip).clicked() {
+                    if quiet_icon(ui, sidebar_icon, window.sidebar_visible, &sb_tip).clicked() {
                         intent = Some(ChromeIntent::Action(Action::SidebarToggle));
                     }
                     let new_tip = hint_for(hints, &Action::TabNew { host: None })
                         .map(|h| format!("New tab ({h})"))
                         .unwrap_or_else(|| "New tab".to_owned());
-                    if quiet_icon(ui, "+", false, &new_tip).clicked() {
+                    if quiet_icon(ui, new_tab_icon, false, &new_tip).clicked() {
                         intent = Some(ChromeIntent::Action(Action::TabNew { host: None }));
                     }
                     let mut menu_action = None;
@@ -3136,7 +3139,7 @@ fn chrome_bar(
                         let settings_tip = hint_for(hints, &Action::SettingsOpen)
                             .map(|h| format!("Settings ({h})"))
                             .unwrap_or_else(|| "Settings".to_owned());
-                        if quiet_icon(ui, "⚙", false, &settings_tip).clicked() {
+                        if quiet_icon(ui, settings_icon, false, &settings_tip).clicked() {
                             intent = Some(ChromeIntent::Action(Action::SettingsOpen));
                         }
                     });
@@ -3178,7 +3181,7 @@ fn chrome_bar(
                     let sb_tip = hint_for(hints, &Action::SidebarToggle)
                         .map(|h| format!("Toggle sidebar ({h})"))
                         .unwrap_or_else(|| "Toggle sidebar".to_owned());
-                    if quiet_icon(ui, "◧", window.sidebar_visible, &sb_tip).clicked() {
+                    if quiet_icon(ui, sidebar_icon, window.sidebar_visible, &sb_tip).clicked() {
                         intent = Some(ChromeIntent::Action(Action::SidebarToggle));
                     }
 
@@ -3215,7 +3218,7 @@ fn chrome_bar(
                                             hint_for(hints, &Action::TabNew { host: None })
                                                 .map(|h| format!("New tab ({h})"))
                                                 .unwrap_or_else(|| "New tab".to_owned());
-                                        if quiet_icon(ui, "+", false, &new_tip).clicked() {
+                                        if quiet_icon(ui, new_tab_icon, false, &new_tip).clicked() {
                                             intent = Some(ChromeIntent::Action(Action::TabNew {
                                                 host: None,
                                             }));
@@ -3230,7 +3233,7 @@ fn chrome_bar(
                         let settings_tip = hint_for(hints, &Action::SettingsOpen)
                             .map(|h| format!("Settings ({h})"))
                             .unwrap_or_else(|| "Settings".to_owned());
-                        if quiet_icon(ui, "⚙", false, &settings_tip).clicked() {
+                        if quiet_icon(ui, settings_icon, false, &settings_tip).clicked() {
                             intent = Some(ChromeIntent::Action(Action::SettingsOpen));
                         }
                         let mut menu_action = None;
