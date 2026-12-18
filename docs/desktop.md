@@ -14,6 +14,8 @@ The first `teatime` or `teatime gui` launch for a local server socket owns and
 restores its saved desktop. Later launches for the same socket open one native
 window with a fresh shell in that client. A different socket has a separate
 desktop. Changing the local socket in Settings applies to future app launches.
+On X11, Teatime requests keyboard focus once the launch window is mapped.
+On Wayland, the compositor controls activation through the native launch path.
 On the first launch with layout restoration on the configured default server,
 Teatime moves a legacy `desktop.json` to that server's layout file if that layout
 does not exist yet.

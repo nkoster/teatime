@@ -59,6 +59,7 @@ const APP_ID: &str = "io.teatime.Terminal";
 const APP_TITLE: &str = "Teatime";
 const PERSIST_DELAY: Duration = Duration::from_millis(450);
 const PREFERENCES_POLL: Duration = Duration::from_millis(500);
+const LAUNCH_FOCUS_TIMEOUT: Duration = Duration::from_secs(2);
 
 pub fn run(
     socket: Option<PathBuf>,
@@ -177,6 +178,7 @@ pub fn run(
         browser: integration::Browser::default(),
         terminals: BTreeMap::new(),
         focused: BTreeMap::new(),
+        launch_focus: BTreeMap::new(),
         window_titles: BTreeMap::new(),
         canvas_sizes: BTreeMap::new(),
         serial: 0,
@@ -214,6 +216,8 @@ pub fn run(
             creation.egui_ctx.set_fonts(fonts::definitions(None));
             app.apply_style(&creation.egui_ctx);
             if !settings_only {
+                app.launch_focus
+                    .insert(0, Instant::now() + LAUNCH_FOCUS_TIMEOUT);
                 let wake_ctx = creation.egui_ctx.clone();
                 let wake = Arc::new(move || wake_ctx.request_repaint_of(ViewportId::ROOT));
                 app.control_server = Some(ControlServer::start(
@@ -531,6 +535,7 @@ struct App {
     browser: integration::Browser,
     terminals: BTreeMap<Session, Terminal>,
     focused: BTreeMap<u64, Session>,
+    launch_focus: BTreeMap<u64, Instant>,
     window_titles: BTreeMap<u64, String>,
     canvas_sizes: BTreeMap<u64, [f32; 2]>,
     serial: u64,
@@ -587,6 +592,7 @@ impl eframe::App for DesktopApp {
             browser, runtime, ..
         } = &mut *app;
         browser.update(ctx, frame, runtime.handle());
+        app.focus_launched_windows(ctx, frame);
         if ctx.input(|input| input.viewport().visible() == Some(false))
             && !app.control_rx.is_empty()
         {
@@ -622,6 +628,39 @@ impl eframe::App for DesktopApp {
 }
 
 impl App {
+    fn focus_launched_windows(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
+        if self.launch_focus.is_empty() {
+            return;
+        }
+        let visibility = frame.winit_window().and_then(|window| window.is_visible());
+        let x11 = cfg!(any(target_os = "linux", target_os = "freebsd")) && visibility.is_some();
+        let now = Instant::now();
+        self.launch_focus.retain(|&id, deadline| {
+            if now >= *deadline {
+                return false;
+            }
+            let viewport = window_viewport(id);
+            let ready = if id == 0 {
+                // Eframe shows the root window after its first paint.
+                ctx.cumulative_frame_nr() > 0 && visibility != Some(false)
+            } else {
+                ctx.input(|input| {
+                    input.raw.viewports.get(&viewport).is_some_and(|info| {
+                        // On X11, the first visibility event confirms the child is mapped.
+                        !x11 || info.occluded.is_some()
+                    })
+                })
+            };
+            if ready {
+                ctx.send_viewport_cmd_to(viewport, ViewportCommand::Focus);
+            }
+            !ready
+        });
+        if !self.launch_focus.is_empty() {
+            ctx.request_repaint_after(Duration::from_millis(16));
+        }
+    }
+
     fn root_ui(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.refresh_preferences(&ctx);
@@ -712,6 +751,10 @@ impl App {
             }
             let result = if cmd.action == Action::WindowNew {
                 self.open_window(ctx, self.active(0).as_ref())
+                    .map(|id| {
+                        self.launch_focus
+                            .insert(id, Instant::now() + LAUNCH_FOCUS_TIMEOUT);
+                    })
                     .map_err(str::to_owned)
             } else {
                 self.dispatch(ctx, ui, 0, cmd.action);
@@ -1893,6 +1936,7 @@ impl App {
     }
 
     fn forget_window_ui(&mut self, window_id: u64) {
+        self.launch_focus.remove(&window_id);
         self.window_titles.remove(&window_id);
         if self.pane_overlay == Some(window_id) {
             self.pane_overlay = None;
@@ -1922,7 +1966,7 @@ impl App {
         &mut self,
         ctx: &egui::Context,
         source: Option<&Session>,
-    ) -> Result<(), &'static str> {
+    ) -> Result<u64, &'static str> {
         if self.desktop.windows.len() >= layout::MAX_WINDOWS {
             return Err("the graphical Teatime has reached its window limit");
         }
@@ -1941,7 +1985,7 @@ impl App {
         self.desktop.windows.push(window);
         self.new_terminal(ctx, session, source);
         ctx.request_repaint_of(ViewportId::ROOT);
-        Ok(())
+        Ok(id)
     }
 
     fn dispatch(&mut self, ctx: &egui::Context, ui: &Ui, index: usize, action: Action) {
