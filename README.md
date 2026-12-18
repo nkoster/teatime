@@ -133,4 +133,11 @@ cargo bench -p teatimed --bench terminal
 See the [architecture](docs/architecture.md), [wire protocol](docs/protocol.md),
 [threat model](docs/security.md), and [roadmap](docs/roadmap.md).
 
+### Dependency security
+
+CI checks the main and fuzz Rust workspaces on dependency changes and weekly.
+It uses `cargo-deny` to check RustSec advisories, licenses, and crate sources.
+GitHub Actions are pinned to full commit SHAs. See the
+[audit commands and coverage](docs/security.md#dependency-audits).
+
 Licensed under the [MIT License](LICENSE).

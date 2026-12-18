@@ -70,3 +70,30 @@ only checks CLI availability on `PATH` and emits fixed output without executing
 `teatime`. Each provider retains its own hook trust boundary (for example,
 Codex requires its own hook trust review). See
 [ADR 0012](adr/0012-agent-skill-and-hook-registry.md).
+
+## Dependency audits
+
+The [dependency audit workflow](../.github/workflows/dependency-audit.yml)
+checks the main workspace and the separate fuzz workspace on changes to Cargo
+manifests, lockfiles, or the audit configuration, and runs weekly. It uses
+`cargo-deny` with [RustSec](https://rustsec.org/) and the repository's
+[dependency policy](../deny.toml). Known vulnerabilities, unsound crates,
+unapproved licenses, and unexpected crate sources fail the check. Unmaintained
+and yanked crates are reported as warnings.
+
+Run the same checks from the repository root:
+
+```sh
+cargo install --locked cargo-deny@0.22.3
+cargo deny --locked --all-features --config deny.toml check -W unmaintained advisories licenses sources
+cargo deny --locked --all-features --manifest-path fuzz/Cargo.toml --config deny.toml check -W unmaintained advisories licenses sources
+```
+
+Check installed system libraries listed in [Linux packaging](../packaging/package.sh)
+and the [FreeBSD port](../packaging/freebsd/Makefile) against the OS vendor's
+security advisories. Include OpenSSH and Tailscale where they are used.
+The [Linux installer](../www/install.sh) downloads release archives from GitHub
+over HTTPS and extracts them without a checksum check.
+
+The workflows pin external actions to full commit SHAs. Check workflow changes
+locally with `zizmor --offline .github/workflows/`.
