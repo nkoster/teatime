@@ -50,7 +50,8 @@ confirmation). File drag-and-drop works on platforms where `winit` emits file
 drop events (such as X11 and macOS); Wayland file drag-and-drop depends on
 upstream `winit` support.
 
-Hover over an HTTP or HTTPS address on a terminal row to underline it.
+Hover over an HTTP or HTTPS link on a terminal row to underline it and show
+a pointing-hand cursor.
 Right-click opens the Teatime menu, including when a terminal application
 requests mouse input. Enable **Report right-clicks** under **Settings →
 Terminal & Scrollback** to send the button to those applications. In that case,

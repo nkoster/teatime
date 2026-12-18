@@ -987,11 +987,10 @@ impl Terminal {
         });
 
         if response.hovered() {
-            let ctrl = ui.input(|i| i.modifiers.ctrl || i.modifiers.mac_cmd);
-            if hover_link
-                .as_ref()
-                .is_some_and(|link| is_web_link(&link.uri))
-                && ctrl
+            if style.accept_input
+                && hover_link
+                    .as_ref()
+                    .is_some_and(|link| is_web_link(&link.uri))
             {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
             } else {
