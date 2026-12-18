@@ -12,6 +12,9 @@ use teatime_unix::paths::absolute_env;
 use teatime_unix::paths::user_home;
 use tokio::{process::Command, runtime::Handle};
 
+#[cfg(target_os = "linux")]
+mod x11_activation;
+
 const ORIGINAL: &[u8] = include_bytes!("../../../../packaging/linux/io.teatime.Terminal.png");
 const ACTIVATION_TIMEOUT: Duration = Duration::from_millis(250);
 
@@ -65,9 +68,22 @@ impl Browser {
 
 fn launch_browser(runtime: &Handle, uri: String, token: Option<String>) {
     runtime.spawn(async move {
-        let result = browser_command(&uri, token.as_deref()).status().await;
+        let mut command = browser_command(&uri, token.as_deref());
+        #[cfg(target_os = "linux")]
+        let (result, activation) = tokio::join!(
+            command.status(),
+            x11_activation::Activation::capture(token.as_deref()),
+        );
+        #[cfg(not(target_os = "linux"))]
+        let result = command.status().await;
         match result {
-            Ok(status) if status.success() => {}
+            Ok(status) if status.success() =>
+            {
+                #[cfg(target_os = "linux")]
+                if let Some(activation) = activation {
+                    activation.focus_handler(&uri).await;
+                }
+            }
             Ok(status) => tracing::warn!(%status, "browser launcher exited unsuccessfully"),
             Err(error) => tracing::warn!(%error, "could not run browser launcher"),
         }

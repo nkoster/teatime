@@ -42,5 +42,10 @@ On Linux, explicit clicks to open terminal links request a launch activation
 token through eframe. Teatime passes the token to the desktop URL launcher in
 the child process environment so the window manager can focus the browser.
 If the token does not arrive before the deadline, the client opens the URL
-with the default launcher. The desktop and the browser handle the focus
-transfer.
+with the default launcher. X11 applications can open the URL in an existing
+window without using the startup ID to take focus. After allowing time for
+normal activation, Teatime sends an EWMH activation request if the launching
+window still has focus and exactly one window matches the default handler's
+`StartupWMClass`. The request uses the original input timestamp, so the
+window manager retains control of activation.
+[EWMH activation request](https://specifications.freedesktop.org/wm/latest/ar01s03.html)

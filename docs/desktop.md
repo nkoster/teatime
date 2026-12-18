@@ -61,8 +61,10 @@ on individual visible rows, including scrollback. For OSC 8 links, the
 context menu uses the configured destination even when the displayed text
 differs. Opening is available for HTTP and HTTPS destinations.
 On Linux, opening a link asks the desktop to bring the default browser to
-the foreground. Window managers and compositors decide whether to grant
-the activation request.
+the foreground. On X11, if Teatime keeps focus and only one window matches
+the default handler's desktop entry, Teatime also asks the window manager
+to activate that window. Window managers and compositors decide whether to
+grant the activation request.
 
 | Increment | Changes | Acceptance criteria |
 | --- | --- | --- |
