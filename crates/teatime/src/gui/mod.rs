@@ -131,7 +131,9 @@ pub fn run(
     let icon = integration::icon(config.appearance.icon)?;
     let mut viewport = viewport(title, &geometry, &config, transparency, icon.clone());
     if settings_only {
-        viewport = viewport.with_min_inner_size(settings::MIN_WINDOW_SIZE);
+        viewport = viewport
+            .with_min_inner_size(settings::MIN_WINDOW_SIZE)
+            .with_fullscreen(false);
     }
     let options = eframe::NativeOptions {
         viewport,
@@ -186,7 +188,7 @@ pub fn run(
         last_glass: None,
         last_decorations: None,
         last_fullscreen: None,
-        show_settings: false,
+        settings_view: None,
         settings_only,
         settings,
         initialized: false,
@@ -500,6 +502,11 @@ enum SidebarIntent {
     Action(Action),
 }
 
+struct SettingsView {
+    window_id: u64,
+    in_terminal: bool,
+}
+
 struct App {
     paths: Paths,
     socket: PathBuf,
@@ -535,7 +542,7 @@ struct App {
     last_glass: Option<bool>,
     last_decorations: Option<bool>,
     last_fullscreen: Option<bool>,
-    show_settings: bool,
+    settings_view: Option<SettingsView>,
     settings_only: bool,
     settings: Settings,
     initialized: bool,
@@ -625,7 +632,7 @@ impl App {
             self.last_decorations = Some(self.config.window.decorations);
             ctx.send_viewport_cmd(ViewportCommand::Decorations(self.config.window.decorations));
         }
-        if self.last_fullscreen != Some(self.config.window.fullscreen) {
+        if !self.settings_only && self.last_fullscreen != Some(self.config.window.fullscreen) {
             self.last_fullscreen = Some(self.config.window.fullscreen);
             ctx.send_viewport_cmd(ViewportCommand::Fullscreen(self.config.window.fullscreen));
         }
@@ -739,7 +746,11 @@ impl App {
             }
             children.push((id, builder, ChildView::Terminal(window.id)));
         }
-        if self.show_settings {
+        if self
+            .settings_view
+            .as_ref()
+            .is_some_and(|view| !view.in_terminal)
+        {
             let builder = ViewportBuilder::default()
                 .with_app_id(APP_ID)
                 .with_title("Teatime Settings")
@@ -760,14 +771,15 @@ impl App {
         let closing = ui.input(|input| input.viewport().close_requested());
         match child {
             ChildView::Settings => {
-                let close_key = ctx.input_mut(|input| {
-                    input.consume_key(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, Key::W)
-                        || input
-                            .consume_key(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, Key::Q)
-                        || input.consume_key(egui::Modifiers::NONE, Key::Escape)
-                });
-                if closing || close_key {
-                    self.show_settings = false;
+                if self
+                    .settings_view
+                    .as_ref()
+                    .is_none_or(|view| view.in_terminal)
+                {
+                    return;
+                }
+                if closing || settings_close_key(&ctx) {
+                    self.settings_view = None;
                     ctx.request_repaint_of(ViewportId::ROOT);
                 } else {
                     self.show_settings_ui(ui);
@@ -936,6 +948,13 @@ impl App {
         if self.config.keybindings != config.keybindings {
             self.dispatcher = build_dispatcher(&config);
             self.shortcut_hints = build_shortcut_hints(&config);
+        }
+        // Move open settings before applying fullscreen to the terminal windows.
+        if config.window.fullscreen
+            && !self.config.window.fullscreen
+            && let Some(view) = &mut self.settings_view
+        {
+            view.in_terminal = true;
         }
         self.config = config;
         self.apply_style(ctx);
@@ -1255,8 +1274,30 @@ impl App {
 
     fn show_window(&mut self, ui: &mut Ui, index: usize) -> Option<Action> {
         let ctx = ui.ctx().clone();
-        let opacity = self.opacity();
         let window_id = self.desktop.windows[index].id;
+        update_geometry(&mut self.desktop.windows[index], &ctx);
+        if let Some(view) = &mut self.settings_view
+            && view.window_id == window_id
+            && (view.in_terminal || ctx.input(|input| input.viewport().fullscreen == Some(true)))
+        {
+            if !view.in_terminal {
+                view.in_terminal = true;
+                ctx.request_repaint_of(ViewportId::ROOT);
+            }
+            if settings_close_key(&ctx) || settings::show_close_bar(ui, self.chrome) {
+                self.settings_view = None;
+                if let Some(terminal) = self.active(index).and_then(|s| self.terminals.get_mut(&s))
+                {
+                    terminal.request_focus();
+                }
+                ctx.request_repaint();
+            } else {
+                self.show_settings_ui(ui);
+            }
+            return None;
+        }
+
+        let opacity = self.opacity();
         let mut key_action = None;
         for action in self.consume_keyboard(&ctx, window_id) {
             if updates_pane_focus(&action) {
@@ -1269,7 +1310,6 @@ impl App {
         let pending_prefix = self.dispatcher.pending_prefix(Instant::now());
 
         let window = &mut self.desktop.windows[index];
-        update_geometry(window, &ctx);
         let chrome_visible = should_show_chrome(window, &self.config);
         let mut toolbar_action = None;
         let mut close_tab_index = None;
@@ -1795,13 +1835,7 @@ impl App {
         }
         let outcome = reap_exited_from_desktop(&mut self.desktop, &mut self.focused, &exited);
         for win_id in &outcome.closed_windows {
-            self.window_titles.remove(win_id);
-            if self.pane_overlay == Some(*win_id) {
-                self.pane_overlay = None;
-            }
-            if self.find.as_ref().is_some_and(|f| f.window_id == *win_id) {
-                self.find = None;
-            }
+            self.forget_window_ui(*win_id);
             ctx.request_repaint_of(ViewportId::ROOT);
         }
         for win_id in &outcome.affected_windows {
@@ -1846,13 +1880,7 @@ impl App {
     fn close_window(&mut self, index: usize) {
         let window = self.desktop.windows.remove(index);
         self.focused.remove(&window.id);
-        self.window_titles.remove(&window.id);
-        if self.pane_overlay == Some(window.id) {
-            self.pane_overlay = None;
-        }
-        if self.find.as_ref().is_some_and(|f| f.window_id == window.id) {
-            self.find = None;
-        }
+        self.forget_window_ui(window.id);
         for tab in &window.tabs {
             let mut leaves = Vec::new();
             tab.root.collect(&mut leaves);
@@ -1862,6 +1890,25 @@ impl App {
         }
         self.popup = None;
         self.job = self.job.wrapping_add(1);
+    }
+
+    fn forget_window_ui(&mut self, window_id: u64) {
+        self.window_titles.remove(&window_id);
+        if self.pane_overlay == Some(window_id) {
+            self.pane_overlay = None;
+        }
+        if self.find.as_ref().is_some_and(|f| f.window_id == window_id) {
+            self.find = None;
+        }
+        if let Some(view) = &mut self.settings_view
+            && view.window_id == window_id
+        {
+            if view.in_terminal {
+                self.settings_view = None;
+            } else {
+                view.window_id = 0;
+            }
+        }
     }
 
     fn focus_pane(&mut self, window_id: u64, session: Session) {
@@ -2172,7 +2219,24 @@ impl App {
                 let win = &mut self.desktop.windows[index];
                 win.sidebar_visible = !win.sidebar_visible;
             }
-            Action::SettingsOpen => self.show_settings = true,
+            Action::SettingsOpen => {
+                let fullscreen = ctx.input(|input| input.viewport().fullscreen == Some(true));
+                let in_terminal = fullscreen
+                    || self
+                        .settings_view
+                        .as_ref()
+                        .is_some_and(|view| view.in_terminal && view.window_id == window_id);
+                if let Some(view) = &self.settings_view
+                    && view.in_terminal
+                    && view.window_id != window_id
+                {
+                    ctx.request_repaint_of(window_viewport(view.window_id));
+                }
+                self.settings_view = Some(SettingsView {
+                    window_id,
+                    in_terminal,
+                });
+            }
             Action::WindowFullscreen => {
                 let fullscreen = ctx.input(|input| input.viewport().fullscreen.unwrap_or(false));
                 ctx.send_viewport_cmd(ViewportCommand::Fullscreen(!fullscreen));
@@ -2671,6 +2735,15 @@ fn update_geometry(window: &mut Window, ctx: &egui::Context) {
             }
         }
     });
+}
+
+fn settings_close_key(ctx: &egui::Context) -> bool {
+    ctx.input_mut(|input| {
+        let modifiers = egui::Modifiers::COMMAND | egui::Modifiers::SHIFT;
+        input.consume_key(modifiers, Key::W)
+            || input.consume_key(modifiers, Key::Q)
+            || input.consume_key(egui::Modifiers::NONE, Key::Escape)
+    })
 }
 
 enum ChromeIntent {
