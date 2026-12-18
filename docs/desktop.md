@@ -26,6 +26,12 @@ working directory.
 Visible terminal panes without keyboard focus use a subtle gray tint, including
 panes in inactive native windows.
 
+Settings opens as a separate window in windowed mode and inside the active
+terminal window in fullscreen. Changing **Start in fullscreen** applies
+immediately to open terminal windows. Once Settings is open inside a terminal
+window, it stays there when fullscreen ends. Select **Close settings** or
+press Escape to return to the terminal.
+
 Double-click a word or drag with the left mouse button to select terminal text.
 Drag selection skips trailing whitespace on each line and preserves indentation
 and spaces within the text. Dragging past the top or bottom edge of a pane
