@@ -1,0 +1,22 @@
+[advisories]
+unmaintained = "all"
+unsound = "all"
+
+[licenses]
+allow = ["Apache-2.0", "BSL-1.0", "ISC", "MIT", "Unicode-3.0", "Zlib"]
+unused-allowed-license = "allow"
+unused-license-exception = "allow"
+private = { ignore = true }
+
+[[licenses.exceptions]]
+crate = "epaint_default_fonts"
+allow = ["OFL-1.1", "Ubuntu-font-1.0"]
+
+[[licenses.exceptions]]
+crate = "libfuzzer-sys"
+allow = ["NCSA"]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
