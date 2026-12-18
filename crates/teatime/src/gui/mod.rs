@@ -3080,6 +3080,7 @@ fn chrome_bar(
                 }),
         )
         .show(ui, |ui| {
+            // egui compensates for the theme's stroke width when measuring each button.
             let quiet_icon = |ui: &mut Ui, label: &str, active: bool, tip: &str| {
                 ui.add(
                     egui::Button::new(RichText::new(label).size(13.0).color(if active {
@@ -3092,7 +3093,6 @@ fn chrome_bar(
                     } else {
                         Color32::TRANSPARENT
                     })
-                    .stroke(Stroke::NONE)
                     .corner_radius(CornerRadius::same(RADIUS_SM))
                     .min_size(vec2(24.0, 22.0)),
                 )
