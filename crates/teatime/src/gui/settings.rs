@@ -11,8 +11,8 @@ use super::{
     integration,
     terminal::rgb,
     theme::{
-        Chrome, RADIUS_LG, RADIUS_MD, RADIUS_SM, destructive_button, draw_hairline_right, mark,
-        primary_button, secondary_button, section_heading, setting_row,
+        Chrome, RADIUS_LG, RADIUS_MD, RADIUS_SM, destructive_button, draw_hairline_bottom,
+        draw_hairline_right, mark, primary_button, secondary_button, section_heading, setting_row,
     },
 };
 use crate::{
@@ -28,6 +28,24 @@ pub(super) const MIN_WINDOW_SIZE: [f32; 2] = [560.0, 400.0];
 const VERSION_TAG: &str = concat!("v", env!("CARGO_PKG_VERSION"));
 const WEBSITE_URL: &str = "https://teatime.w3b.net";
 const GITHUB_URL: &str = "https://github.com/nkoster/teatime";
+
+pub(super) fn show_close_bar(ui: &mut Ui, chrome: Chrome) -> bool {
+    let panel = egui::Panel::top("in-terminal-settings-bar")
+        .resizable(false)
+        .frame(
+            Frame::new()
+                .fill(chrome.surface)
+                .inner_margin(Margin::symmetric(12, 6)),
+        )
+        .show(ui, |ui| {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.add(secondary_button(chrome, "Close settings")).clicked()
+            })
+            .inner
+        });
+    draw_hairline_bottom(ui, panel.response.rect, chrome.edge);
+    panel.inner
+}
 
 #[derive(Default)]
 pub struct SettingsOutcome {
@@ -1324,7 +1342,7 @@ fn layout_page(ui: &mut Ui, config: &mut Config, chrome: Chrome) {
             ui,
             chrome,
             "Start in fullscreen",
-            "Open new sessions directly in fullscreen mode",
+            "Apply fullscreen to terminal windows now and when they open",
             |ui| {
                 ui.checkbox(&mut config.window.fullscreen, "");
             },
