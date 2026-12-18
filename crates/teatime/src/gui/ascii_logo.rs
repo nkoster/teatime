@@ -5,15 +5,14 @@ use std::{
 };
 
 use eframe::egui::{
-    self, Align, Color32, CornerRadius, FontId, Frame, Layout, Margin, Sense, Shape, Stroke, Ui,
-    pos2, vec2,
+    self, Color32, CornerRadius, FontId, Frame, Margin, Sense, Shape, Stroke, Ui, pos2, vec2,
 };
 
 use crate::config::{Rgb, Theme};
 
 use super::{
     terminal::rgb,
-    theme::{Chrome, RADIUS_LG, RADIUS_SM},
+    theme::{Chrome, RADIUS_LG, RADIUS_SM, responsive_row},
 };
 
 const ROWS: usize = 38;
@@ -520,13 +519,10 @@ impl AsciiLogo {
             .corner_radius(CornerRadius::same(RADIUS_LG))
             .inner_margin(Margin::symmetric(12, 10))
             .show(ui, |ui| {
-                let avail_w = ui.available_width().max(260.0);
-                let cell_w = (avail_w / (COLS as f32 + 2.0)).clamp(3.2, 6.2);
+                let canvas_w = ui.available_width();
+                let cell_w = (canvas_w / (COLS as f32 + 2.0)).clamp(1.0, 6.2);
                 let cell_h = cell_w * 1.52;
                 let font_size = (cell_h * 0.92 * 10.0).round() / 10.0;
-                let font_size = font_size.max(6.5);
-
-                let canvas_w = avail_w;
                 let canvas_h = (ROWS as f32 * cell_h + 6.0).ceil();
 
                 let (rect, response) =
@@ -597,30 +593,30 @@ impl AsciiLogo {
                     Color32::from_rgb(228, 234, 242)
                 };
 
-                ui.horizontal(|ui| {
-                    ui.label(
-                        egui::RichText::new(">_")
-                            .monospace()
-                            .size(11.5)
-                            .strong()
-                            .color(prompt_color),
-                    );
-                    let hint = if avail_w >= 440.0 {
-                        format!(
-                            "theme: {} · move cursor or click teapot",
-                            theme.name.to_lowercase()
-                        )
-                    } else {
-                        format!("theme: {}", theme.name.to_lowercase())
-                    };
-                    ui.label(
-                        egui::RichText::new(hint)
-                            .monospace()
-                            .size(11.0)
-                            .color(meta_text),
-                    );
-
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                responsive_row(
+                    ui,
+                    [150.0, 110.0],
+                    |ui| {
+                        let name = theme.name.to_lowercase();
+                        let hint = if ui.available_width() >= 330.0 {
+                            format!(" theme: {name} · move cursor or click teapot")
+                        } else {
+                            format!(" theme: {name}")
+                        };
+                        let mut text = egui::text::LayoutJob::default();
+                        text.append(
+                            ">_",
+                            0.0,
+                            egui::TextFormat::simple(FontId::monospace(11.5), prompt_color),
+                        );
+                        text.append(
+                            &hint,
+                            0.0,
+                            egui::TextFormat::simple(FontId::monospace(11.0), meta_text),
+                        );
+                        ui.label(text);
+                    },
+                    |ui| {
                         let pause_label = if self.paused { "Play" } else { "Pause" };
                         if ui
                             .add(
@@ -659,8 +655,8 @@ impl AsciiLogo {
                         {
                             self.trigger_wave();
                         }
-                    });
-                });
+                    },
+                );
             });
 
         if !self.paused {

@@ -12,19 +12,23 @@ use super::{
     terminal::rgb,
     theme::{
         Chrome, RADIUS_LG, RADIUS_MD, RADIUS_SM, destructive_button, draw_hairline_bottom,
-        draw_hairline_right, mark, primary_button, secondary_button, section_heading, setting_row,
+        draw_hairline_right, mark, primary_button, responsive_row, secondary_button,
+        section_heading, setting_row,
     },
 };
 use crate::{
     action::{Action, Direction, SplitDirection, TabMoveDirection},
     config::{Config, Cursor, CursorColor, Icon, Interface, Remote, Rgb, Scheme, Theme, Toolbar},
-    keybind::BindingEntry,
+    keybind::{ActiveBinding, BindingEntry},
     storage::Paths,
 };
 
-pub(super) const WINDOW_SIZE: [f32; 2] = [960.0, 640.0];
+pub(super) const WINDOW_SIZE: [f32; 2] = [1040.0, 740.0];
 pub(super) const MIN_WINDOW_SIZE: [f32; 2] = [560.0, 400.0];
 
+const CHECKBOX_WIDTH: f32 = 26.0;
+const SLIDER_WIDTH: f32 = 180.0;
+const SEGMENT_WIDTH: f32 = 72.0;
 const VERSION_TAG: &str = concat!("v", env!("CARGO_PKG_VERSION"));
 const WEBSITE_URL: &str = "https://teatime.w3b.net";
 const GITHUB_URL: &str = "https://github.com/nkoster/teatime";
@@ -162,9 +166,10 @@ impl Settings {
         desktop_file: &Path,
         persistence: Option<&str>,
     ) -> SettingsOutcome {
-        let compact = ui.available_width() < 720.0;
+        let nav_width = (ui.available_width() * 0.32).clamp(168.0, 224.0);
+        let compact = ui.available_width() - nav_width < 480.0;
         let nav_panel = egui::Panel::left("settings-nav")
-            .exact_size(if compact { 192.0 } else { 224.0 })
+            .exact_size(nav_width)
             .resizable(false)
             .frame(
                 Frame::new()
@@ -233,7 +238,7 @@ impl Settings {
                 egui::ScrollArea::vertical()
                     .id_salt(self.page.title())
                     .show(ui, |ui| {
-                        ui.set_max_width(ui.available_width().min(680.0));
+                        ui.set_max_width(ui.available_width().min(760.0));
                         ui.label(
                             RichText::new(self.page.title())
                                 .size(22.0)
@@ -312,14 +317,16 @@ impl Settings {
                                 .corner_radius(CornerRadius::same(RADIUS_MD))
                                 .inner_margin(Margin::same(12))
                                 .show(ui, |ui| {
-                                    ui.horizontal(|ui| {
-                                        ui.label(
-                                            RichText::new(error)
-                                                .size(12.5)
-                                                .color(chrome.status_danger),
-                                        );
-                                        ui.with_layout(
-                                            Layout::right_to_left(Align::Center),
+                                    responsive_row(
+                                        ui,
+                                        [180.0, 140.0],
+                                        |ui| {
+                                            ui.label(
+                                                RichText::new(error)
+                                                    .size(12.5)
+                                                    .color(chrome.status_danger),
+                                            );
+                                        },
                                             |ui| {
                                                 if ui
                                                     .add(secondary_button(
@@ -331,8 +338,7 @@ impl Settings {
                                                     outcome.reload = true;
                                                 }
                                             },
-                                        );
-                                    });
+                                    );
                                 });
                         }
                     });
@@ -373,6 +379,7 @@ impl Settings {
                 chrome,
                 "Font size",
                 "Point size used in terminal panes",
+                SLIDER_WIDTH,
                 |ui| {
                     ui.add(
                         egui::Slider::new(&mut config.terminal.font_size, 8.0..=36.0).suffix(" pt"),
@@ -385,6 +392,7 @@ impl Settings {
                 chrome,
                 "Line height",
                 "Vertical line spacing multiplier",
+                SLIDER_WIDTH,
                 |ui| {
                     ui.add(egui::Slider::new(
                         &mut config.terminal.line_height,
@@ -402,6 +410,7 @@ impl Settings {
                 chrome,
                 "Cursor shape",
                 "Displayed while a terminal pane has focus",
+                3.0 * SEGMENT_WIDTH + 14.0,
                 |ui| {
                     segmented_choices(
                         ui,
@@ -421,6 +430,7 @@ impl Settings {
                 chrome,
                 "Blink cursor",
                 "Pulse cursor visibility while the window is active",
+                CHECKBOX_WIDTH,
                 |ui| {
                     ui.checkbox(&mut config.terminal.cursor_blink, "");
                 },
@@ -428,20 +438,18 @@ impl Settings {
             ui.add_space(8.0);
             let theme = selected_theme(ui.ctx(), config);
             let initial_color = config.terminal.cursor_color.resolve(theme);
-            setting_row(ui, chrome, "Cursor color", "", |ui| {
+            setting_row(ui, chrome, "Cursor color", "", 168.0, |ui| {
                 let color = &mut config.terminal.cursor_color;
-                egui::ComboBox::from_id_salt("terminal-cursor-color")
-                    .width(120.0)
-                    .selected_text(match color {
-                        CursorColor::Foreground => "Text color",
-                        CursorColor::Theme => "Theme color",
-                        CursorColor::Custom(_) => "Custom",
-                    })
-                    .show_ui(ui, |ui| {
-                        ui.selectable_value(color, CursorColor::Foreground, "Text color");
-                        ui.selectable_value(color, CursorColor::Theme, "Theme color");
-                        ui.selectable_value(color, CursorColor::Custom(initial_color), "Custom");
-                    });
+                let selected = match color {
+                    CursorColor::Foreground => "Text color",
+                    CursorColor::Theme => "Theme color",
+                    CursorColor::Custom(_) => "Custom",
+                };
+                settings_combo(ui, "terminal-cursor-color", selected, 120.0, |ui| {
+                    ui.selectable_value(color, CursorColor::Foreground, "Text color");
+                    ui.selectable_value(color, CursorColor::Theme, "Theme color");
+                    ui.selectable_value(color, CursorColor::Custom(initial_color), "Custom");
+                });
                 if let CursorColor::Custom(color) = color {
                     ui.color_edit_button_srgb(&mut color.0)
                         .on_hover_text("Choose cursor color");
@@ -475,6 +483,7 @@ impl Settings {
                 chrome,
                 "Prefix key",
                 "Leader key pressed before two-stroke bindings (e.g. Ctrl+B)",
+                192.0,
                 |ui| {
                     if ui
                         .add(secondary_button(chrome, "Apply").min_size(vec2(68.0, 26.0)))
@@ -503,6 +512,7 @@ impl Settings {
                 chrome,
                 "Prefix timeout",
                 "How long to wait for the second key after pressing Prefix",
+                SLIDER_WIDTH,
                 |ui| {
                     ui.add(
                         egui::Slider::new(&mut config.keybindings.prefix_timeout_ms, 200..=10_000)
@@ -520,16 +530,15 @@ impl Settings {
                 ui.add(
                     egui::TextEdit::singleline(&mut self.bind_keys)
                         .hint_text("Ctrl+Shift+D or Prefix V")
+                        .min_size(vec2(150.0, 0.0))
                         .desired_width(180.0),
                 );
                 let current_label = catalog[self.bind_action % catalog.len()].0;
-                egui::ComboBox::from_id_salt("binding-action")
-                    .selected_text(current_label)
-                    .show_ui(ui, |ui| {
-                        for (idx, (label, _)) in catalog.iter().enumerate() {
-                            ui.selectable_value(&mut self.bind_action, idx, *label);
-                        }
-                    });
+                settings_combo(ui, "binding-action", current_label, 160.0, |ui| {
+                    for (idx, (label, _)) in catalog.iter().enumerate() {
+                        ui.selectable_value(&mut self.bind_action, idx, *label);
+                    }
+                });
                 if ui
                     .add(primary_button(chrome, "Add").min_size(vec2(68.0, 28.0)))
                     .clicked()
@@ -559,19 +568,25 @@ impl Settings {
                 section_heading(ui, chrome, "Custom overrides");
                 let mut remove = None;
                 for (idx, binding) in config.keybindings.bindings.iter().enumerate() {
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new(&binding.keys)
-                                .monospace()
-                                .size(12.0)
-                                .color(chrome.text),
-                        );
-                        ui.label(
-                            RichText::new(binding.action.name())
-                                .size(12.5)
-                                .color(chrome.text_muted),
-                        );
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    responsive_row(
+                        ui,
+                        [180.0, 64.0],
+                        |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(
+                                    RichText::new(&binding.keys)
+                                        .monospace()
+                                        .size(12.0)
+                                        .color(chrome.text),
+                                );
+                                ui.label(
+                                    RichText::new(binding.action.name())
+                                        .size(12.5)
+                                        .color(chrome.text_muted),
+                                );
+                            });
+                        },
+                        |ui| {
                             if ui
                                 .add(
                                     destructive_button(chrome, "Remove").min_size(vec2(64.0, 24.0)),
@@ -580,8 +595,8 @@ impl Settings {
                             {
                                 remove = Some(idx);
                             }
-                        });
-                    });
+                        },
+                    );
                 }
                 if let Some(idx) = remove {
                     config.keybindings.bindings.remove(idx);
@@ -594,46 +609,7 @@ impl Settings {
             section_heading(ui, chrome, "Active bindings");
             match effective.active_bindings(Some(paths)) {
                 Ok(active) => {
-                    egui::Grid::new("active-bindings-grid")
-                        .striped(true)
-                        .spacing([16.0, 6.0])
-                        .show(ui, |ui| {
-                            for col in ["Keys", "Action", "Args", "Source"] {
-                                ui.label(
-                                    RichText::new(col)
-                                        .size(11.5)
-                                        .strong()
-                                        .color(chrome.text_muted),
-                                );
-                            }
-                            ui.end_row();
-                            for binding in active {
-                                ui.label(
-                                    RichText::new(binding.expanded_keys())
-                                        .monospace()
-                                        .size(12.0)
-                                        .color(chrome.text),
-                                );
-                                ui.label(
-                                    RichText::new(binding.action.name())
-                                        .monospace()
-                                        .size(12.0)
-                                        .color(chrome.text_muted),
-                                );
-                                ui.label(
-                                    RichText::new(binding.action.args_display())
-                                        .monospace()
-                                        .size(11.5)
-                                        .color(chrome.text_faint),
-                                );
-                                ui.label(
-                                    RichText::new(binding.source.to_string())
-                                        .size(11.5)
-                                        .color(chrome.text_faint),
-                                );
-                                ui.end_row();
-                            }
-                        });
+                    active_bindings(ui, chrome, &active);
                 }
                 Err(error) => {
                     ui.label(
@@ -662,30 +638,25 @@ impl Settings {
         } else {
             family.unwrap_or(BUILT_IN)
         };
-        let choice = egui::ComboBox::from_id_salt("terminal-font")
-            .selected_text(selected)
-            .width(ui.available_width())
-            .wrap_mode(egui::TextWrapMode::Truncate)
-            .show_ui(ui, |ui| {
-                ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
+        let choice = settings_combo(ui, "terminal-font", selected, ui.available_width(), |ui| {
+            if ui
+                .selectable_label(!custom && family.is_none(), BUILT_IN)
+                .clicked()
+            {
+                return Some(None);
+            }
+            for name in &fonts.families {
                 if ui
-                    .selectable_label(!custom && family.is_none(), BUILT_IN)
+                    .selectable_label(!custom && family == Some(name), name)
                     .clicked()
                 {
-                    return Some(None);
+                    return Some(Some(name));
                 }
-                for name in &fonts.families {
-                    if ui
-                        .selectable_label(!custom && family == Some(name), name)
-                        .clicked()
-                    {
-                        return Some(Some(name));
-                    }
-                }
-                None
-            })
-            .inner
-            .flatten();
+            }
+            None
+        })
+        .inner
+        .flatten();
         if let Some(choice) = choice {
             let mut next = config.clone();
             next.terminal.font_family = choice.cloned();
@@ -743,7 +714,7 @@ impl Settings {
 
         let name = current.name.clone();
         let is_custom = config.custom_themes.iter().any(|theme| theme.name == name);
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             if ui
                 .add(secondary_button(chrome, "Duplicate theme").min_size(vec2(124.0, 28.0)))
                 .clicked()
@@ -784,7 +755,7 @@ impl Settings {
                 ui.add(
                     egui::TextEdit::singleline(&mut draft.name)
                         .hint_text("Theme name")
-                        .desired_width(240.0),
+                        .desired_width(f32::INFINITY),
                 );
                 ui.add_space(8.0);
                 ui.horizontal_wrapped(|ui| {
@@ -794,9 +765,27 @@ impl Settings {
                         ("Cursor", &mut draft.cursor),
                         ("Selection", &mut draft.selection),
                     ] {
-                        ui.color_edit_button_srgb(&mut color.0).on_hover_text(title);
-                        ui.label(RichText::new(title).size(12.5).color(chrome.text_muted));
-                        ui.add_space(6.0);
+                        let label_width = ui.fonts_mut(|fonts| {
+                            fonts
+                                .layout_no_wrap(
+                                    title.into(),
+                                    FontId::proportional(12.5),
+                                    chrome.text_muted,
+                                )
+                                .size()
+                                .x
+                                .ceil()
+                        });
+                        let size = ui.spacing().interact_size
+                            + vec2(label_width + ui.spacing().item_spacing.x, 0.0);
+                        ui.allocate_ui_with_layout(
+                            size,
+                            Layout::left_to_right(Align::Center),
+                            |ui| {
+                                ui.color_edit_button_srgb(&mut color.0).on_hover_text(title);
+                                ui.label(RichText::new(title).size(12.5).color(chrome.text_muted));
+                            },
+                        );
                     }
                 });
                 ui.add_space(8.0);
@@ -814,40 +803,44 @@ impl Settings {
                 ui.add_space(10.0);
                 theme_preview(ui, draft, draft.cursor, chrome, config.terminal.font_size);
                 ui.add_space(10.0);
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if ui
-                        .add(primary_button(chrome, "Save theme").min_size(vec2(96.0, 28.0)))
-                        .clicked()
-                    {
-                        let mut candidate = config.clone();
-                        if let Some(original) = &self.theme_original {
-                            candidate
-                                .custom_themes
-                                .retain(|theme| &theme.name != original);
-                            if &candidate.appearance.light_theme == original {
-                                candidate.appearance.light_theme = draft.name.clone();
+                ui.allocate_ui_with_layout(
+                    vec2(ui.available_width(), 28.0),
+                    Layout::right_to_left(Align::Center).with_main_wrap(true),
+                    |ui| {
+                        if ui
+                            .add(primary_button(chrome, "Save theme").min_size(vec2(96.0, 28.0)))
+                            .clicked()
+                        {
+                            let mut candidate = config.clone();
+                            if let Some(original) = &self.theme_original {
+                                candidate
+                                    .custom_themes
+                                    .retain(|theme| &theme.name != original);
+                                if &candidate.appearance.light_theme == original {
+                                    candidate.appearance.light_theme = draft.name.clone();
+                                }
+                                if &candidate.appearance.dark_theme == original {
+                                    candidate.appearance.dark_theme = draft.name.clone();
+                                }
                             }
-                            if &candidate.appearance.dark_theme == original {
-                                candidate.appearance.dark_theme = draft.name.clone();
+                            candidate.custom_themes.push(draft.clone());
+                            match candidate.validate() {
+                                Ok(()) => {
+                                    *config = candidate;
+                                    abort = true;
+                                    self.feedback = Some(("Theme saved.".into(), false));
+                                }
+                                Err(error) => self.feedback = Some((error.to_string(), true)),
                             }
                         }
-                        candidate.custom_themes.push(draft.clone());
-                        match candidate.validate() {
-                            Ok(()) => {
-                                *config = candidate;
-                                abort = true;
-                                self.feedback = Some(("Theme saved.".into(), false));
-                            }
-                            Err(error) => self.feedback = Some((error.to_string(), true)),
+                        if ui
+                            .add(secondary_button(chrome, "Cancel").min_size(vec2(76.0, 28.0)))
+                            .clicked()
+                        {
+                            abort = true;
                         }
-                    }
-                    if ui
-                        .add(secondary_button(chrome, "Cancel").min_size(vec2(76.0, 28.0)))
-                        .clicked()
-                    {
-                        abort = true;
-                    }
-                });
+                    },
+                );
             });
             if abort {
                 self.theme_edit = None;
@@ -860,10 +853,10 @@ impl Settings {
             ui.add(
                 egui::TextEdit::singleline(&mut self.theme_path)
                     .hint_text("/path/to/theme.json")
-                    .desired_width(ui.available_width()),
+                    .desired_width(f32::INFINITY),
             );
             ui.add_space(8.0);
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 if ui
                     .add(secondary_button(chrome, "Import theme").min_size(vec2(106.0, 28.0)))
                     .clicked()
@@ -923,20 +916,26 @@ impl Settings {
                         .corner_radius(CornerRadius::same(RADIUS_MD))
                         .inner_margin(Margin::symmetric(12, 8))
                         .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.label(
-                                    RichText::new(&remote.label)
-                                        .size(13.0)
-                                        .strong()
-                                        .color(chrome.text),
-                                );
-                                ui.label(
-                                    RichText::new(&remote.host)
-                                        .monospace()
-                                        .size(12.0)
-                                        .color(chrome.text_muted),
-                                );
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            responsive_row(
+                                ui,
+                                [180.0, 66.0],
+                                |ui| {
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.label(
+                                            RichText::new(&remote.label)
+                                                .size(13.0)
+                                                .strong()
+                                                .color(chrome.text),
+                                        );
+                                        ui.label(
+                                            RichText::new(&remote.host)
+                                                .monospace()
+                                                .size(12.0)
+                                                .color(chrome.text_muted),
+                                        );
+                                    });
+                                },
+                                |ui| {
                                     if ui
                                         .add(
                                             destructive_button(chrome, "Remove")
@@ -946,8 +945,8 @@ impl Settings {
                                     {
                                         remove = Some(index);
                                     }
-                                });
-                            });
+                                },
+                            );
                         });
                     ui.add_space(4.0);
                 }
@@ -964,11 +963,13 @@ impl Settings {
                 ui.add(
                     egui::TextEdit::singleline(&mut self.remote_label)
                         .hint_text("Label (e.g. Prod)")
+                        .min_size(vec2(120.0, 0.0))
                         .desired_width(150.0),
                 );
                 ui.add(
                     egui::TextEdit::singleline(&mut self.remote_host)
                         .hint_text("user@host or tailscale://node")
+                        .min_size(vec2(180.0, 0.0))
                         .desired_width(240.0),
                 );
                 if ui
@@ -1002,6 +1003,7 @@ impl Settings {
                 chrome,
                 "Auto-start local server",
                 "Launch teatimed on demand when opening terminals",
+                CHECKBOX_WIDTH,
                 |ui| {
                     ui.checkbox(&mut config.server.auto_start, "");
                 },
@@ -1018,26 +1020,35 @@ impl Settings {
                     .color(chrome.text_muted),
             );
             ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.socket)
-                        .hint_text("$XDG_RUNTIME_DIR/teatime/control.sock")
-                        .desired_width((ui.available_width() - 108.0).max(180.0)),
-                );
-                if ui
-                    .add(secondary_button(chrome, "Apply socket").min_size(vec2(98.0, 28.0)))
+            const APPLY_SOCKET_WIDTH: f32 = 98.0;
+            let apply = responsive_row(
+                ui,
+                [220.0, APPLY_SOCKET_WIDTH],
+                |ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.socket)
+                            .hint_text("$XDG_RUNTIME_DIR/teatime/control.sock")
+                            .desired_width(f32::INFINITY),
+                    );
+                },
+                |ui| {
+                    ui.add(
+                        secondary_button(chrome, "Apply socket")
+                            .min_size(vec2(APPLY_SOCKET_WIDTH, 28.0)),
+                    )
                     .clicked()
-                {
-                    let trimmed = self.socket.trim();
-                    let path = PathBuf::from(trimmed);
-                    if trimmed.is_empty() || path.is_absolute() {
-                        config.server.socket = (!trimmed.is_empty()).then_some(path);
-                        self.feedback = Some(("Socket updated for future launches.".into(), false));
-                    } else {
-                        self.feedback = Some(("Enter an absolute socket path.".into(), true));
-                    }
+                },
+            );
+            if apply {
+                let trimmed = self.socket.trim();
+                let path = PathBuf::from(trimmed);
+                if trimmed.is_empty() || path.is_absolute() {
+                    config.server.socket = (!trimmed.is_empty()).then_some(path);
+                    self.feedback = Some(("Socket updated for future launches.".into(), false));
+                } else {
+                    self.feedback = Some(("Enter an absolute socket path.".into(), true));
                 }
-            });
+            }
         });
     }
 
@@ -1058,8 +1069,10 @@ impl Settings {
                 ("Desktop layout state", desktop_file.to_owned()),
             ] {
                 let text = path.display().to_string();
-                ui.horizontal(|ui| {
-                    ui.vertical(|ui| {
+                responsive_row(
+                    ui,
+                    [180.0, 56.0],
+                    |ui| {
                         ui.label(RichText::new(label).size(12.5).color(chrome.text_muted));
                         ui.label(
                             RichText::new(&text)
@@ -1067,8 +1080,8 @@ impl Settings {
                                 .size(11.5)
                                 .color(chrome.text),
                         );
-                    });
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    },
+                    |ui| {
                         if ui
                             .add(secondary_button(chrome, "Copy").min_size(vec2(56.0, 24.0)))
                             .clicked()
@@ -1076,15 +1089,16 @@ impl Settings {
                             ui.ctx().copy_text(text.clone());
                             self.feedback = Some(("Path copied to clipboard.".into(), false));
                         }
-                    });
-                });
+                    },
+                );
                 ui.add_space(6.0);
             }
             ui.add_space(6.0);
             if ui
                 .add(
                     secondary_button(chrome, "Reload configuration from disk")
-                        .min_size(vec2(210.0, 30.0)),
+                        .wrap()
+                        .min_size(vec2(0.0, 30.0)),
                 )
                 .clicked()
             {
@@ -1135,38 +1149,43 @@ impl Settings {
 
         ui.add_space(12.0);
         chrome.card_frame().show(ui, |ui| {
-            ui.horizontal(|ui| {
-                mark(ui, chrome, 28.0);
-                ui.add_space(6.0);
-                ui.vertical(|ui| {
+            responsive_row(
+                ui,
+                [180.0, 104.0],
+                |ui| {
                     ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new("Teatime")
-                                .size(16.0)
-                                .strong()
-                                .color(chrome.text),
-                        );
-                        Frame::new()
-                            .fill(chrome.base)
-                            .stroke(Stroke::new(1.0, chrome.edge))
-                            .corner_radius(CornerRadius::same(RADIUS_SM))
-                            .inner_margin(Margin::symmetric(6, 2))
-                            .show(ui, |ui| {
+                        mark(ui, chrome, 28.0);
+                        ui.vertical(|ui| {
+                            ui.horizontal_wrapped(|ui| {
                                 ui.label(
-                                    RichText::new(VERSION_TAG)
-                                        .monospace()
-                                        .size(11.5)
-                                        .color(chrome.accent),
+                                    RichText::new("Teatime")
+                                        .size(16.0)
+                                        .strong()
+                                        .color(chrome.text),
                                 );
+                                Frame::new()
+                                    .fill(chrome.base)
+                                    .stroke(Stroke::new(1.0, chrome.edge))
+                                    .corner_radius(CornerRadius::same(RADIUS_SM))
+                                    .inner_margin(Margin::symmetric(6, 2))
+                                    .show(ui, |ui| {
+                                        ui.label(
+                                            RichText::new(VERSION_TAG)
+                                                .monospace()
+                                                .size(11.5)
+                                                .color(chrome.accent),
+                                        );
+                                    });
                             });
+                            ui.label(
+                                RichText::new("It's terminal o'clock!")
+                                    .size(12.0)
+                                    .color(chrome.text_muted),
+                            );
+                        });
                     });
-                    ui.label(
-                        RichText::new("It's terminal o'clock!")
-                            .size(12.0)
-                            .color(chrome.text_muted),
-                    );
-                });
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                },
+                |ui| {
                     if ui
                         .add(secondary_button(chrome, "Copy version").min_size(vec2(96.0, 26.0)))
                         .on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -1180,8 +1199,8 @@ impl Settings {
                         ui.ctx().copy_text(info);
                         self.feedback = Some(("Version info copied to clipboard.".into(), false));
                     }
-                });
-            });
+                },
+            );
 
             ui.add_space(10.0);
             let (sep, _) = ui.allocate_exact_size(vec2(ui.available_width(), 1.0), Sense::hover());
@@ -1195,17 +1214,21 @@ impl Settings {
                 ("Wire protocol", protocol_label.as_str()),
                 ("License", "MIT"),
             ] {
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new(label).size(12.5).color(chrome.text_muted));
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                responsive_row(
+                    ui,
+                    [88.0, 60.0],
+                    |ui| {
+                        ui.label(RichText::new(label).size(12.5).color(chrome.text_muted));
+                    },
+                    |ui| {
                         ui.label(
                             RichText::new(value)
                                 .monospace()
                                 .size(12.5)
                                 .color(chrome.text),
                         );
-                    });
-                });
+                    },
+                );
                 ui.add_space(4.0);
             }
 
@@ -1309,6 +1332,7 @@ fn layout_page(ui: &mut Ui, config: &mut Config, chrome: Chrome) {
             chrome,
             "Auto-hide single-tab bar",
             "Hide the tab strip when only one tab is open and the sidebar is closed",
+            CHECKBOX_WIDTH,
             |ui| {
                 ui.checkbox(&mut config.appearance.auto_hide_tab_bar, "");
             },
@@ -1319,6 +1343,7 @@ fn layout_page(ui: &mut Ui, config: &mut Config, chrome: Chrome) {
             chrome,
             "Terminal padding",
             "Inner canvas margin around the terminal grid (0 = edge-to-edge)",
+            SLIDER_WIDTH,
             |ui| {
                 ui.add(egui::Slider::new(&mut config.appearance.padding, 0..=24).suffix(" px"));
             },
@@ -1333,6 +1358,7 @@ fn layout_page(ui: &mut Ui, config: &mut Config, chrome: Chrome) {
             chrome,
             "Native window decorations",
             "Display OS title bar and window frame",
+            CHECKBOX_WIDTH,
             |ui| {
                 ui.checkbox(&mut config.window.decorations, "");
             },
@@ -1343,6 +1369,7 @@ fn layout_page(ui: &mut Ui, config: &mut Config, chrome: Chrome) {
             chrome,
             "Start in fullscreen",
             "Apply fullscreen to terminal windows now and when they open",
+            CHECKBOX_WIDTH,
             |ui| {
                 ui.checkbox(&mut config.window.fullscreen, "");
             },
@@ -1353,6 +1380,7 @@ fn layout_page(ui: &mut Ui, config: &mut Config, chrome: Chrome) {
             chrome,
             "Restore layouts on launch",
             "Reopen previous window geometry, tabs, and split panes",
+            CHECKBOX_WIDTH,
             |ui| {
                 ui.checkbox(&mut config.window.restore_layout, "");
             },
@@ -1368,6 +1396,7 @@ fn behavior_page(ui: &mut Ui, config: &mut Config, chrome: Chrome) {
             chrome,
             "Retained scrollback lines",
             "Server-owned scrollback history per session (applies to new daemons)",
+            SLIDER_WIDTH,
             |ui| {
                 ui.add(
                     egui::Slider::new(
@@ -1396,6 +1425,7 @@ fn behavior_page(ui: &mut Ui, config: &mut Config, chrome: Chrome) {
             chrome,
             "Mouse reporting",
             "Forward mouse clicks and wheel events to terminal applications",
+            CHECKBOX_WIDTH,
             |ui| {
                 ui.checkbox(&mut config.terminal.mouse_reporting, "");
             },
@@ -1406,6 +1436,7 @@ fn behavior_page(ui: &mut Ui, config: &mut Config, chrome: Chrome) {
             chrome,
             "Report right-clicks",
             "Send right-clicks to the terminal application when it requests mouse input. Shift-right-click opens the Teatime menu.",
+            CHECKBOX_WIDTH,
             |ui| {
                 ui.add_enabled(
                     config.terminal.mouse_reporting,
@@ -1419,6 +1450,7 @@ fn behavior_page(ui: &mut Ui, config: &mut Config, chrome: Chrome) {
             chrome,
             "Copy on select",
             "Automatically copy selected terminal text to the clipboard",
+            CHECKBOX_WIDTH,
             |ui| {
                 ui.checkbox(&mut config.terminal.copy_on_select, "");
             },
@@ -1429,6 +1461,7 @@ fn behavior_page(ui: &mut Ui, config: &mut Config, chrome: Chrome) {
             chrome,
             "Confirm multiline paste",
             "Ask before sending multi-line clipboard text to the shell",
+            CHECKBOX_WIDTH,
             |ui| {
                 ui.checkbox(&mut config.terminal.confirm_multiline_paste, "");
             },
@@ -1439,6 +1472,7 @@ fn behavior_page(ui: &mut Ui, config: &mut Config, chrome: Chrome) {
             chrome,
             "Notify on non-zero shell exit",
             "Display a notice when a shell exits with a non-zero status while other panes remain open",
+            CHECKBOX_WIDTH,
             |ui| {
                 ui.checkbox(&mut config.terminal.notify_on_exit, "");
             },
@@ -1453,6 +1487,85 @@ fn font_file_text(config: &Config) -> String {
         .as_ref()
         .map(|path| path.to_string_lossy().into_owned())
         .unwrap_or_default()
+}
+
+fn settings_combo<R>(
+    ui: &mut Ui,
+    id: &str,
+    selected: &str,
+    width: f32,
+    options: impl FnOnce(&mut Ui) -> R,
+) -> egui::InnerResponse<Option<R>> {
+    let height = (ui.ctx().content_rect().height() * 0.5).min(360.0);
+    egui::ComboBox::from_id_salt(id)
+        .selected_text(selected)
+        .width(width)
+        .height(height)
+        .truncate()
+        .show_ui(ui, |ui| {
+            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
+            options(ui)
+        })
+}
+
+fn active_bindings(ui: &mut Ui, chrome: Chrome, bindings: &[ActiveBinding]) {
+    let show_binding = |ui: &mut Ui, binding: &ActiveBinding, grid: bool| {
+        ui.label(
+            RichText::new(binding.expanded_keys())
+                .monospace()
+                .size(12.0)
+                .color(chrome.text),
+        );
+        ui.label(
+            RichText::new(binding.action.name())
+                .monospace()
+                .size(12.0)
+                .color(chrome.text_muted),
+        );
+        let args = binding.action.args_display();
+        if grid || !args.is_empty() {
+            ui.label(
+                RichText::new(args)
+                    .monospace()
+                    .size(11.5)
+                    .color(chrome.text_faint),
+            );
+        }
+        ui.label(
+            RichText::new(binding.source.to_string())
+                .size(11.5)
+                .color(chrome.text_faint),
+        );
+    };
+
+    const GAP: f32 = 12.0;
+    let column_width = (ui.available_width() - 3.0 * GAP) / 4.0;
+    if column_width >= 80.0 {
+        egui::Grid::new("active-bindings-grid")
+            .striped(true)
+            .max_col_width(column_width)
+            .spacing([GAP, 6.0])
+            .show(ui, |ui| {
+                for col in ["Keys", "Action", "Args", "Source"] {
+                    ui.label(
+                        RichText::new(col)
+                            .size(11.5)
+                            .strong()
+                            .color(chrome.text_muted),
+                    );
+                }
+                ui.end_row();
+                for binding in bindings {
+                    show_binding(ui, binding, true);
+                    ui.end_row();
+                }
+            });
+    } else {
+        for binding in bindings {
+            ui.separator();
+            ui.horizontal_wrapped(|ui| show_binding(ui, binding, false));
+        }
+    }
 }
 
 fn icon_picker(ui: &mut Ui, config: &mut Config, chrome: Chrome) {
@@ -1496,6 +1609,7 @@ fn appearance(ui: &mut Ui, config: &mut Config, chrome: Chrome) {
             chrome,
             "Opacity",
             "Background blur follows compositor support",
+            SLIDER_WIDTH,
             |ui| {
                 ui.add(egui::Slider::new(
                     &mut config.appearance.opacity,
@@ -1518,7 +1632,7 @@ fn segmented_choices<T: Copy + PartialEq>(
         .corner_radius(CornerRadius::same(RADIUS_MD))
         .inner_margin(Margin::same(3))
         .show(ui, |ui| {
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing.x = 3.0;
                 for (candidate, label) in choices {
                     let active = *value == *candidate;
@@ -1539,7 +1653,7 @@ fn segmented_choices<T: Copy + PartialEq>(
                             Stroke::NONE
                         })
                         .corner_radius(CornerRadius::same(RADIUS_SM))
-                        .min_size(vec2(72.0, 26.0)),
+                        .min_size(vec2(SEGMENT_WIDTH, 26.0)),
                     );
                     if response.clicked() {
                         *value = *candidate;
@@ -1559,7 +1673,7 @@ fn toolbar_picker(ui: &mut Ui, chrome: Chrome, value: &mut Toolbar) {
             (Toolbar::Right, "Right"),
         ] {
             let selected = *value == position;
-            ui.vertical(|ui| {
+            ui.allocate_ui_with_layout(vec2(64.0, 64.0), Layout::top_down(Align::LEFT), |ui| {
                 let (rect, response) = ui.allocate_exact_size(vec2(64.0, 44.0), Sense::click());
                 ui.painter().rect_filled(
                     rect,
@@ -1634,25 +1748,28 @@ fn theme_selectors(ui: &mut Ui, config: &mut Config, chrome: Chrome) {
         .themes()
         .map(|theme| theme.name.clone())
         .collect::<Vec<_>>();
-    ui.horizontal_wrapped(|ui| {
-        for (label, selected) in [
-            ("Light theme", &mut config.appearance.light_theme),
-            ("Dark theme", &mut config.appearance.dark_theme),
-        ] {
-            ui.vertical(|ui| {
-                ui.label(RichText::new(label).size(12.0).color(chrome.text_muted));
-                egui::ComboBox::from_id_salt(label)
-                    .selected_text(selected.as_str())
-                    .width(154.0)
-                    .show_ui(ui, |ui| {
-                        for name in &names {
-                            ui.selectable_value(selected, name.clone(), name);
-                        }
-                    });
-            });
-            ui.add_space(8.0);
+    let show_selector = |ui: &mut Ui, label: &str, selected: &mut String| {
+        ui.label(RichText::new(label).size(12.0).color(chrome.text_muted));
+        if let Some(name) = settings_combo(ui, label, selected, ui.available_width(), |ui| {
+            names
+                .iter()
+                .find(|name| ui.selectable_label(*name == selected, *name).clicked())
+        })
+        .inner
+        .flatten()
+        {
+            selected.clone_from(name);
         }
-    });
+    };
+    if ui.available_width() >= 2.0 * 200.0 + ui.spacing().item_spacing.x {
+        ui.columns_const(|[light, dark]| {
+            show_selector(light, "Light theme", &mut config.appearance.light_theme);
+            show_selector(dark, "Dark theme", &mut config.appearance.dark_theme);
+        });
+    } else {
+        show_selector(ui, "Light theme", &mut config.appearance.light_theme);
+        show_selector(ui, "Dark theme", &mut config.appearance.dark_theme);
+    }
 }
 
 pub fn dark(ctx: &egui::Context, scheme: Scheme) -> bool {
@@ -1682,23 +1799,31 @@ fn theme_preview(ui: &mut Ui, theme: &Theme, cursor_color: Rgb, chrome: Chrome, 
         .corner_radius(CornerRadius::same(RADIUS_LG))
         .inner_margin(Margin::same(16))
         .show(ui, |ui| {
-            ui.set_min_width(ui.available_width().max(220.0));
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new(&theme.name)
-                        .size(12.5)
-                        .color(rgb(theme.foreground))
-                        .strong(),
-                );
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.allocate_ui_with_layout(
+                vec2(ui.available_width(), ui.spacing().interact_size.y),
+                Layout::right_to_left(Align::Center),
+                |ui| {
                     ui.spacing_mut().item_spacing.x = 3.0;
                     for color in theme.palette.iter().take(8).rev() {
                         let (rect, _) = ui.allocate_exact_size(vec2(9.0, 9.0), Sense::hover());
                         ui.painter()
                             .rect_filled(rect, CornerRadius::same(2), rgb(*color));
                     }
-                });
-            });
+                    ui.add_space(6.0);
+                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(&theme.name)
+                                    .size(12.5)
+                                    .color(rgb(theme.foreground))
+                                    .strong(),
+                            )
+                            .truncate(),
+                        );
+                    });
+                },
+            );
             ui.add_space(10.0);
             for (text, color) in [
                 ("~/work  $ cargo test --workspace", theme.palette[6]),
@@ -1866,6 +1991,135 @@ fn selectable_actions() -> Vec<(&'static str, Action)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn settings_controls_fit_at_native_and_embedded_widths() {
+        let paths = Paths {
+            config: PathBuf::from(format!("/home/{}", "long-directory/".repeat(12))),
+            state: PathBuf::new(),
+            cache: PathBuf::new(),
+        };
+        let mut effective = Config::default();
+        effective.appearance.interface = Interface::Glass;
+        effective.appearance.terminal_scheme = Scheme::Dark;
+        effective.terminal.cursor_color = CursorColor::Custom(Rgb([12, 34, 56]));
+        let mut theme = selected_theme(&egui::Context::default(), &effective).clone();
+        theme.name = "Long custom terminal theme with contrasting accent colors".into();
+        effective.appearance.dark_theme = theme.name.clone();
+        effective.custom_themes.push(theme.clone());
+        effective.remote_hosts.push(Remote {
+            label: "Development host with a descriptive custom label".into(),
+            host: format!("user@{}.example.test", "abc.".repeat(25)),
+        });
+        effective.keybindings.bindings.push(BindingEntry {
+            keys: "Ctrl+Shift+Alt+F12".into(),
+            action: Action::TabNew {
+                host: Some(effective.remote_hosts[0].host.clone()),
+            },
+            enabled: true,
+        });
+
+        let chrome = Chrome::new(true);
+        for width in [WINDOW_SIZE[0], MIN_WINDOW_SIZE[0], 430.0] {
+            for (page, labels) in [
+                (Page::General, &["Automatic", "Classic", "Midnight"][..]),
+                (
+                    Page::Themes,
+                    &[
+                        "Light theme",
+                        "Dark theme",
+                        "Remove theme",
+                        "Background",
+                        "Selection",
+                        "Save theme",
+                        "Export selected",
+                    ][..],
+                ),
+                (Page::Typography, &["Underline", "Custom"][..]),
+                (Page::Layout, &["Right", "Start in fullscreen"][..]),
+                (Page::Behavior, &["Confirm multiline paste"][..]),
+                (
+                    Page::Shortcuts,
+                    &["Apply", "Add", "Remove", "client.tab.new"][..],
+                ),
+                (
+                    Page::Remote,
+                    &["Remove", "Add host", &effective.remote_hosts[0].host][..],
+                ),
+                (Page::Server, &["Apply socket"][..]),
+                (
+                    Page::Advanced,
+                    &["Copy", "Add CLI to ~/.local/bin", "Reload from disk"][..],
+                ),
+                (Page::About, &["Pulse", "Copy version", "GitHub"][..]),
+            ] {
+                let ctx = egui::Context::default();
+                chrome.apply(&ctx, super::super::theme::terminal_text_transfer(&theme));
+                let mut config = effective.clone();
+                let mut fonts = Some(SystemFonts::from_database(fontdb::Database::new()));
+                let mut settings = Settings::new(&config);
+                settings.page = page;
+                settings.theme_edit = Some(theme.clone());
+
+                let mut output = ctx.run_ui(
+                    egui::RawInput {
+                        // Leave enough height to inspect the full page within its vertical scroll area.
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            vec2(width, 2400.0),
+                        )),
+                        ..Default::default()
+                    },
+                    |ui| {
+                        settings.show(
+                            ui,
+                            &mut config,
+                            &effective,
+                            chrome,
+                            false,
+                            &mut fonts,
+                            &paths,
+                            &paths.desktop_file(),
+                            Some("Settings could not be saved to the configuration directory."),
+                        );
+                    },
+                );
+                output.textures_delta.clear();
+                let label_bounds = |label| {
+                    output
+                        .shapes
+                        .iter()
+                        .find_map(|clipped| match &clipped.shape {
+                            egui::Shape::Text(text) if text.galley.text() == label => {
+                                Some((text.visual_bounding_rect(), clipped.clip_rect))
+                            }
+                            _ => None,
+                        })
+                };
+                for label in labels.iter().copied() {
+                    let (bounds, clip) = label_bounds(label).unwrap_or_else(|| {
+                        panic!("missing {label} on {} at {width}", page.title())
+                    });
+                    assert!(
+                        clip.contains_rect(bounds),
+                        "{label} is clipped on {} at {width}: {bounds} outside {clip}",
+                        page.title(),
+                    );
+                }
+                if page == Page::Themes {
+                    let light = label_bounds("Light theme").unwrap().0;
+                    let dark = label_bounds("Dark theme").unwrap().0;
+                    if width == WINDOW_SIZE[0] {
+                        assert_eq!(light.min.y, dark.min.y);
+                        assert!(dark.min.x > light.max.x);
+                    } else {
+                        assert_eq!(light.min.x, dark.min.x);
+                        assert!(dark.min.y > light.max.y);
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn typography_controls_fit_and_allow_changing_cursor_color() {

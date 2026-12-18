@@ -465,11 +465,36 @@ pub fn section_heading(ui: &mut Ui, chrome: Chrome, title: &str) {
     ui.add_space(4.0);
 }
 
-pub fn setting_row(
+pub(super) fn responsive_row<R>(
+    ui: &mut Ui,
+    min_widths: [f32; 2],
+    left: impl FnOnce(&mut Ui),
+    right: impl FnOnce(&mut Ui) -> R,
+) -> R {
+    let [left_min, right_min] = min_widths;
+    let left_width = ui.available_width() - right_min - ui.spacing().item_spacing.x;
+    if left_width >= left_min {
+        ui.horizontal(|ui| {
+            ui.vertical(|ui| {
+                ui.set_max_width(left_width);
+                left(ui);
+            });
+            ui.with_layout(Layout::right_to_left(Align::Center), right)
+                .inner
+        })
+        .inner
+    } else {
+        left(ui);
+        ui.horizontal_wrapped(right).inner
+    }
+}
+
+pub(super) fn setting_row(
     ui: &mut Ui,
     chrome: Chrome,
     title: &str,
     description: &str,
+    control_width: f32,
     control: impl FnOnce(&mut Ui),
 ) {
     let label = |ui: &mut Ui| {
@@ -482,19 +507,7 @@ pub fn setting_row(
             );
         }
     };
-    const CONTROL_WIDTH: f32 = 240.0;
-    if ui.available_width() < 160.0 + CONTROL_WIDTH {
-        label(ui);
-        control(ui);
-    } else {
-        ui.horizontal(|ui| {
-            ui.vertical(|ui| {
-                ui.set_max_width(ui.available_width() - CONTROL_WIDTH);
-                label(ui);
-            });
-            ui.with_layout(Layout::right_to_left(Align::Center), control);
-        });
-    }
+    responsive_row(ui, [160.0, control_width], label, control);
 }
 
 #[cfg(test)]
