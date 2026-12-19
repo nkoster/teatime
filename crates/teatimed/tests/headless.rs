@@ -301,7 +301,26 @@ struct Display {
 
 impl Display {
     async fn attach(daemon: &Daemon, name: &Name, size: Size) -> (Self, Peer) {
-        let mut peer = Peer::connect(&daemon.socket).await;
+        Self::attach_with(daemon, name, size, size, ANSI_DISPLAY).await
+    }
+
+    async fn attach_shared(
+        daemon: &Daemon,
+        name: &Name,
+        size: Size,
+        expected: Size,
+    ) -> (Self, Peer) {
+        Self::attach_with(daemon, name, size, expected, ANSI_DISPLAY | MULTI_ATTACH).await
+    }
+
+    async fn attach_with(
+        daemon: &Daemon,
+        name: &Name,
+        size: Size,
+        expected: Size,
+        capabilities: u32,
+    ) -> (Self, Peer) {
+        let mut peer = Peer::connect_with(&daemon.socket, capabilities).await;
         peer.send(Message::Attach {
             name: name.clone(),
             size,
@@ -313,7 +332,7 @@ impl Display {
         };
         let first = peer.receive().await;
         assert!(
-            matches!(first, Message::Snapshot { seq: 0, size: actual, .. } if actual == size),
+            matches!(first, Message::Snapshot { seq: 0, size: actual, .. } if actual == expected),
             "expected initial snapshot for {name}, got {first:?}"
         );
         display.apply(first);
@@ -336,6 +355,16 @@ impl Display {
 
     fn contents(&self) -> String {
         self.terminal.screen().contents()
+    }
+
+    async fn until_size(&mut self, peer: &mut Peer, size: Size) {
+        timeout(WAIT, async {
+            while self.terminal.screen().size() != (size.rows(), size.cols()) {
+                self.apply(peer.receive().await);
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("expected {size:?}, got {:?}", self.terminal.screen().size()));
     }
 
     async fn until(&mut self, peer: &mut Peer, needle: &str) {
@@ -1115,71 +1144,16 @@ async fn negotiated_server_control_reports_status_and_shuts_down_gracefully() {
 }
 
 #[tokio::test]
-async fn multi_client_attach_syncs_output_reconciles_size_and_isolates_slow_peer() {
+async fn multi_client_detach_and_disconnect_restore_the_remaining_viewport() {
     let daemon = Daemon::start().await;
     let name = "shared-multi".parse::<Name>().unwrap();
     daemon.create(&name).await;
 
-    let attach_shared = |socket: PathBuf, size: Size| {
-        let name = name.clone();
-        async move {
-            let mut peer = Peer::open(&socket).await;
-            peer.send(Message::Hello {
-                min: VERSION,
-                max: VERSION,
-                capabilities: ANSI_DISPLAY | MULTI_ATTACH,
-            })
-            .await;
-            assert_eq!(
-                peer.receive().await,
-                Message::Welcome {
-                    version: VERSION,
-                    capabilities: ANSI_DISPLAY | MULTI_ATTACH,
-                }
-            );
-            peer.send(Message::Attach { name, size }).await;
-            let first = peer.receive().await;
-            let actual = match &first {
-                Message::Snapshot {
-                    seq: 0,
-                    size: actual,
-                    ..
-                } => *actual,
-                other => panic!("expected initial snapshot, got {other:?}"),
-            };
-            let mut display = Display {
-                terminal: vt100::Parser::new(actual.rows(), actual.cols(), 0),
-                seq: None,
-            };
-            display.apply(first);
-            (display, peer, actual)
-        }
-    };
-
     let big = Size::new(30, 100).unwrap();
     let small = Size::new(20, 80).unwrap();
-
-    // First client attaches at 30x100.
-    let (mut d1, mut p1, s1) = attach_shared(daemon.socket.clone(), big).await;
-    assert_eq!(s1, big);
-
-    // Second client attaches at 20x80 -> effective size becomes 20x80 for both.
-    let (mut d2, mut p2, s2) = attach_shared(daemon.socket.clone(), small).await;
-    assert_eq!(s2, small);
-
-    // Client 1 receives a replacement Snapshot at 20x80.
-    timeout(WAIT, async {
-        loop {
-            let msg = p1.receive().await;
-            let resized = matches!(msg, Message::Snapshot { size: actual, .. } if actual == small);
-            d1.apply(msg);
-            if resized {
-                break;
-            }
-        }
-    })
-    .await
-    .unwrap();
+    let (mut d1, mut p1) = Display::attach_shared(&daemon, &name, big, big).await;
+    let (mut d2, mut p2) = Display::attach_shared(&daemon, &name, small, small).await;
+    d1.until_size(&mut p1, small).await;
 
     // Legacy exclusive client (without MULTI_ATTACH) is still rejected.
     assert_error(
@@ -1201,39 +1175,48 @@ async fn multi_client_attach_syncs_output_reconciles_size_and_isolates_slow_peer
     // Detaching the smaller client expands the remaining client back to 30x100.
     p2.detach().await;
     drop(p2);
-    timeout(WAIT, async {
-        loop {
-            let msg = p1.receive().await;
-            let expanded = matches!(msg, Message::Snapshot { size: actual, .. } if actual == big);
-            d1.apply(msg);
-            if expanded {
-                break;
-            }
-        }
-    })
-    .await
-    .unwrap();
+    daemon.wait_for_attachments(&name, 1).await;
+    d1.until_size(&mut p1, big).await;
+    p1.input(b"printf 'detached-%s\\n' \"$(stty size)\"\r")
+        .await;
+    d1.until(&mut p1, "detached-30 100").await;
 
-    // Attach a third peer that stops reading after its initial snapshot.
-    let flood_size = Size::new(32, 100).unwrap();
-    p1.send(Message::Resize(flood_size)).await;
-    timeout(WAIT, async {
-        loop {
-            let msg = p1.receive().await;
-            let resized =
-                matches!(msg, Message::Snapshot { size: actual, .. } if actual == flood_size);
-            d1.apply(msg);
-            if resized {
-                break;
-            }
-        }
-    })
-    .await
-    .unwrap();
-    let (_d_slow, mut p_slow, _) = attach_shared(daemon.socket.clone(), flood_size).await;
+    // An abrupt disconnect must also resize an idle pane before the next input.
+    let (_, abrupt) = Display::attach_shared(&daemon, &name, small, small).await;
+    d1.until_size(&mut p1, small).await;
+    drop(abrupt);
+    daemon.wait_for_attachments(&name, 1).await;
+    d1.until_size(&mut p1, big).await;
+    p1.input(b"printf 'disconnected-%s\\n' \"$(stty size)\"\r")
+        .await;
+    d1.until(&mut p1, "disconnected-30 100").await;
+    assert_eq!(daemon.request(Message::Kill(name)).await, Message::Ok);
+}
 
-    // Pace the output by waiting for p1 to display each batch. The changing rows
-    // keep the slow peer's queue filling without making p1 race the PTY writer.
+#[tokio::test]
+async fn multi_client_eviction_restores_shared_size_for_both_survivors() {
+    let daemon = Daemon::start().await;
+    let name = "shared-lag".parse::<Name>().unwrap();
+    daemon.create(&name).await;
+
+    // Different survivors constrain rows and columns. Keep the flood within
+    // the smallest viewport so the marker stays visible throughout resizing.
+    let wide = Size::new(32, 110).unwrap();
+    let tall = Size::new(36, 100).unwrap();
+    let shared = Size::new(32, 100).unwrap();
+    let small = Size::new(28, 98).unwrap();
+    let (mut d1, mut p1) =
+        Display::attach_shared(&daemon, &name, Size::DEFAULT, Size::DEFAULT).await;
+    p1.send(Message::Resize(wide)).await;
+    d1.until_size(&mut p1, wide).await;
+    let (mut d2, mut p2) = Display::attach_shared(&daemon, &name, tall, shared).await;
+    d1.until_size(&mut p1, shared).await;
+    let (_, mut p_slow) = Display::attach_shared(&daemon, &name, small, small).await;
+    d1.until_size(&mut p1, small).await;
+    d2.until_size(&mut p2, small).await;
+    daemon.wait_for_attachments(&name, 3).await;
+
+    // Wait for both readers after each batch so only the slow queue fills.
     p1.input(
         b"awk 'BEGIN { printf \"flood-%s\\n\", \"ready\"; fflush() } \
           $0 == \"done\" { exit } \
@@ -1243,13 +1226,16 @@ async fn multi_client_attach_syncs_output_reconciles_size_and_isolates_slow_peer
     )
     .await;
     d1.until(&mut p1, "flood-ready").await;
+    d2.until(&mut p2, "flood-ready").await;
     for batch in 100..356 {
         p1.input(format!("{batch}\r").as_bytes()).await;
-        d1.until(&mut p1, &format!("flood-{batch}")).await;
+        let marker = format!("flood-{batch}");
+        d1.until(&mut p1, &marker).await;
+        d2.until(&mut p2, &marker).await;
     }
     p1.input(b"done\r").await;
     daemon.wait_for_file("multi-done").await;
-    daemon.wait_for_attachments(&name, 1).await;
+    daemon.wait_for_attachments(&name, 2).await;
 
     timeout(WAIT, async {
         loop {
@@ -1271,9 +1257,17 @@ async fn multi_client_attach_syncs_output_reconciles_size_and_isolates_slow_peer
     .await
     .unwrap();
 
-    // Healthy peer can still interact normally.
-    p1.input(b"printf 'still-%s\\n' ok\r").await;
+    // No resize request from either survivor. Check the kernel independently
+    // of the snapshots, then confirm input from the second peer reaches both.
+    p1.input(b"stty size > measured; touch ready-size\r").await;
+    daemon.wait_for_file("ready-size").await;
+    let actual = fs::read_to_string(daemon.directory.join("measured")).unwrap();
+    assert_eq!(actual.trim(), "32 100");
+    d1.until_size(&mut p1, shared).await;
+    d2.until_size(&mut p2, shared).await;
+    p2.input(b"printf 'still-%s\\n' ok\r").await;
     d1.until(&mut p1, "still-ok").await;
+    d2.until(&mut p2, "still-ok").await;
     assert_eq!(daemon.request(Message::Kill(name)).await, Message::Ok);
 }
 
