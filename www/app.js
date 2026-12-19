@@ -21,7 +21,7 @@
     curl: {
       raw: `curl -fsSL ${INSTALL_SCRIPT_URL} | sh`,
       html: `<span class="cmd-prompt">$</span><span class="cmd-bin">curl</span> <span class="cmd-flag">-fsSL</span> <span class="cmd-url">${INSTALL_SCRIPT_URL}</span> <span class="cmd-op">|</span> <span class="cmd-bin">sh</span>`,
-      note: "Auto-detects x86_64 or aarch64 · installs teatime & teatimed to ~/.local/bin",
+      note: "Latest stable with SHA-256 · use direct downloads through v0.1.5",
     },
     "tarball-x86": {
       raw: `curl -fLO ${RELEASE_BASE_URL}/teatime-${RELEASE_VERSION}-linux-x86_64.tar.gz`,
@@ -51,13 +51,13 @@
 # Full source at ./install.sh (${INSTALL_SCRIPT_URL})
 #
 # 1. Detects Linux architecture (x86_64 or aarch64)
-# 2. Downloads the latest release or pre-release tarball from GitHub Releases (nkoster/teatime)
-# 3. Atomically installs teatime and teatimed into ~/.local/bin (or --prefix)
-# 4. Installs Linux desktop launcher and icon into ~/.local/share (unless --no-desktop)
-# 5. Verifies installation with 'teatime --version'
+# 2. Downloads the stable tarball and its .sha256 file unless you select a tag
+# 3. Checks SHA-256 and both programs' release and protocol versions
+# 4. Installs both programs in ~/.local/bin and optional desktop files in the XDG data directory
+# 5. Restores previous files on replacement errors
 #
 # Options:
-#   --version TAG   Install a specific release tag (e.g. ${RELEASE_TAG})
+#   --version TAG   Select a specific release or pre-release with a checksum
 #   --prefix DIR    Custom install prefix (default: ~/.local)
 #   --no-desktop    Skip desktop launcher & icon
 #   --dry-run       Preview URL and install paths without downloading`;
@@ -160,7 +160,7 @@
   } catch (_) {}
 
   // ---------- Hero Install Tabs ----------
-  let activeHeroTab = "curl";
+  let activeHeroTab = "tarball-x86";
   const heroTabs = document.querySelectorAll("[data-install-tab]");
   const heroCmdDisplay = document.getElementById("hero-cmd-display");
   const heroCmdNote = document.getElementById("hero-cmd-note");
