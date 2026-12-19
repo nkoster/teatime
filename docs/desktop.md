@@ -1,10 +1,21 @@
 # Native desktop milestone
 
-The current daemon owns shell processes, terminal state and one attachment per
-named session. Keep those guarantees. Use the same negotiation and session
-requests for TTY and GUI clients, with an independent renderer that consumes
-the ANSI projection. Arrange named sessions into graphical tabs and split
-panes. Store window geometry and layouts as client state.
+The daemon owns shell processes, terminal state and attachments. A desktop
+split arranges views of separate named sessions. A server split creates
+another shell within a session. The desktop stores window geometry and layout
+and renders the ANSI projection of each attached server pane.
+
+History, Find and scrolling follow the shell shown in the view, even when
+another client splits the session or selects a different server pane. Closing
+the attached pane ends that attachment. Reconnecting by session name opens
+the server pane active at that time, which may be a different shell. The
+desktop returns to live output, closes stale History and repeats an open
+search on the new attachment.
+
+Older daemons that omit `AttachedPane` can only be queried by session name
+from this view. If another client changes the active pane, reads can then
+show that pane's output. Use a daemon with `WORKING_DIRECTORY` support for
+pane-specific reads. See [ADR 0017](adr/0017-attachment-scoped-reads.md).
 
 When every saved session is confirmed missing on startup, open one fresh local
 shell in the main window. Connection failures keep the saved layout available
