@@ -89,10 +89,10 @@
         <div class="install-box" aria-label="Install Teatime">
           <div class="install-box-header">
             <div class="install-tabs mono" role="tablist" aria-label="Install method">
-              <button class="install-tab" type="button" role="tab" aria-selected="true" data-install-tab="curl">curl (Linux)</button>
-              <button class="install-tab" type="button" role="tab" aria-selected="false" data-install-tab="tarball-x86">tar.gz x86_64</button>
+              <button class="install-tab" type="button" role="tab" aria-selected="true" data-install-tab="tarball-x86">tar.gz x86_64</button>
               <button class="install-tab" type="button" role="tab" aria-selected="false" data-install-tab="tarball-arm">tar.gz ARM64</button>
               <button class="install-tab" type="button" role="tab" aria-selected="false" data-install-tab="deb">.deb</button>
+              <button class="install-tab" type="button" role="tab" aria-selected="false" data-install-tab="curl">curl (stable)</button>
               <button class="install-tab" type="button" role="tab" aria-selected="false" data-install-tab="source">Source</button>
             </div>
             <button class="inspect-link mono" type="button" id="open-script-modal">
@@ -108,7 +108,7 @@
 
           <div class="install-cmd-row">
             <div class="install-cmd-scroll mono" id="hero-cmd-display">
-              <span class="cmd-prompt">$</span><span class="cmd-bin">curl</span> <span class="cmd-flag">-fsSL</span> <span class="cmd-url">https://teatime.w3b.net/install.sh</span> <span class="cmd-op">|</span> <span class="cmd-bin">sh</span>
+              <span class="cmd-prompt">$</span><span class="cmd-bin">curl</span> <span class="cmd-flag">-fLO</span> <span class="cmd-url">https://github.com/nkoster/teatime/releases/download/v0.1.5/teatime-0.1.5-linux-x86_64.tar.gz</span>
             </div>
             <button class="copy-btn" type="button" id="hero-copy-btn" data-copy-target="hero">
               <svg class="icon-copy" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
@@ -120,7 +120,7 @@
           </div>
 
           <div class="install-footnote mono">
-            <span id="hero-cmd-note">Auto-detects x86_64 or aarch64 · installs teatime &amp; teatimed to ~/.local/bin</span>
+            <span id="hero-cmd-note">Linux x86_64 release tarball (v0.1.5) · contains binaries, desktop entry &amp; icon</span>
             <span>glibc 2.35+ · Wayland &amp; X11</span>
           </div>
         </div>
@@ -320,9 +320,11 @@
       <div class="container">
         <div class="section-header">
           <span class="section-kicker mono">Get Teatime</span>
-          <h2 class="section-title">Install in one command.</h2>
+          <h2 class="section-title">Install on Linux.</h2>
           <p class="section-desc">
-            Grab the latest Linux release via <code class="mono">curl</code>, download a tarball or <code class="mono">.deb</code> package directly, or compile locally with stable Rust.
+            For v0.1.5 and earlier, download the tarball or <code class="mono">.deb</code> directly.
+            The installer requires a release with a SHA-256 file. It checks both programs before replacing them and restores previous files if replacement fails.
+            To select a pre-release, replace <code class="mono">| sh</code> with <code class="mono">| sh -s -- --version TAG</code> and supply its exact tag.
           </p>
         </div>
 
@@ -339,7 +341,7 @@
             <div class="install-cards-stack">
               <div class="snippet-card">
                 <div class="snippet-head mono">
-                  <span>1. Quick Installer (auto-detects architecture)</span>
+                  <span>1. Latest stable (auto-detects architecture)</span>
                   <button class="inspect-link mono" type="button" data-open-modal="true">View script</button>
                 </div>
                 <div class="snippet-body">
@@ -499,6 +501,6 @@
   </div>
 
   <script src="./ascii-logo.js?v=0.1.5"></script>
-  <script src="./app.js?v=0.1.5"></script>
+  <script src="./app.js?v=0.1.5&amp;installer=2"></script>
 </body>
 </html>
