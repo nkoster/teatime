@@ -586,28 +586,15 @@ async fn run_session_command(
             )
             .await?;
             let (total_lines, actual_offset, rows) = if client.supports(SCROLLBACK) {
-                client
-                    .send(Message::ScrollbackQuery {
-                        target: pane_target,
-                        offset,
-                        limit: lines,
-                    })
+                let (total, actual, mut rows) = client
+                    .read_scrollback(&target, pane_target, offset, lines)
                     .await?;
-                match client.receive().await? {
-                    Message::ScrollbackSlice {
-                        total_lines,
-                        offset,
-                        rows,
-                    } => {
-                        let rows = if ansi {
-                            rows
-                        } else {
-                            rows.into_iter().map(|r| strip_sgr(&r)).collect()
-                        };
-                        (total_lines, offset, rows)
+                if !ansi {
+                    for row in &mut rows {
+                        *row = strip_sgr(row);
                     }
-                    _ => return Err(invalid("unexpected scrollback response")),
                 }
+                (total, actual, rows)
             } else if client.supports(HISTORY)
                 && offset == 0
                 && !ansi
