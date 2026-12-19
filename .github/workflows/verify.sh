@@ -15,4 +15,9 @@ cargo test --locked --workspace
 cargo test --locked --workspace --no-default-features
 cargo build --locked --workspace --release
 sh packaging/package.sh "${CARGO_TARGET_DIR:-target}/release" target/packages
+if [ "$(uname -s)" = Linux ]; then
+    version=$("${CARGO_TARGET_DIR:-target}/release/teatime" --version | awk '{print $2}')
+    TEATIME_TEST_PACKAGE="target/packages/teatime-$version-linux-$(uname -m).tar.gz" \
+        python3 packaging/linux/test_installer.py
+fi
 cargo build --locked --release -p teatime --no-default-features
