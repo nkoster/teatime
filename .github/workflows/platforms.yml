@@ -75,8 +75,10 @@ jobs:
             test -s "dist/teatime_${version}_${arch}.deb"
           done
           for arch in x86_64 aarch64; do
-            archive="dist/teatime-${version}-linux-${arch}.tar.gz"
-            test -s "$archive"
-            cp "$archive" "dist/teatime-linux-${arch}.tar.gz"
+            archive="teatime-${version}-linux-${arch}.tar.gz"
+            test -s "dist/$archive"
+            (cd dist && sha256sum "$archive" | cmp - "$archive.sha256")
+            cp "dist/$archive" "dist/teatime-linux-${arch}.tar.gz"
+            cp "dist/$archive.sha256" "dist/teatime-linux-${arch}.tar.gz.sha256"
           done
           gh release create "$tag" --verify-tag --title "Teatime $tag" --notes-from-tag dist/*
