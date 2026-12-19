@@ -158,13 +158,19 @@ retained row. An empty slice is valid only at the end of history. Offsets
 are relative to each read, so pages join exactly while the pane and its
 history remain unchanged. See [ADR 0019](adr/0019-scrollback-slice-budget.md).
 
-`SearchQuery` searches all retained
-scrollback rows followed by the live viewport using case-insensitive substring,
-case-sensitive substring, or bounded linear-time regular expressions (invalid or
-overly complex regex patterns return `ErrorCode::Invalid`). Each `SearchHit`
-reports a global 0-based line coordinate (`0..total_scrollback` for scrollback,
-`total_scrollback..total_scrollback + screen_rows` for the live screen), cell
-column, cell width, and a control-free excerpt.
+`SearchQuery` searches retained scrollback rows first, then the live viewport.
+Case-sensitive substring searches match literal text. Case-insensitive
+substring searches lowercase each Unicode character in both the query and
+the row, treating `Σ`, `σ` and `ς` as equivalent. Neither mode normalizes
+composed and decomposed accents. Regex searches use the bounded linear-time
+regex engine's own case rules. Invalid or overly complex patterns return
+`ErrorCode::Invalid`.
+
+Each `SearchHit` reports a global 0-based line coordinate (`0..total_scrollback`
+for scrollback, `total_scrollback..total_scrollback + screen_rows` for the live
+screen), a 0-based column, a width in terminal cells and a control-free excerpt.
+The range covers whole cells in the original row. For example, matching just
+the combining accent in `é` highlights the cell containing the `e`.
 
 `ScrollbackPageQuery` uses a single-request connection and requires bit 8. Line
 numbers are pane-local and start at zero. Each row appended to the primary
