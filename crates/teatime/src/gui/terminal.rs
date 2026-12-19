@@ -3,7 +3,10 @@ use std::{
     io,
     ops::{Range, RangeInclusive},
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
     time::Duration,
 };
 
@@ -94,6 +97,24 @@ pub enum Status {
     },
 }
 
+// Even a newly spawned Terminal can reattach to the same numerical pane ID.
+static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct Attachment {
+    generation: u64,
+    pane_id: Option<u32>,
+}
+
+impl Attachment {
+    pub fn target(self, name: Name) -> PaneTarget {
+        match self.pane_id {
+            Some(id) => PaneTarget::Pane(id),
+            None => PaneTarget::Session(name),
+        }
+    }
+}
+
 #[derive(Clone)]
 struct Display {
     status: Status,
@@ -102,6 +123,15 @@ struct Display {
     pane_id: Option<u32>,
     title: String,
     hyperlinks: Vec<HyperlinkSpan>,
+}
+
+impl Display {
+    fn attachment(&self) -> Option<Attachment> {
+        matches!(self.status, Status::Attached).then_some(Attachment {
+            generation: self.generation,
+            pane_id: self.pane_id,
+        })
+    }
 }
 
 #[derive(Clone)]
@@ -132,8 +162,7 @@ impl Connection {
         Ok(())
     }
 
-    pub async fn history(&self, name: Name, lines: u32) -> io::Result<String> {
-        self.prepare().await?;
+    pub async fn history(&self, target: PaneTarget, lines: u32) -> io::Result<String> {
         let mut client = Client::connect_negotiated(
             &self.target,
             ANSI_DISPLAY,
@@ -145,7 +174,7 @@ impl Connection {
             let limit = u16::try_from(lines.min(u32::from(MAX_SCROLLBACK_SLICE))).unwrap_or(1);
             client
                 .send(Message::ScrollbackQuery {
-                    target: PaneTarget::Session(name),
+                    target,
                     offset: 0,
                     limit: limit.max(1),
                 })
@@ -161,7 +190,9 @@ impl Connection {
                 }
                 _ => Err(invalid("unexpected scrollback response")),
             }
-        } else if client.supports(HISTORY) {
+        } else if client.supports(HISTORY)
+            && let PaneTarget::Session(name) = target
+        {
             let limit = u16::try_from(lines.min(u32::from(MAX_HISTORY)))
                 .unwrap_or(MAX_HISTORY)
                 .max(1);
@@ -180,7 +211,6 @@ impl Connection {
         name: Name,
         req: ScrollRequest,
     ) -> io::Result<(ScrollbackPage, bool)> {
-        self.prepare().await?;
         let mut client = Client::connect_negotiated(
             &self.target,
             ANSI_DISPLAY,
@@ -188,7 +218,7 @@ impl Connection {
             IO_TIMEOUT,
         )
         .await?;
-        let target = PaneTarget::Session(name);
+        let target = req.attachment.target(name);
         if client.supports(SCROLLBACK_PAGE) {
             client
                 .send(Message::ScrollbackPageQuery {
@@ -243,13 +273,12 @@ impl Connection {
 
     pub async fn search(
         &self,
-        name: Name,
+        target: PaneTarget,
         query: String,
         case_sensitive: bool,
         regex: bool,
         max_matches: u16,
     ) -> io::Result<ServerSearchResults> {
-        self.prepare().await?;
         let mut client =
             Client::connect_with_timeout(&self.target, ANSI_DISPLAY | SCROLLBACK, IO_TIMEOUT)
                 .await?;
@@ -262,7 +291,7 @@ impl Connection {
         }
         client
             .send(Message::SearchQuery {
-                target: PaneTarget::Session(name),
+                target,
                 query,
                 flags,
                 max_matches,
@@ -355,6 +384,16 @@ struct ScrollbackCache {
 }
 
 impl ScrollbackCache {
+    fn empty() -> Arc<Self> {
+        static EMPTY: std::sync::LazyLock<Arc<ScrollbackCache>> = std::sync::LazyLock::new(|| {
+            Arc::new(ScrollbackCache {
+                supported: true,
+                ..Default::default()
+            })
+        });
+        Arc::clone(&EMPTY)
+    }
+
     fn row(&self, line: u64) -> Option<&RenderedRow> {
         let idx = usize::try_from(line.checked_sub(self.start)?).ok()?;
         self.rows.get(idx).map(Arc::as_ref)
@@ -388,6 +427,7 @@ impl ScrollbackCache {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ScrollRequest {
+    attachment: Attachment,
     position: ScrollbackPosition,
     legacy_offset: u32,
     before: u16,
@@ -399,6 +439,7 @@ struct ScrollRequest {
 
 #[derive(Default)]
 struct ScrollViewport {
+    attachment: Attachment,
     // Keep painting the current top and page until the requested rows arrive.
     requested: Option<ScrollbackPosition>,
     top: Option<u64>,
@@ -468,6 +509,7 @@ impl ScrollViewport {
             ScrollbackPosition::Line(top) => self.page.live.saturating_sub(top) as u32,
         };
         Some(ScrollRequest {
+            attachment: self.attachment,
             position,
             legacy_offset,
             before,
@@ -663,10 +705,7 @@ impl Terminal {
         let (size, sizes) = watch::channel(Size::DEFAULT);
         let (input, inbox) = mpsc::channel(INPUT_QUEUE);
         let (scroll_req, scroll_rx) = watch::channel(None);
-        let (scroll_tx, scroll_cache) = watch::channel(Arc::new(ScrollbackCache {
-            supported: true,
-            ..ScrollbackCache::default()
-        }));
+        let (scroll_tx, scroll_cache) = watch::channel(ScrollbackCache::empty());
 
         let session_attach = session.clone();
         let conn_attach = connection.clone();
@@ -740,6 +779,33 @@ impl Terminal {
         self.display.borrow().pane_id
     }
 
+    pub fn attachment(&self) -> Option<Attachment> {
+        self.display.borrow().attachment()
+    }
+
+    fn sync_attachment(&mut self, display: &Display) {
+        if self.generation != display.generation {
+            self.generation = display.generation;
+            self.clipboard = None;
+            self.paste = None;
+            self.clear_selection();
+            self.scroll = ScrollViewport {
+                attachment: display.attachment().unwrap_or_default(),
+                ..Default::default()
+            };
+        }
+    }
+
+    fn cache_for(&self, display: &Display) -> Arc<ScrollbackCache> {
+        let cache = self.scroll_cache.borrow();
+        if let Some(req) = cache.request
+            && Some(req.attachment) != display.attachment()
+        {
+            return ScrollbackCache::empty();
+        }
+        Arc::clone(&cache)
+    }
+
     pub fn request_focus(&mut self) {
         self.focus_pending = true;
     }
@@ -803,7 +869,7 @@ impl Terminal {
         let Some(screen) = &guard.screen else {
             return Vec::new();
         };
-        let total_scrollback = self.scroll_cache.borrow().retained();
+        let total_scrollback = self.cache_for(&guard).retained();
         let (rows, cols) = screen.size();
         let needle: Vec<char> = query.to_lowercase().chars().collect();
         if needle.is_empty() {
@@ -879,13 +945,7 @@ impl Terminal {
             self.focus_pending = false;
         }
         let display = self.display.borrow().clone();
-        if self.generation != display.generation {
-            self.generation = display.generation;
-            self.clipboard = None;
-            self.paste = None;
-            self.clear_selection();
-            self.scroll.follow_live();
-        }
+        self.sync_attachment(&display);
         let theme = style.theme;
         let chrome = style.chrome;
         let painter = ui.painter().with_clip_rect(region);
@@ -953,7 +1013,7 @@ impl Terminal {
             }
         });
         let (rows, cols) = screen.size();
-        let cache = self.scroll_cache.borrow().clone();
+        let cache = self.cache_for(&display);
 
         if screen.alternate_screen() {
             self.scroll.follow_live();
@@ -1001,7 +1061,10 @@ impl Terminal {
         if matches!(display.status, Status::Attached) {
             self.interact(ui, &response, screen, &cache, grid, cell, style);
         }
-        let request = self.scroll.update(&cache, rows.get(), cols.get());
+        let request = self
+            .scroll
+            .update(&cache, rows.get(), cols.get())
+            .filter(|req| Some(req.attachment) == display.attachment());
         self.sync_selection(screen, cols.get());
         if matches!(display.status, Status::Attached)
             && self.selection.as_ref().is_some_and(|s| s.dragging)
@@ -1048,7 +1111,9 @@ impl Terminal {
                 let line = self.selection.as_ref()?.visible_line(scroll_top, vrow)?;
                 source.selected_columns(line, cols.get(), range)
             }),
-            search: style.search,
+            search: style.search.and_then(|(attachment, hits, idx)| {
+                (Some(attachment) == display.attachment()).then_some((hits, idx))
+            }),
             row_links,
             hover_link: hover_link.as_ref(),
         };
@@ -2052,7 +2117,7 @@ pub struct Presentation<'a> {
     pub accept_input: bool,
     pub find_open: bool,
     pub pane_number: Option<usize>,
-    pub search: Option<(&'a [SearchMatch], usize)>,
+    pub search: Option<(Attachment, &'a [SearchMatch], usize)>,
     pub search_total_scrollback: Option<u32>,
 }
 
@@ -2800,6 +2865,9 @@ async fn drive_scrollback(
         };
         let mut result = connection.scrollback_page(name.clone(), req).await;
         if let Ok((page, false)) = &result
+            && requests
+                .borrow()
+                .is_some_and(|latest| latest.attachment == req.attachment)
             && req.legacy_offset > page.live as u32
             && page.live > 0
         {
@@ -2808,6 +2876,12 @@ async fn drive_scrollback(
                 ..req
             };
             result = connection.scrollback_page(name.clone(), retry).await;
+        }
+        if requests
+            .borrow()
+            .is_none_or(|latest| latest.attachment != req.attachment)
+        {
+            continue;
         }
         match result {
             Ok((page, includes_live)) => {
@@ -2829,6 +2903,7 @@ async fn drive_scrollback(
             }
             Err(error) if error.kind() == io::ErrorKind::Unsupported => {
                 cache_tx.send_replace(Arc::new(ScrollbackCache {
+                    request: Some(req),
                     supported: false,
                     ..ScrollbackCache::default()
                 }));
@@ -2979,7 +3054,7 @@ impl Updates<'_> {
     fn publish_initial(&self, projection: &Projection, pane_id: Option<u32>) -> u64 {
         self.display.send_modify(|display| {
             display.status = Status::Attached;
-            display.generation = display.generation.wrapping_add(1);
+            display.generation = NEXT_GENERATION.fetch_add(1, Ordering::Relaxed);
             display.screen = Some(Arc::new(projection.parser.screen().clone()));
             display.pane_id = pane_id;
             display.title.clear();
@@ -3264,6 +3339,9 @@ fn mouse_bytes(
         _ => Vec::new(),
     }
 }
+
+#[cfg(test)]
+mod attachment_tests;
 
 #[cfg(test)]
 mod tests {
