@@ -137,8 +137,28 @@ acknowledging `Ok`.
 
 Deep scrollback and search requests (tags 31 and 33) use single-request
 connections and require bit 5 (`SCROLLBACK`). `ScrollbackQuery` fetches up to
-512 SGR-formatted rows at `offset` lines above the live viewport without taking
-an attachment or altering the live screen. `SearchQuery` searches all retained
+512 retained rows above the live viewport without taking an attachment or
+altering the live screen. The daemon skips the newest `offset` rows, clamping
+the offset to `total_lines`. Both counts exclude the live viewport.
+
+A `ScrollbackSlice` answering tag 31 has a 4 MiB body limit (4,194,304 bytes).
+The tag, total, actual offset and row count occupy 11 bytes. Each row costs
+two bytes for its length plus its UTF-8 bytes, including SGR sequences. The
+four-byte frame length prefix is outside the budget. At capture into history,
+the daemon falls back to plain text for formatted rows over 16 KiB, cutting
+the plain text at a UTF-8 boundary if it still exceeds 16 KiB. Pagination
+preserves each stored row, including its formatting and any empty rows.
+
+The daemon returns the newest contiguous rows that fit, oldest first. A
+count below `min(limit, total_lines - actual_offset)` means the byte budget
+was reached. To continue, open a new connection and request the same target
+at `actual_offset + row_count` with the remaining limit. Prepend that older
+page to the previous result. Stop at the requested count or the oldest
+retained row. An empty slice is valid only at the end of history. Offsets
+are relative to each read, so pages join exactly while the pane and its
+history remain unchanged. See [ADR 0019](adr/0019-scrollback-slice-budget.md).
+
+`SearchQuery` searches all retained
 scrollback rows followed by the live viewport using case-insensitive substring,
 case-sensitive substring, or bounded linear-time regular expressions (invalid or
 overly complex regex patterns return `ErrorCode::Invalid`). Each `SearchHit`
