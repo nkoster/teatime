@@ -2,12 +2,11 @@
 # Teatime installer for Linux (x86_64 and aarch64)
 # Usage:
 #   curl -fsSL https://teatime.w3b.net/install.sh | sh
-#   curl -fsSL https://teatime.w3b.net/install.sh | sh -s -- --version v0.1.5
+#   curl -fsSL https://teatime.w3b.net/install.sh | sh -s -- --version TAG
 set -eu
 
 REPO="${TEATIME_REPO:-nkoster/teatime}"
 VERSION="${TEATIME_VERSION:-latest}"
-FALLBACK_VERSION="v0.1.5"
 PREFIX="${TEATIME_PREFIX:-$HOME/.local}"
 INSTALL_DESKTOP=1
 DRY_RUN=0
@@ -20,11 +19,14 @@ Usage:
   install.sh [OPTIONS]
 
 Options:
-  --version TAG   Install a specific release tag (e.g. v0.1.5). Default: latest
+  --version TAG   Select a tag, including a pre-release (default: latest stable)
   --prefix DIR    Install prefix (binaries go in DIR/bin). Default: ~/.local
   --no-desktop    Skip installing the Linux desktop entry and icon
   --dry-run       Print planned actions without downloading or modifying files
   -h, --help      Show this help message
+
+The archive needs a matching .sha256 file and both programs must support
+--version. Use direct downloads for legacy releases through v0.1.5.
 
 Environment variables:
   TEATIME_VERSION Same as --version
@@ -106,47 +108,17 @@ esac
 
 validate_version() {
     case "$1" in
-        ""|*[!0-9A-Za-z._-]*)
-            return 1
-            ;;
+        ""|*[!0-9A-Za-z.-]*) return 1 ;;
     esac
-    return 0
+    printf '%s\n' "$1" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$'
 }
 
 download_file() {
-    url="$1"
-    dest="$2"
     if [ "$DOWNLOADER" = "curl" ]; then
-        curl -fsSL --retry 3 --retry-delay 1 -o "$dest" "$url"
+        curl -fsSL --retry 3 --retry-delay 1 -o "$2" "$1"
     else
-        if wget -qO "$dest" "$url"; then
-            return 0
-        fi
-        rm -f "$dest"
-        return 1
+        wget -qO "$2" "$1"
     fi
-}
-
-fetch_text() {
-    url="$1"
-    if [ "$DOWNLOADER" = "curl" ]; then
-        curl -fsSL -H "Accept: application/vnd.github+json" "$url"
-    else
-        wget -qO- --header="Accept: application/vnd.github+json" "$url"
-    fi
-}
-
-resolve_newest_tag() {
-    api_url="https://api.github.com/repos/${REPO}/releases?per_page=1"
-    tag="$(fetch_text "$api_url" 2>/dev/null \
-        | tr ',' '\n' \
-        | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' \
-        | head -n 1 || true)"
-    if [ -n "$tag" ] && validate_version "${tag#v}"; then
-        printf '%s\n' "$tag"
-        return 0
-    fi
-    return 1
 }
 
 if [ "$VERSION" = "latest" ]; then
@@ -155,19 +127,19 @@ if [ "$VERSION" = "latest" ]; then
 else
     CLEAN_VER="${VERSION#v}"
     validate_version "$CLEAN_VER" || die "Invalid version string: $VERSION"
-    TAG="v${CLEAN_VER}"
     ARCHIVE="teatime-${CLEAN_VER}-linux-${ARCH}.tar.gz"
-    URL="https://github.com/${REPO}/releases/download/${TAG}/${ARCHIVE}"
+    URL="https://github.com/${REPO}/releases/download/v${CLEAN_VER}/${ARCHIVE}"
 fi
 
+[ -n "$PREFIX" ] || die "Empty install prefix"
 BIN_DIR="${PREFIX}/bin"
 DATA_DIR="${XDG_DATA_HOME:-$HOME/.local/share}"
+DESKTOP="$DATA_DIR/applications/io.teatime.Terminal.desktop"
+ICON="$DATA_DIR/icons/hicolor/128x128/apps/io.teatime.Terminal.png"
 
 printf '\n  \033[1mTeatime installer\033[0m  (linux/%s)\n\n' "$ARCH"
 log "Source:  $URL"
-if [ "$VERSION" = "latest" ]; then
-    log "Fallback: newest published release / pre-release from ${REPO} (default ${FALLBACK_VERSION})"
-fi
+log "SHA-256: $URL.sha256"
 log "Prefix:  $PREFIX"
 
 if [ "$DRY_RUN" -eq 1 ]; then
@@ -175,9 +147,9 @@ if [ "$DRY_RUN" -eq 1 ]; then
     exit 0
 fi
 
-command -v tar >/dev/null 2>&1 || die "Required command not found: tar"
-
-DOWNLOADER=""
+for tool in tar sha256sum flock; do
+    command -v "$tool" >/dev/null 2>&1 || die "Required command not found: $tool"
+done
 if command -v curl >/dev/null 2>&1; then
     DOWNLOADER="curl"
 elif command -v wget >/dev/null 2>&1; then
@@ -186,85 +158,132 @@ else
     die "Either curl or wget is required to download Teatime"
 fi
 
-TMP_DIR="$(mktemp -d)"
-cleanup() {
-    rm -rf "$TMP_DIR"
+# Each new file and backup lives on the destination filesystem. Hard links
+# preserve the old inode even when the executable is running or is a symlink.
+prepare() {
+    src=$1
+    dest=$2
+    stage=$3
+    mode=$4
+    [ -f "$src" ] && [ ! -L "$src" ] || die "Missing or invalid package file: $src"
+    if [ -L "$dest" ] || [ -f "$dest" ]; then
+        ln -P -- "$dest" "$stage/old"
+    elif [ -e "$dest" ]; then
+        die "Cannot replace non-file: $dest"
+    fi
+    cp -- "$src" "$stage/new"
+    chmod "$mode" "$stage/new"
 }
-trap cleanup EXIT INT HUP TERM
 
-ARCHIVE_PATH="${TMP_DIR}/${ARCHIVE}"
-log "Downloading ${ARCHIVE}..."
-if [ "$VERSION" = "latest" ]; then
-    if ! download_file "$URL" "$ARCHIVE_PATH" 2>/dev/null; then
-        log "No stable latest archive found; checking newest published release..."
-        RESOLVED_TAG="$(resolve_newest_tag || true)"
-        if [ -z "$RESOLVED_TAG" ]; then
-            RESOLVED_TAG="$FALLBACK_VERSION"
+finish_file() {
+    stage=$1
+    dest=$2
+    [ -n "$stage" ] || return 0
+    # A missing staged file during commit means rename succeeded, even if a
+    # signal arrived before the shell could record that success.
+    if [ "$COMMITTING" = 1 ] && [ ! -e "$stage/new" ]; then
+        if [ -e "$stage/old" ] || [ -L "$stage/old" ]; then
+            if ! mv -fT -- "$stage/old" "$dest"; then
+                warn "Restore $dest manually from $stage/old"
+                return 1
+            fi
+        else
+            rm -f -- "$dest" || return 1
         fi
-        CLEAN_VER="${RESOLVED_TAG#v}"
-        ARCHIVE="teatime-${CLEAN_VER}-linux-${ARCH}.tar.gz"
-        URL="https://github.com/${REPO}/releases/download/${RESOLVED_TAG}/${ARCHIVE}"
-        ARCHIVE_PATH="${TMP_DIR}/${ARCHIVE}"
-        log "Downloading ${ARCHIVE} (${RESOLVED_TAG})..."
-        download_file "$URL" "$ARCHIVE_PATH" \
-            || die "Download failed. Check https://github.com/${REPO}/releases for available release assets."
     fi
-else
-    download_file "$URL" "$ARCHIVE_PATH" \
-        || die "Download failed. Check https://github.com/${REPO}/releases for available release assets."
-fi
-
-EXTRACT_DIR="${TMP_DIR}/extract"
-mkdir -p "$EXTRACT_DIR"
-tar -xzf "$ARCHIVE_PATH" -C "$EXTRACT_DIR"
-
-PKG_ROOT=""
-for candidate in "$EXTRACT_DIR"/teatime-*; do
-    if [ -d "$candidate" ] && [ -f "$candidate/bin/teatime" ]; then
-        PKG_ROOT="$candidate"
-        break
-    fi
-done
-if [ -z "$PKG_ROOT" ] && [ -f "$EXTRACT_DIR/bin/teatime" ]; then
-    PKG_ROOT="$EXTRACT_DIR"
-fi
-[ -n "$PKG_ROOT" ] || die "Unexpected archive layout: bin/teatime not found"
-
-mkdir -p "$BIN_DIR"
-
-# Install atomically via temp copy + mv so replacing a running binary never hits ETXTBSY
-install_bin() {
-    src="$1"
-    name="$2"
-    [ -f "$src" ] || die "Missing binary in release archive: $name"
-    tmp_target="${BIN_DIR}/.${name}.new.$$"
-    cp "$src" "$tmp_target"
-    chmod 755 "$tmp_target"
-    mv -f "$tmp_target" "${BIN_DIR}/${name}"
+    rm -rf -- "$stage"
 }
 
-install_bin "${PKG_ROOT}/bin/teatime" "teatime"
-install_bin "${PKG_ROOT}/bin/teatimed" "teatimed"
-log "Installed teatime and teatimed to ${BIN_DIR}"
+cleanup() {
+    status=$?
+    trap - EXIT
+    trap '' INT HUP TERM PIPE
+    finish_file "$ICON_STAGE" "$ICON" || status=1
+    finish_file "$DESKTOP_STAGE" "$DESKTOP" || status=1
+    finish_file "$DAEMON_STAGE" "$BIN_DIR/teatimed" || status=1
+    finish_file "$CLIENT_STAGE" "$BIN_DIR/teatime" || status=1
+    rm -rf -- "$TMP_DIR"
+    exit "$status"
+}
+
+COMMITTING=0
+CLIENT_STAGE=
+DAEMON_STAGE=
+DESKTOP_STAGE=
+ICON_STAGE=
+TMP_DIR="$(mktemp -d)"
+trap cleanup EXIT
+trap 'exit 1' INT HUP TERM PIPE
+
+log "Downloading $ARCHIVE..."
+download_file "$URL" "$TMP_DIR/archive" \
+    || die "Download failed. Check the release assets or select a tag with --version."
+download_file "$URL.sha256" "$TMP_DIR/checksum" \
+    || die "Missing SHA-256 file. For older packages, use the direct downloads."
+
+# The latest alias preserves the versioned filename in the checksum. Never
+# pass a downloaded filename to sha256sum --check or use it as a path.
+read -r expected filename < "$TMP_DIR/checksum" || die "Invalid SHA-256 file"
+actual=$(sha256sum < "$TMP_DIR/archive")
+[ "${actual%% *}" = "$expected" ] || die "Archive checksum mismatch"
+release=${filename#teatime-}
+release=${release%-linux-"$ARCH".tar.gz}
+validate_version "$release" && [ "$filename" = "teatime-$release-linux-$ARCH.tar.gz" ] \
+    || die "Invalid release filename or architecture"
+if [ "$VERSION" = latest ]; then
+    case "$release" in
+        *-*) die "Pre-releases require an explicit --version tag" ;;
+    esac
+elif [ "$release" != "$CLEAN_VER" ]; then
+    die "Expected v$CLEAN_VER, received v$release"
+fi
+
+EXTRACT_DIR="$TMP_DIR/extract"
+mkdir "$EXTRACT_DIR"
+tar -xzf "$TMP_DIR/archive" -C "$EXTRACT_DIR"
+PKG_ROOT="$EXTRACT_DIR/${filename%.tar.gz}"
+[ -d "$PKG_ROOT" ] && [ ! -L "$PKG_ROOT" ] && [ ! -L "$PKG_ROOT/bin" ] \
+    || die "Unexpected archive layout"
+
+mkdir -p -- "$BIN_DIR"
+# Serialize cooperating installers through cleanup, including rollback.
+exec 9< "$BIN_DIR"
+flock -n 9 || die "Cannot lock $BIN_DIR for installation"
+CLIENT_STAGE=$(mktemp -d "$BIN_DIR/.teatime.XXXXXXXX")
+DAEMON_STAGE=$(mktemp -d "$BIN_DIR/.teatimed.XXXXXXXX")
+prepare "$PKG_ROOT/bin/teatime" "$BIN_DIR/teatime" "$CLIENT_STAGE" 755
+prepare "$PKG_ROOT/bin/teatimed" "$BIN_DIR/teatimed" "$DAEMON_STAGE" 755
+
+client=$("$CLIENT_STAGE/new" --version </dev/null) || die "Cannot run staged teatime"
+daemon=$("$DAEMON_STAGE/new" --version </dev/null) || die "Cannot run staged teatimed"
+wire=${client##* }
+case "$wire" in
+    ""|*[!0-9]*) die "Invalid client protocol version" ;;
+esac
+[ "$client" = "teatime $release protocol $wire" ] && \
+    [ "$daemon" = "teatimed $release protocol $wire" ] \
+    || die "Client and daemon must match v$release and use the same protocol"
 
 if [ "$INSTALL_DESKTOP" -eq 1 ]; then
-    DESKTOP_SRC="${PKG_ROOT}/share/applications/io.teatime.Terminal.desktop"
-    ICON_SRC="${PKG_ROOT}/share/icons/hicolor/128x128/apps/io.teatime.Terminal.png"
-    if [ -f "$DESKTOP_SRC" ] && [ -f "$ICON_SRC" ]; then
-        mkdir -p "${DATA_DIR}/applications" "${DATA_DIR}/icons/hicolor/128x128/apps"
-        cp "$DESKTOP_SRC" "${DATA_DIR}/applications/io.teatime.Terminal.desktop"
-        cp "$ICON_SRC" "${DATA_DIR}/icons/hicolor/128x128/apps/io.teatime.Terminal.png"
-        chmod 644 "${DATA_DIR}/applications/io.teatime.Terminal.desktop" \
-            "${DATA_DIR}/icons/hicolor/128x128/apps/io.teatime.Terminal.png"
-        log "Installed desktop launcher and icon to ${DATA_DIR}"
-    fi
+    mkdir -p -- "${DESKTOP%/*}" "${ICON%/*}"
+    DESKTOP_STAGE=$(mktemp -d "${DESKTOP%/*}/.teatime.XXXXXXXX")
+    ICON_STAGE=$(mktemp -d "${ICON%/*}/.teatime.XXXXXXXX")
+    prepare "$PKG_ROOT/share/applications/${DESKTOP##*/}" "$DESKTOP" "$DESKTOP_STAGE" 644
+    prepare "$PKG_ROOT/share/icons/hicolor/128x128/apps/${ICON##*/}" "$ICON" "$ICON_STAGE" 644
 fi
 
-if INSTALLED_VER="$("${BIN_DIR}/teatime" --version 2>/dev/null)"; then
-    log "Verified: ${INSTALLED_VER}"
-else
-    warn "Installed to ${BIN_DIR}, but could not run '${BIN_DIR}/teatime --version' (check required glibc / display libraries)."
-fi
+# Parse the whole replacement sequence before starting it when piped to sh.
+{
+    COMMITTING=1
+    mv -fT -- "$CLIENT_STAGE/new" "$BIN_DIR/teatime"
+    mv -fT -- "$DAEMON_STAGE/new" "$BIN_DIR/teatimed"
+    if [ "$INSTALL_DESKTOP" -eq 1 ]; then
+        mv -fT -- "$DESKTOP_STAGE/new" "$DESKTOP"
+        mv -fT -- "$ICON_STAGE/new" "$ICON"
+    fi
+    COMMITTING=0
+}
+log "Installed teatime and teatimed v$release (protocol $wire) to $BIN_DIR"
 
 case ":${PATH}:" in
     *":${BIN_DIR}:"*) ;;
