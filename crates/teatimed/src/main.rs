@@ -1,6 +1,6 @@
 use std::{env, io, os::fd::AsFd, path::PathBuf, process::ExitCode};
 
-use teatime_protocol::{DEFAULT_SCROLLBACK_LINES, MAX_SCROLLBACK_LINES};
+use teatime_protocol::{DEFAULT_SCROLLBACK_LINES, MAX_SCROLLBACK_LINES, VERSION};
 use teatime_unix::{default_socket, is_terminal};
 
 const USAGE: &str =
@@ -12,6 +12,7 @@ Options:
   --scrollback LINES        Retained scrollback lines per pane (0–50000, default: 10000)
   --color WHEN              Colorize logs: auto, always, never (default: auto)
   -v, --verbose             Increase diagnostic verbosity (repeatable)
+  --version                 Print the Teatime and wire protocol versions
   -h, --help                Show this help";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -109,10 +110,7 @@ fn parse_scrollback(value: &str) -> io::Result<u32> {
 fn arguments() -> io::Result<Option<Options>> {
     let mut args = env::args_os().skip(1);
     let mut socket = default_socket();
-    let mut scrollback_lines = match env::var("TEATIME_SCROLLBACK") {
-        Ok(raw) if !raw.is_empty() => parse_scrollback(&raw)?,
-        _ => DEFAULT_SCROLLBACK_LINES,
-    };
+    let mut scrollback_lines = None;
     let mut color = Color::Auto;
     let mut verbose = 0u8;
     while let Some(arg) = args.next() {
@@ -128,10 +126,10 @@ fn arguments() -> io::Result<Option<Options>> {
                             "--scrollback requires a line count",
                         )
                     })?;
-                scrollback_lines = parse_scrollback(&value)?;
+                scrollback_lines = Some(parse_scrollback(&value)?);
             }
             Some(flag) if flag.starts_with("--scrollback=") => {
-                scrollback_lines = parse_scrollback(&flag["--scrollback=".len()..])?;
+                scrollback_lines = Some(parse_scrollback(&flag["--scrollback=".len()..])?);
             }
             Some("--socket") => {
                 socket = args.next().map(PathBuf::from).ok_or_else(|| {
@@ -167,6 +165,10 @@ fn arguments() -> io::Result<Option<Options>> {
             Some(flag) if flag.starts_with("-v") && flag[1..].bytes().all(|b| b == b'v') => {
                 verbose = verbose.saturating_add(u8::try_from(flag.len() - 1).unwrap_or(u8::MAX));
             }
+            Some("--version") => {
+                println!("teatimed {} protocol {VERSION}", env!("CARGO_PKG_VERSION"));
+                return Ok(None);
+            }
             Some("--help" | "-h") => {
                 println!("{USAGE}");
                 return Ok(None);
@@ -179,6 +181,13 @@ fn arguments() -> io::Result<Option<Options>> {
             }
         }
     }
+    let scrollback_lines = match scrollback_lines {
+        Some(lines) => lines,
+        None => match env::var("TEATIME_SCROLLBACK") {
+            Ok(raw) if !raw.is_empty() => parse_scrollback(&raw)?,
+            _ => DEFAULT_SCROLLBACK_LINES,
+        },
+    };
     Ok(Some(Options {
         socket,
         scrollback_lines,
