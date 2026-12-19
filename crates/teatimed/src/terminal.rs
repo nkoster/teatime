@@ -3,7 +3,8 @@ use std::{collections::VecDeque, fmt::Write as _, num::NonZeroU16, time::Instant
 use regex::RegexBuilder;
 use teatime_protocol::{
     DEFAULT_SCROLLBACK_LINES, HyperlinkSpan, MAX_CAPTURE_BYTES, MAX_HYPERLINKS, MAX_RESPONSE,
-    MAX_SCROLLBACK_LINES, MAX_SEARCH_PREVIEW, MAX_TITLE, RESET_ANSI_MODES, SEARCH_CASE_SENSITIVE,
+    MAX_SCROLLBACK_LINES, MAX_SCROLLBACK_SLICE, MAX_SEARCH_PREVIEW, MAX_TITLE, RESET_ANSI_MODES,
+    SCROLLBACK_ROW_PREFIX_BYTES, SCROLLBACK_SLICE_HEADER_BYTES, SEARCH_CASE_SENSITIVE,
     SEARCH_REGEX, ScrollbackPage, ScrollbackPosition, SearchHit, Size, validate_hyperlink_uri,
 };
 use unicode_width::UnicodeWidthChar as _;
@@ -287,14 +288,14 @@ impl Terminal {
         let end = total - offset;
         let start = end.saturating_sub(usize::from(limit));
         let mut rows = VecDeque::<String>::with_capacity(end - start);
-        let mut bytes = 11; // Response tag and fixed fields.
+        let mut bytes = SCROLLBACK_SLICE_HEADER_BYTES;
         let mut add = |mut row: String| {
             row.retain(|ch| !ch.is_control());
-            let row_bytes = 2 + row.len();
+            let row_bytes = SCROLLBACK_ROW_PREFIX_BYTES + row.len();
             while bytes + row_bytes > MAX_CAPTURE_BYTES
                 && let Some(old) = rows.pop_front()
             {
-                bytes -= 2 + old.len();
+                bytes -= SCROLLBACK_ROW_PREFIX_BYTES + old.len();
             }
             bytes += row_bytes;
             rows.push_back(row);
@@ -616,15 +617,22 @@ impl ScrollbackBuffer {
         let total = self.rows.len();
         let clamped_offset = (offset as usize).min(total);
         let end = total.saturating_sub(clamped_offset);
-        let start = end.saturating_sub(usize::from(limit));
-        let mut out = Vec::with_capacity(end.saturating_sub(start));
-        for row in self.rows.iter().skip(start).take(end - start) {
-            out.push(row.clone());
+        // The offset fixes the newest edge. Stop at the first row that won't
+        // fit so the next query can resume at offset + returned row count.
+        let limit = usize::from(limit.min(MAX_SCROLLBACK_SLICE));
+        let mut remaining = MAX_RESPONSE - SCROLLBACK_SLICE_HEADER_BYTES;
+        let mut start = end;
+        for row in self.rows.range(..end).rev().take(limit) {
+            let Some(left) = remaining.checked_sub(SCROLLBACK_ROW_PREFIX_BYTES + row.len()) else {
+                break;
+            };
+            remaining = left;
+            start -= 1;
         }
         (
             u32::try_from(total).unwrap_or(u32::MAX),
             u32::try_from(clamped_offset).unwrap_or(u32::MAX),
-            out,
+            self.rows.range(start..end).cloned().collect(),
         )
     }
 }
@@ -1256,6 +1264,73 @@ mod tests {
         let alternate = terminal.scrollback_page(ScrollbackPosition::Line(anchor), 0, 7);
         assert_eq!(alternate.first, alternate.live);
         assert!(alternate.rows.is_empty());
+    }
+
+    #[test]
+    fn scrollback_slice_respects_the_exact_frame_boundary() {
+        // 256 length-prefixed rows of 16 KiB, less the tag and fixed fields.
+        for extra in 0..=2 {
+            let mut history = ScrollbackBuffer::new(512, DEFAULT_SCROLLBACK_BYTES);
+            for _ in 0..255 {
+                history.push("x".repeat(16 * 1024 - 2));
+            }
+            history.push("y".repeat(16 * 1024 - 2 - 11 - 1 + extra));
+            let (total_lines, offset, rows) = history.slice(0, 512);
+            assert_eq!(rows.len(), if extra == 2 { 255 } else { 256 });
+            let frame = Message::ScrollbackSlice {
+                total_lines,
+                offset,
+                rows,
+            }
+            .encode()
+            .unwrap();
+            if extra < 2 {
+                assert_eq!(frame.len() - 4, MAX_RESPONSE - 1 + extra);
+            } else {
+                assert_eq!(history.slice(255, 512).2, [history.rows[0].clone()]);
+            }
+        }
+    }
+
+    #[test]
+    fn scrollback_slice_pages_preserve_complete_styled_rows() {
+        let mut terminal = Terminal::new(Size::new(24, 1000).unwrap());
+        let colors = "\x1b[38;2;100;200;100mA\x1b[38;2;200;100;200mB".repeat(300);
+        for i in 0..540 {
+            let row = if i % 51 == 0 {
+                "\r\n".to_owned()
+            } else {
+                format!("{i}界e\u{301}{colors}\x1b[0m\r\n")
+            };
+            terminal.advance(row.as_bytes(), false);
+        }
+        let history = &terminal.0.callbacks().scrollback.rows;
+        assert!(history.len() > 512);
+        assert!(history.iter().any(String::is_empty));
+        assert!(history.iter().any(|row| row.contains("\x1b[38;2;")));
+        let mut offset = 0;
+        while offset < history.len() {
+            let (total_lines, actual, rows) = terminal.scrollback_slice(offset as u32, 512);
+            assert_eq!(total_lines as usize, history.len());
+            assert_eq!(actual as usize, offset);
+            let end = history.len() - offset;
+            assert!(!rows.is_empty());
+            assert!(rows.iter().eq(history.range(end - rows.len()..end)));
+            offset += rows.len();
+            let slice = Message::ScrollbackSlice {
+                total_lines,
+                offset: actual,
+                rows,
+            };
+            let frame = slice.encode().unwrap();
+            assert_eq!(
+                Message::decode(&frame[4..], teatime_protocol::Incoming::Responses).unwrap(),
+                slice
+            );
+        }
+        let (total, clamped, rows) = terminal.scrollback_slice(u32::MAX, 1);
+        assert_eq!(total, clamped);
+        assert!(rows.is_empty());
     }
 
     #[test]
