@@ -5,6 +5,36 @@ All notable changes to Teatime are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.5] - 2026-12-19
+
+### Added
+
+- **Cursor color** can now follow the terminal text color, use the color
+  saved in each theme, or use a custom color across all panes. Changes apply
+  immediately from **Settings → Typography & Cursor**.
+- **tmux-style shortcuts** let you resize a split with `Ctrl+B` followed by
+  `Ctrl+Arrow` and switch to the last active tab with `Ctrl+B` followed by `l`.
+
+### Fixed
+
+- **Settings** now opens inside the terminal in fullscreen and can be closed
+  with **Close settings** or Escape. It remains accessible from the menu when
+  the tab bar is hidden. Settings controls fit narrow windows and have spacing
+  beside their scrollbars.
+- **Terminal windows** now show the active terminal's title, falling back to
+  the shell path when no title is set. On X11, Teatime requests keyboard focus
+  when the launch window appears.
+- **Terminal links** show a pointing-hand cursor on hover. On X11, Teatime can
+  request focus for the default link handler when a single window matches.
+- **Toolbar buttons** stay in place on hover, and the sidebar and settings
+  icons are sized to fit their buttons.
+
+### Security
+
+- CI audits both Cargo workspaces for known vulnerabilities and checks
+  dependency licenses and sources. External GitHub Actions are pinned to
+  full commit SHAs.
+
 ## [0.1.4] - 2026-12-17
 
 ### Fixed
@@ -100,6 +130,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   multi-client attach with backpressure, and Linux release packaging (tarballs
   and `.deb`).
 
+[0.1.5]: https://github.com/nkoster/teatime/compare/v0.1.4...v0.1.5
 [0.1.4]: https://github.com/nkoster/teatime/compare/v0.1.3...v0.1.4
 [0.1.3]: https://github.com/nkoster/teatime/compare/v0.1.2...v0.1.3
 [0.1.2]: https://github.com/nkoster/teatime/compare/v0.1.1...v0.1.2
