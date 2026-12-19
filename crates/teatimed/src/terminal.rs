@@ -7,7 +7,7 @@ use teatime_protocol::{
     SCROLLBACK_ROW_PREFIX_BYTES, SCROLLBACK_SLICE_HEADER_BYTES, SEARCH_CASE_SENSITIVE,
     SEARCH_REGEX, ScrollbackPage, ScrollbackPosition, SearchHit, Size, validate_hyperlink_uri,
 };
-use unicode_width::UnicodeWidthChar as _;
+use unicode_width::{UnicodeWidthChar as _, UnicodeWidthStr as _};
 use vt100::{MouseProtocolEncoding, MouseProtocolMode, capture};
 
 pub const DEFAULT_SCROLLBACK_BYTES: usize = 16 * 1024 * 1024;
@@ -338,7 +338,7 @@ impl Terminal {
         } else if case_sensitive {
             Matcher::Exact(query.to_owned())
         } else {
-            Matcher::CaseInsensitive(query.to_lowercase())
+            Matcher::CaseInsensitive(query.chars().flat_map(search_lowercase).collect())
         };
 
         let scrollback = &self.0.callbacks().scrollback;
@@ -397,6 +397,16 @@ enum Matcher {
     Regex(regex::Regex),
 }
 
+// Lowercase both sides per character so a substring never depends on the
+// surrounding word. Treat final sigma like the other two forms of sigma.
+fn search_lowercase(ch: char) -> std::char::ToLowercase {
+    match ch {
+        'ς' => 'σ',
+        other => other,
+    }
+    .to_lowercase()
+}
+
 /// Returns `true` if `limit` was reached and at least one additional match was skipped.
 fn collect_line_matches(
     matcher: &Matcher,
@@ -441,7 +451,7 @@ fn collect_line_matches(
             let mut map: Vec<(usize, usize)> = Vec::with_capacity(plain.len());
             for (orig_start, ch) in plain.char_indices() {
                 let orig_end = orig_start + ch.len_utf8();
-                for lower in ch.to_lowercase() {
+                for lower in search_lowercase(ch) {
                     let f_start = folded.len();
                     folded.push(lower);
                     for _ in f_start..folded.len() {
@@ -478,24 +488,42 @@ fn collect_line_matches(
 }
 
 fn push_hit(plain: &str, line: u32, byte_start: usize, byte_end: usize, hits: &mut Vec<SearchHit>) {
-    let col = display_width(&plain[..byte_start]);
-    let width = display_width(&plain[byte_start..byte_end]).max(1);
+    let (col, len) = match_cells(plain, byte_start, byte_end);
     let preview = build_preview(plain, byte_start, byte_end);
     hits.push(SearchHit {
         line,
         col,
-        len: width,
+        len,
         preview,
     });
 }
 
-fn display_width(text: &str) -> u16 {
-    let mut width = 0usize;
-    for ch in text.chars() {
-        let w = ch.width().unwrap_or(1).min(2);
-        width = width.saturating_add(w);
+fn match_cells(plain: &str, byte_start: usize, byte_end: usize) -> (u16, u16) {
+    // vt100 appends zero-width characters to the preceding cell. Include
+    // that entire cell even if the match starts or ends inside it.
+    let mut chars = plain.char_indices().peekable();
+    let mut col = 0u16;
+    let mut len = 0u16;
+    while let Some((start, base)) = chars.next() {
+        if start >= byte_end {
+            break;
+        }
+        let mut end = start + base.len_utf8();
+        let mut width = base.width().unwrap_or(1).min(2) as u16;
+        while let Some((idx, mark)) = chars.next_if(|(_, ch)| ch.width() == Some(0)) {
+            end = idx + mark.len_utf8();
+            // vt100 only recalculates cell width for emoji presentation.
+            if mark == '\u{fe0f}' {
+                width = plain[start..end].width().clamp(1, 2) as u16;
+            }
+        }
+        if end <= byte_start {
+            col = col.saturating_add(width);
+        } else {
+            len = len.saturating_add(width);
+        }
     }
-    u16::try_from(width).unwrap_or(u16::MAX)
+    (col, len.max(1))
 }
 
 fn build_preview(plain: &str, byte_start: usize, byte_end: usize) -> String {
@@ -1331,6 +1359,81 @@ mod tests {
         let (total, clamped, rows) = terminal.scrollback_slice(u32::MAX, 1);
         assert_eq!(total, clamped);
         assert!(rows.is_empty());
+    }
+
+    #[test]
+    fn search_finds_identical_sigma_on_screen_and_in_scrollback() {
+        let mut terminal = Terminal::new(Size::new(2, 40).unwrap());
+        terminal.advance("\x1b[31mΟΣ\x1b[0m\r\n\r\n界e\u{301}ΟΣ".as_bytes(), false);
+        for flags in [SEARCH_CASE_SENSITIVE, 0] {
+            let result = terminal.search("ΟΣ", flags, 2).unwrap();
+            assert_eq!(result.total_scrollback, 1);
+            assert!(!result.truncated);
+            assert_eq!(
+                result.hits,
+                [
+                    SearchHit {
+                        line: 0,
+                        col: 0,
+                        len: 2,
+                        preview: "ΟΣ".into(),
+                    },
+                    SearchHit {
+                        line: 2,
+                        col: 3,
+                        len: 2,
+                        preview: "界e\u{301}ΟΣ".into(),
+                    },
+                ],
+                "flags={flags}"
+            );
+        }
+    }
+
+    #[test]
+    fn search_equates_all_sigma_forms_only_when_ignoring_case() {
+        let mut terminal = Terminal::new(Size::DEFAULT);
+        terminal.advance("Σ σ ς".as_bytes(), false);
+        for (query, col) in [("Σ", 0), ("σ", 2), ("ς", 4)] {
+            let exact = terminal.search(query, SEARCH_CASE_SENSITIVE, 3).unwrap();
+            assert_eq!(exact.hits.len(), 1);
+            assert_eq!(exact.hits[0].col, col);
+            let folded = terminal.search(query, 0, 3).unwrap();
+            assert_eq!(
+                folded
+                    .hits
+                    .iter()
+                    .map(|h| (h.col, h.len))
+                    .collect::<Vec<_>>(),
+                [(0, 1), (2, 1), (4, 1)],
+                "query={query}"
+            );
+        }
+    }
+
+    #[test]
+    fn search_highlights_original_cells_for_unicode_matches() {
+        let mut terminal = Terminal::new(Size::new(2, 40).unwrap());
+        let text = "İ界e\u{301}ΟΣ❤\u{fe0f}界\u{300}!♈\u{fe0e}";
+        terminal.advance(format!("{text}\r\n\r\n{text}").as_bytes(), false);
+        assert_eq!(terminal.0.screen().cursor_position(), (1, 13));
+        for (query, col, len) in [
+            ("i\u{307}界", 0, 3),
+            ("界E\u{301}ος", 1, 5),
+            ("\u{301}", 3, 1),
+            ("οσ", 4, 2),
+            ("❤", 6, 2),
+            ("\u{300}!", 8, 3),
+            ("♈", 11, 2),
+        ] {
+            let result = terminal.search(query, 0, 2).unwrap();
+            assert!(!result.truncated);
+            assert_eq!(result.hits.len(), 2, "query={query}");
+            for hit in result.hits {
+                assert_eq!((hit.col, hit.len), (col, len), "query={query}");
+                assert_eq!(hit.preview, text);
+            }
+        }
     }
 
     #[test]
