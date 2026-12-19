@@ -56,6 +56,7 @@ case "$(uname -s)" in
             glibc_min=2.35
         fi
         package_unix linux
+        (cd "$output" && sha256sum "$name.tar.gz" > "$name.tar.gz.sha256")
         root="$stage/deb"
         install -d "$root/DEBIAN"
         mv "$stage/$name" "$root/usr"
