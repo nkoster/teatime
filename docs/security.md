@@ -92,8 +92,11 @@ cargo deny --locked --all-features --manifest-path fuzz/Cargo.toml --config deny
 Check installed system libraries listed in [Linux packaging](../packaging/package.sh)
 and the [FreeBSD port](../packaging/freebsd/Makefile) against the OS vendor's
 security advisories. Include OpenSSH and Tailscale where they are used.
-The [Linux installer](../www/install.sh) downloads release archives from GitHub
-over HTTPS and extracts them without a checksum check.
+The [Linux installer](../www/install.sh) downloads a tarball and its SHA-256
+file from the same GitHub release over HTTPS. It checks the digest before
+extraction. Anyone who can replace both assets can supply a matching digest.
+Use only a trusted release repository, including when setting `TEATIME_REPO`.
+The installer runs both downloaded programs to check their versions.
 
 The workflows pin external actions to full commit SHAs. Check workflow changes
 locally with `zizmor --offline .github/workflows/`.
