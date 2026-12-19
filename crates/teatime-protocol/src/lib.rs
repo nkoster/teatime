@@ -24,6 +24,9 @@ pub const MAX_HISTORY: u16 = 128;
 pub const DEFAULT_SCROLLBACK_LINES: u32 = 10_000;
 pub const MAX_SCROLLBACK_LINES: u32 = 50_000;
 pub const MAX_SCROLLBACK_SLICE: u16 = 512;
+/// Tag, total lines, offset and row count, excluding the frame length prefix.
+pub const SCROLLBACK_SLICE_HEADER_BYTES: usize = 1 + 2 * size_of::<u32>() + size_of::<u16>();
+pub const SCROLLBACK_ROW_PREFIX_BYTES: usize = size_of::<u16>();
 pub const MAX_SEARCH_QUERY: usize = 256;
 pub const MAX_SEARCH_MATCHES: u16 = 1_000;
 pub const MAX_SEARCH_PREVIEW: usize = 160;
@@ -1642,7 +1645,7 @@ fn encode_scrollback_rows(payload: &mut Vec<u8>, rows: &[String]) -> io::Result<
     for row in rows {
         let len = u16::try_from(row.len())
             .map_err(|_| invalid("scrollback row exceeds u16 length limit"))?;
-        if payload.len() + 2 + usize::from(len) >= MAX_RESPONSE {
+        if payload.len() + SCROLLBACK_ROW_PREFIX_BYTES + usize::from(len) >= MAX_RESPONSE {
             return Err(invalid("frame exceeds size limit"));
         }
         payload.extend(len.to_be_bytes());
@@ -1749,7 +1752,7 @@ impl Incoming {
             (Self::Requests, 29) => 8..=7 + MAX_NAME + MAX_TITLE,
             (Self::Requests, 30) => 8..=7 + MAX_NAME,
             (Self::Requests, 31) => 10..=9 + MAX_NAME,
-            (Self::Responses, 32) => 11..=MAX_RESPONSE,
+            (Self::Responses, 32) => SCROLLBACK_SLICE_HEADER_BYTES..=MAX_RESPONSE,
             (Self::Requests, 33) => 10..=8 + MAX_NAME + MAX_SEARCH_QUERY,
             (Self::Responses, 34) => 10..=MAX_RESPONSE,
             (Self::Responses, 35) => 3..=MAX_RESPONSE,
@@ -2085,6 +2088,22 @@ mod tests {
         let limit = Message::Input(vec![0; MAX_INPUT]).encode().unwrap();
         assert_eq!(limit.len(), MAX_REQUEST + 4);
         assert!(Message::Input(vec![0; MAX_INPUT + 1]).encode().is_err());
+    }
+
+    #[test]
+    fn scrollback_slice_encoder_rejects_one_byte_over_the_response_limit() {
+        let encode = |extra: usize| {
+            let mut rows = vec!["x".repeat(8192 - 2); 512];
+            rows[0].truncate(8192 - 2 - 11 + extra);
+            Message::ScrollbackSlice {
+                total_lines: 512,
+                offset: 0,
+                rows,
+            }
+            .encode()
+        };
+        assert_eq!(encode(0).unwrap().len(), MAX_RESPONSE + 4);
+        assert_eq!(encode(1).unwrap_err().kind(), io::ErrorKind::InvalidData);
     }
 
     #[test]
