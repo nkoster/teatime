@@ -70,9 +70,10 @@ capability, 3 missing session, 4 existing session, 5 attached, 6 capacity,
 7 operating-system or internal failure. An Error ends the connection.
 
 After negotiation, New, List and Kill are single-request connections. Attach
-starts with a Snapshot. Its sequence is local to the attachment and starts at
-zero. Updates and replacement snapshots advance it by one. On a gap or
-disconnect, open a fresh connection and Attach for an independent snapshot.
+starts with an optional `AttachedPane` (bit 9), then a `Snapshot`. Its sequence
+is local to the attachment and starts at zero. Updates and replacement
+snapshots advance it by one. On a gap or disconnect, open a fresh connection
+and Attach for an independent snapshot.
 The client continues with Input, Resize or Detach. Detach receives Ok and ends
 the connection when it completes before the session exits. A shell exit may
 send Exit after any final display frames. A successful Kill acknowledges that
@@ -94,10 +95,17 @@ to the pane selected when the attachment opened, even if the session later
 selects a different pane. The snapshot sequence still starts at zero.
 Clients can use `New` with older daemons.
 
-History also uses a single-request connection and requires the scrollback
-capability. It returns up to the requested number of rows above the live
-viewport, oldest first. History does not acquire an attachment, change the
-live viewport or transfer terminal input.
+For `ScrollbackQuery`, `ScrollbackPageQuery` and `SearchQuery`, a session
+target resolves to the currently active pane at request time. A client reading
+on behalf of an attachment should use its `AttachedPane` ID as the pane
+target. A closed pane returns `Missing`. Retrying by name could read another
+shell. Pane IDs are local to the running daemon. After reattaching, use the
+newly negotiated identity and discard outstanding replies from the old view.
+
+Legacy `History` uses a single-request connection, requires bit 1 (`HISTORY`)
+and accepts only a session name. It returns up to the requested number of
+rows above the live viewport, oldest first. History does not acquire an
+attachment, change the live viewport or transfer terminal input.
 
 Status and Shutdown also use single-request connections and require bit 2
 (`SERVER_CONTROL`). Status returns the daemon PID, monotonic uptime in seconds,
