@@ -45,8 +45,8 @@ use fonts::{SystemFonts, read_font};
 use layout::{Axis, Desktop, Geometry, Pane, RESIZE_STEP, Session, Window, new_session};
 use settings::{Settings, dark, selected_theme};
 use terminal::{
-    Connection, Launch, Presentation, SearchMatch, ServerSearchResults, Status, Terminal,
-    egui_key_stroke, with_opacity,
+    Attachment, Connection, Launch, Presentation, SearchMatch, ServerSearchResults, Status,
+    Terminal, egui_key_stroke, with_opacity,
 };
 use theme::{
     CHROME_HEIGHT, Chrome, RADIUS_MD, RADIUS_SM, SIDEBAR_WIDTH, UI_TEXT_SIZE,
@@ -472,6 +472,19 @@ fn preference_stamps(paths: &Paths) -> [Option<ConfigStamp>; 2] {
     ]
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ReadJob {
+    id: u64,
+    window_id: u64,
+    attachment: Attachment,
+}
+
+impl ReadJob {
+    fn is_current(self, active: Option<Attachment>) -> bool {
+        active == Some(self.attachment)
+    }
+}
+
 enum Popup {
     Sessions {
         window: usize,
@@ -480,6 +493,7 @@ enum Popup {
         error: Option<String>,
     },
     History {
+        job: ReadJob,
         text: Option<String>,
         headline: String,
     },
@@ -494,6 +508,8 @@ enum Popup {
     },
 }
 
+type SearchKey = (Attachment, String, bool, bool);
+
 struct FindState {
     window_id: u64,
     query: String,
@@ -501,17 +517,34 @@ struct FindState {
     regex: bool,
     current: usize,
     focus: bool,
-    last_dispatched: Option<(Session, String, bool, bool)>,
+    last_dispatched: Option<SearchKey>,
     job: u64,
     results: Option<ServerSearchResults>,
     error: Option<String>,
     pending_scroll: bool,
 }
 
+impl FindState {
+    fn next_search(&mut self, attachment: Option<Attachment>) -> Option<SearchKey> {
+        let key = attachment
+            .filter(|_| !self.query.is_empty())
+            .map(|source| (source, self.query.clone(), self.case_sensitive, self.regex));
+        if self.last_dispatched == key {
+            return None;
+        }
+        self.results = None;
+        self.error = None;
+        self.current = 0;
+        self.pending_scroll = false;
+        self.last_dispatched = key.clone();
+        key
+    }
+}
+
 enum ResultEvent {
     Sessions(u64, io::Result<Vec<SessionInfo>>),
-    History(u64, io::Result<String>),
-    Search(u64, io::Result<ServerSearchResults>),
+    History(ReadJob, io::Result<String>),
+    Search(ReadJob, io::Result<ServerSearchResults>),
     End(u64, io::Result<()>),
 }
 
@@ -1245,6 +1278,15 @@ impl App {
         )
     }
 
+    fn active_attachment(&self, window_id: u64) -> Option<Attachment> {
+        let index = self
+            .desktop
+            .windows
+            .iter()
+            .position(|w| w.id == window_id)?;
+        self.terminals.get(&self.active(index)?)?.attachment()
+    }
+
     fn update_window_title(&mut self, ctx: &egui::Context, index: usize) {
         let window_id = self.desktop.windows[index].id;
         let terminal_title = self
@@ -1426,46 +1468,32 @@ impl App {
         let overlay_active = self.pane_overlay == Some(window_id);
         let mut close_find = false;
 
-        // Dispatch asynchronous server-side scrollback + live-screen search when query/flags change.
-        let mut launch_search = None;
-        if let Some(find) = &mut self.find
-            && find.window_id == window_id
+        let attachment = active
+            .as_ref()
+            .and_then(|s| self.terminals.get(s))
+            .and_then(Terminal::attachment);
+        let launch_search = self
+            .find
+            .as_mut()
+            .filter(|find| find.window_id == window_id)
+            .and_then(|find| find.next_search(attachment));
+        if let (Some(session), Some((source, query, case_sensitive, regex))) =
+            (active.as_ref(), launch_search)
         {
-            if find.query.is_empty() {
-                find.results = None;
-                find.error = None;
-                find.last_dispatched = None;
-            } else if let Some(session) = active.as_ref() {
-                let key = (
-                    session.clone(),
-                    find.query.clone(),
-                    find.case_sensitive,
-                    find.regex,
-                );
-                if find.last_dispatched.as_ref() != Some(&key) {
-                    find.last_dispatched = Some(key);
-                    find.error = None;
-                    find.current = 0;
-                    find.pending_scroll = true;
-                    launch_search = Some((
-                        session.clone(),
-                        find.query.clone(),
-                        find.case_sensitive,
-                        find.regex,
-                    ));
-                }
-            }
-        }
-        if let Some((session, query, case_sensitive, regex)) = launch_search {
-            let job = self.next_job();
+            let job = ReadJob {
+                id: self.next_job(),
+                window_id,
+                attachment: source,
+            };
             if let Some(find) = &mut self.find {
-                find.job = job;
+                find.job = job.id;
             }
             let connection = self.connection(session.host.as_deref());
+            let name = session.name.parse();
             self.spawn(&ctx, async move {
                 let result = async {
                     connection
-                        .search(session.name.parse()?, query, case_sensitive, regex, 1000)
+                        .search(source.target(name?), query, case_sensitive, regex, 1000)
                         .await
                 }
                 .await;
@@ -1480,7 +1508,7 @@ impl App {
             bool,
         ) = if let Some(find) = &self.find
             && find.window_id == window_id
-            && !find.query.is_empty()
+            && find.last_dispatched.is_some()
         {
             if let Some(results) = &find.results {
                 let matches = results
@@ -1568,8 +1596,9 @@ impl App {
                         accept_input,
                         find_open,
                         pane_numbers: &pane_numbers,
-                        search: (!search_matches.is_empty())
-                            .then_some((search_matches.as_slice(), active_search_idx)),
+                        search: attachment
+                            .filter(|_| !search_matches.is_empty())
+                            .map(|source| (source, search_matches.as_slice(), active_search_idx)),
                         search_total_scrollback,
                         zoomed: zoomed.is_some(),
                         is_split,
@@ -1763,6 +1792,7 @@ impl App {
             && let Some(hit) = search_matches.get(active_search_idx)
             && let Some(session) = active.as_ref()
             && let Some(terminal) = self.terminals.get_mut(session)
+            && attachment == terminal.attachment()
         {
             terminal.scroll_to_line(hit.line, total_sb);
         }
@@ -2226,7 +2256,10 @@ impl App {
                 }
             }
             Action::PaneHistory => {
-                if let Some(session) = self.active(index) {
+                if let Some(session) = self.active(index)
+                    && let Some(attachment) =
+                        self.terminals.get(&session).and_then(Terminal::attachment)
+                {
                     let lines = self.config.terminal.scrollback_lines;
                     if lines == 0 {
                         self.notice =
@@ -2234,14 +2267,23 @@ impl App {
                         return;
                     }
                     let connection = self.connection(session.host.as_deref());
+                    let job = ReadJob {
+                        id: self.next_job(),
+                        window_id,
+                        attachment,
+                    };
                     self.popup = Some(Popup::History {
+                        job,
                         text: None,
                         headline: session.name.clone(),
                     });
-                    let job = self.next_job();
                     self.spawn(ctx, async move {
-                        let result =
-                            async { connection.history(session.name.parse()?, lines).await }.await;
+                        let result = async {
+                            connection
+                                .history(attachment.target(session.name.parse()?), lines)
+                                .await
+                        }
+                        .await;
                         ResultEvent::History(job, result)
                     });
                 }
@@ -2361,8 +2403,14 @@ impl App {
                         }
                     }
                 }
-                ResultEvent::History(job, result) if self.job == job => {
-                    if let Some(Popup::History { text, .. }) = &mut self.popup {
+                ResultEvent::History(job, result)
+                    if job.is_current(self.active_attachment(job.window_id)) =>
+                {
+                    if let Some(Popup::History {
+                        job: pending, text, ..
+                    }) = &mut self.popup
+                        && *pending == job
+                    {
                         *text = Some(match result {
                             Ok(history) if history.is_empty() => {
                                 "There is no retained output above the visible screen.".into()
@@ -2372,9 +2420,12 @@ impl App {
                         });
                     }
                 }
-                ResultEvent::Search(job, result) => {
+                ResultEvent::Search(job, result)
+                    if job.is_current(self.active_attachment(job.window_id)) =>
+                {
                     if let Some(find) = &mut self.find
-                        && find.job == job
+                        && find.job == job.id
+                        && find.last_dispatched.is_some()
                     {
                         match result {
                             Ok(res) => {
@@ -2399,6 +2450,11 @@ impl App {
     }
 
     fn show_popup(&mut self, ctx: &egui::Context) {
+        if let Some(Popup::History { job, .. }) = &self.popup
+            && !job.is_current(self.active_attachment(job.window_id))
+        {
+            self.popup = None;
+        }
         let mut cancel_popup = false;
         let mut chosen = None;
         let mut end = None;
@@ -2513,7 +2569,7 @@ impl App {
                 );
                 cancel_popup |= outcome.dismissed;
             }
-            Some(Popup::History { text, headline }) => {
+            Some(Popup::History { text, headline, .. }) => {
                 let contents = text.as_deref().unwrap_or("Reading retained output…");
                 let subtitle = format!("Session · {headline}");
                 let mut copy_clicked = false;
@@ -3773,7 +3829,7 @@ struct PaneView<'a> {
     accept_input: bool,
     find_open: bool,
     pane_numbers: &'a BTreeMap<Session, usize>,
-    search: Option<(&'a [SearchMatch], usize)>,
+    search: Option<(Attachment, &'a [SearchMatch], usize)>,
     search_total_scrollback: Option<u32>,
     zoomed: bool,
     is_split: bool,
