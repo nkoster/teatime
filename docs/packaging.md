@@ -8,7 +8,7 @@ script expects a GUI-enabled build of `teatime` alongside `teatimed`.
 
 | Build host | Artifacts |
 | --- | --- |
-| Linux x86_64 or aarch64 | Tarball and Debian package with both binaries, desktop entry and icon |
+| Linux x86_64 or aarch64 | Tarball with a separate SHA-256 file and a Debian package. Both packages contain both binaries, desktop entry and icon |
 | macOS Intel or Apple Silicon | ZIP containing an ad-hoc-signed `Teatime.app` with both executables |
 | FreeBSD amd64 or aarch64 | Binary tarball with desktop files, source distfile, and ports collection metadata |
 
@@ -32,9 +32,42 @@ standard daemon autostart and manual `server start` paths. Automatic login
 service installation is available through systemd on Linux and LaunchAgents
 on macOS.
 
+## Linux installer
+
+The [installer](../www/install.sh) uses GitHub's latest stable release by
+default. A missing download or checksum stops the installation. For published
+versions through v0.1.5, use the direct tarball or Debian package. Those
+releases lack the checksum file and daemon version command.
+
+```sh
+sh www/install.sh --dry-run
+sh www/install.sh
+sh www/install.sh --version "$TAG" --prefix "$HOME/.local" --no-desktop
+```
+
+Set `TAG` to an exact release tag before using the third command. A pre-release
+requires an explicit tag via `--version` or `TEATIME_VERSION`. The script needs
+curl or wget, tar, GNU coreutils and flock. It installs programs under
+`~/.local/bin` by default. Desktop files follow `XDG_DATA_HOME`, which defaults
+to `~/.local/share` independently of the prefix.
+
+The installer checks the archive digest before extraction, then runs
+`--version` on both staged programs. Both must report the release version
+and agree on the protocol. On replacement errors it restores previous files
+and removes newly installed files. If restoration itself fails, keep the
+backup at the reported path for manual recovery. A running daemon keeps its
+existing sessions and executable until it exits. Stopping it ends those sessions.
+
+Run `python3 packaging/linux/test_installer.py` for offline regression tests.
+Set `TEATIME_TEST_PACKAGE` to the path of a freshly built versioned tarball to
+include a real package install. See [ADR 0020](adr/0020-linux-installer.md)
+for limits on rollback.
+
+## Publishing
+
 The [platform workflow](../.github/workflows/platforms.yml) builds and tests
 Linux on x86_64 and aarch64 and uploads the packages as CI artifacts. Pushing a
 new annotated `v<major>.<minor>.<patch>` tag publishes those packages to GitHub
 Releases after both builds pass. The release uses the tag annotation as its
-notes and includes unversioned tarball aliases for the latest-release installer.
+notes and includes unversioned tarball and checksum aliases for the installer.
 See the release preparation instructions in [AGENTS.md](../AGENTS.md).
