@@ -57,6 +57,7 @@ use theme::{
 
 const APP_ID: &str = "io.teatime.Terminal";
 const APP_TITLE: &str = "Teatime";
+const SETTINGS_TITLE: &str = "Teatime Settings";
 const PERSIST_DELAY: Duration = Duration::from_millis(450);
 const PREFERENCES_POLL: Duration = Duration::from_millis(500);
 const LAUNCH_FOCUS_TIMEOUT: Duration = Duration::from_secs(2);
@@ -124,10 +125,14 @@ pub fn run(
     } else {
         desktop.windows[0].geometry.clone()
     };
-    let title = if settings_only {
-        "Teatime Settings"
+    let shell_title = std::env::var("SHELL")
+        .ok()
+        .filter(|shell| !shell.trim().is_empty())
+        .unwrap_or_else(|| "/bin/sh".to_owned());
+    let (app_name, title) = if settings_only {
+        (SETTINGS_TITLE, SETTINGS_TITLE)
     } else {
-        APP_TITLE
+        (APP_TITLE, shell_title.as_str())
     };
     let icon = integration::icon(config.appearance.icon)?;
     let mut viewport = viewport(title, &geometry, &config, transparency, icon.clone());
@@ -179,6 +184,7 @@ pub fn run(
         terminals: BTreeMap::new(),
         focused: BTreeMap::new(),
         launch_focus: BTreeMap::new(),
+        shell_title,
         window_titles: BTreeMap::new(),
         canvas_sizes: BTreeMap::new(),
         serial: 0,
@@ -209,7 +215,7 @@ pub fn run(
         control_server: None,
     };
     eframe::run_native(
-        title,
+        app_name,
         options,
         Box::new(move |creation| {
             creation.egui_ctx.set_embed_viewports(false);
@@ -408,6 +414,13 @@ fn should_show_chrome(window: &Window, config: &Config) -> bool {
     window.tabs.len() > 1 || window.sidebar_visible
 }
 
+fn terminal_window_title<'a>(terminal_title: Option<&'a str>, shell_title: &'a str) -> &'a str {
+    terminal_title
+        .map(str::trim)
+        .filter(|title| !title.is_empty())
+        .unwrap_or(shell_title)
+}
+
 fn viewport(
     title: &str,
     geometry: &Geometry,
@@ -537,6 +550,7 @@ struct App {
     terminals: BTreeMap<Session, Terminal>,
     focused: BTreeMap<u64, Session>,
     launch_focus: BTreeMap<u64, Instant>,
+    shell_title: String,
     window_titles: BTreeMap<u64, String>,
     canvas_sizes: BTreeMap<u64, [f32; 2]>,
     serial: u64,
@@ -774,7 +788,7 @@ impl App {
         for window in self.desktop.windows.iter().skip(1) {
             let id = window_viewport(window.id);
             let mut builder = viewport(
-                APP_TITLE,
+                &self.shell_title,
                 &window.geometry,
                 &self.config,
                 self.transparency,
@@ -795,7 +809,7 @@ impl App {
         {
             let builder = ViewportBuilder::default()
                 .with_app_id(APP_ID)
-                .with_title("Teatime Settings")
+                .with_title(SETTINGS_TITLE)
                 .with_inner_size(settings::WINDOW_SIZE)
                 .with_min_inner_size(settings::MIN_WINDOW_SIZE)
                 .with_icon(self.icon.clone());
@@ -1233,19 +1247,14 @@ impl App {
 
     fn update_window_title(&mut self, ctx: &egui::Context, index: usize) {
         let window_id = self.desktop.windows[index].id;
-        let title = if let Some(session) = self.active(index) {
-            let terminal_title = self.terminals.get(&session).and_then(Terminal::title);
-            let label = terminal_title
-                .as_deref()
-                .map(str::trim)
-                .filter(|title| !title.is_empty())
-                .unwrap_or(&session.name);
-            format!("{APP_TITLE} - {label}")
-        } else {
-            APP_TITLE.to_owned()
-        };
+        let terminal_title = self
+            .active(index)
+            .and_then(|session| self.terminals.get(&session))
+            .and_then(Terminal::title);
+        let title = terminal_window_title(terminal_title.as_deref(), &self.shell_title);
         // Winit does not report the current native title on X11.
-        if self.window_titles.get(&window_id) != Some(&title) {
+        if self.window_titles.get(&window_id).map(String::as_str) != Some(title) {
+            let title = title.to_owned();
             self.window_titles.insert(window_id, title.clone());
             ctx.send_viewport_cmd(ViewportCommand::Title(title));
         }
@@ -4076,6 +4085,14 @@ impl PaneView<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn terminal_window_title_uses_the_focused_title_or_shell_path() {
+        let shell = "/usr/bin/zsh";
+        assert_eq!(terminal_window_title(Some("  Editor  "), shell), "Editor");
+        assert_eq!(terminal_window_title(Some("  "), shell), shell);
+        assert_eq!(terminal_window_title(None, shell), shell);
+    }
 
     #[test]
     fn system_fonts_list_each_supported_monospace_family_once() {
