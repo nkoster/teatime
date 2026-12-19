@@ -116,11 +116,13 @@ shell leaders, and removing the listening socket before exit.
 
 When both the existing attachment(s) and an incoming `Attach` or `AttachPane`
 negotiate bit 3 (`MULTI_ATTACH`), up to 8 clients may attach to the same pane
-concurrently. The daemon sizes the PTY and terminal to the minimum rows and
-columns across all active attachments; attaching, resizing, detaching, or
-disconnecting reconciles the effective size and broadcasts a replacement
-`Snapshot` when it changes. Display queue lag evicts only the lagging client
-without interrupting healthy peers or the PTY. Clients that do not advertise
+concurrently. The daemon takes the minimum row count and minimum column count
+independently across active attachments. It recomputes these dimensions on
+attach, resize, detach, disconnect and eviction of a client with a full display
+queue. When the dimensions change, the daemon resizes the PTY and terminal
+and sends each remaining client a replacement `Snapshot` at its next display
+sequence number. With no attachments the pane retains its last size until
+the next attach. Clients that do not advertise
 `MULTI_ATTACH` keep exclusive single-attachment semantics (`ErrorCode::Attached`).
 
 Multiplexing requests (tags 21, 23, 25–30) require bit 4 (`MULTIPLEX`). Each
