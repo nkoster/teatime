@@ -50,7 +50,7 @@ pub enum Command {
     Input(u64, Vec<u8>),
     Resize(u64, Size),
     Detach(u64, oneshot::Sender<()>),
-    Disconnected(u64),
+    Disconnected,
     WorkingDirectory(oneshot::Sender<Option<File>>),
     History(u16, oneshot::Sender<String>),
     ReadRows {
@@ -109,21 +109,23 @@ struct Session {
     input: VecDeque<u8>,
 }
 
+fn resize_pty(pty: &Pty, size: Size) -> Result<(), Fault> {
+    pty.resize(size).map_err(|error| {
+        tracing::warn!(pid = pty.pid, %error, "PTY resize failed");
+        Fault::new(ErrorCode::System, "PTY resize failed")
+    })
+}
+
 impl Session {
     fn sync_count(&self) {
         let count = u16::try_from(self.attachments.len()).unwrap_or(u16::MAX);
-        self.attachment_count.store(count, Ordering::Relaxed);
+        if self.attachment_count.load(Ordering::Relaxed) != count {
+            self.attachment_count.store(count, Ordering::Relaxed);
+        }
     }
 
-    fn prune_closed(&mut self) -> bool {
-        let before = self.attachments.len();
+    fn prune_closed(&mut self) {
         self.attachments.retain(|client| !client.events.is_closed());
-        if self.attachments.len() != before {
-            self.sync_count();
-            true
-        } else {
-            false
-        }
     }
 
     fn effective_size(&self) -> Option<Size> {
@@ -136,11 +138,6 @@ impl Session {
             cols = cols.min(client.size.cols().get());
         }
         Size::new(rows, cols).ok()
-    }
-
-    fn attached(&mut self) -> bool {
-        self.prune_closed();
-        !self.attachments.is_empty()
     }
 
     fn owns(&self, id: u64) -> bool {
@@ -175,7 +172,7 @@ impl Session {
         Ok(())
     }
 
-    fn attach(&mut self, size: Size, client: Attachment, pty: &Pty) -> Result<(), Fault> {
+    fn attach(&mut self, client: Attachment, pty: &Pty) -> Result<(), Fault> {
         self.prune_closed();
         if !self.attachments.is_empty() {
             if !client.shared || self.attachments.iter().any(|existing| !existing.shared) {
@@ -191,6 +188,7 @@ impl Session {
                 ));
             }
         }
+        let size = client.size;
         let target_size = if let Some(current_min) = self.effective_size() {
             Size::new(
                 current_min.rows().get().min(size.rows().get()),
@@ -200,7 +198,7 @@ impl Session {
         } else {
             size
         };
-        let resized = self.resize(target_size, pty)?;
+        let resized = self.resize(target_size, |size| resize_pty(pty, size))?;
         let snapshot = self.terminal.snapshot();
         if resized && !self.attachments.is_empty() {
             self.display(true, snapshot.clone());
@@ -223,44 +221,31 @@ impl Session {
             }
         }
         self.attachments.push(client);
-        self.sync_count();
         Ok(())
     }
 
-    fn resize_client(&mut self, id: u64, size: Size, pty: &Pty) {
-        self.prune_closed();
-        let Some(client) = self.attachments.iter_mut().find(|c| c.id == id) else {
-            return;
-        };
-        client.size = size;
-        self.reconcile_size(pty);
-    }
-
-    fn detach_client(&mut self, id: u64, pty: &Pty) {
-        let before = self.attachments.len();
-        self.attachments.retain(|client| client.id != id);
-        let pruned = self.prune_closed();
-        if self.attachments.len() != before || pruned {
-            self.sync_count();
-            self.reconcile_size(pty);
+    fn reconcile_size(&mut self, mut resize_pty: impl FnMut(Size) -> Result<(), Fault>) {
+        // A resize can evict another client through metadata or the replacement
+        // snapshot. Finish each broadcast before computing the next minimum.
+        loop {
+            self.prune_closed();
+            let Some(size) = self.effective_size() else {
+                break;
+            };
+            match self.resize(size, &mut resize_pty) {
+                Ok(true) => self.display(true, self.terminal.snapshot()),
+                Ok(false) => break,
+                Err(fault) => {
+                    self.disconnect_all(fault);
+                    return;
+                }
+            }
         }
-    }
-
-    fn reconcile_size(&mut self, pty: &Pty) {
-        let Some(effective) = self.effective_size() else {
-            return;
-        };
-        match self.resize(effective, pty) {
-            Ok(true) => self.display(true, self.terminal.snapshot()),
-            Ok(false) => {}
-            Err(fault) => self.disconnect_all(fault),
-        }
+        self.sync_count();
     }
 
     fn display(&mut self, full: bool, ansi: String) {
-        self.prune_closed();
-        let before = self.attachments.len();
-        let mut kept = Vec::with_capacity(before);
+        let mut kept = Vec::with_capacity(self.attachments.len());
         for mut client in std::mem::take(&mut self.attachments) {
             let Some(seq) = client.seq.checked_add(1) else {
                 let _ = client.events.try_send(
@@ -284,19 +269,17 @@ impl Session {
             kept.extend(client.enqueue(message));
         }
         self.attachments = kept;
-        if self.attachments.len() != before {
-            self.sync_count();
-        }
     }
 
-    fn resize(&mut self, size: Size, pty: &Pty) -> Result<bool, Fault> {
+    fn resize(
+        &mut self,
+        size: Size,
+        resize_pty: impl FnOnce(Size) -> Result<(), Fault>,
+    ) -> Result<bool, Fault> {
         if size == self.size {
             return Ok(false);
         }
-        pty.resize(size).map_err(|error| {
-            tracing::warn!(pid = pty.pid, %error, "PTY resize failed");
-            Fault::new(ErrorCode::System, "PTY resize failed")
-        })?;
+        resize_pty(size)?;
         self.terminal.resize(size);
         self.size = size;
         self.display_terminal_meta();
@@ -304,9 +287,7 @@ impl Session {
     }
 
     fn broadcast_meta(&mut self, title: String, hyperlinks: Vec<HyperlinkSpan>) {
-        self.prune_closed();
-        let before = self.attachments.len();
-        let mut kept = Vec::with_capacity(before);
+        let mut kept = Vec::with_capacity(self.attachments.len());
         for client in std::mem::take(&mut self.attachments) {
             if client.meta {
                 kept.extend(client.enqueue(Message::TerminalMeta {
@@ -318,13 +299,10 @@ impl Session {
             }
         }
         self.attachments = kept;
-        if self.attachments.len() != before {
-            self.sync_count();
-        }
     }
 
     fn output(&mut self, bytes: &[u8]) -> bool {
-        let attached = self.attached();
+        let attached = !self.attachments.is_empty();
         let emitted = if let Some((full, ansi)) = self.terminal.advance(bytes, attached) {
             self.display(full, ansi);
             true
@@ -346,30 +324,17 @@ impl Session {
     }
 
     fn flush_synchronized_output(&mut self) {
-        let attached = self.attached();
+        let attached = !self.attachments.is_empty();
         if let Some((full, ansi)) = self.terminal.flush_synchronized_output(attached) {
             self.display(full, ansi);
         }
         self.display_terminal_meta();
     }
 
-    fn disconnect_client(&mut self, id: u64, fault: Fault, pty: &Pty) {
-        let mut kept = Vec::with_capacity(self.attachments.len());
-        let mut removed = false;
-        for client in std::mem::take(&mut self.attachments) {
-            if client.id == id {
-                let _ = client
-                    .events
-                    .try_send(Fault::new(fault.code, fault.detail).message());
-                removed = true;
-            } else {
-                kept.push(client);
-            }
-        }
-        self.attachments = kept;
-        if removed {
-            self.sync_count();
-            self.reconcile_size(pty);
+    fn disconnect_client(&mut self, id: u64, fault: Fault) {
+        if let Some(index) = self.attachments.iter().position(|client| client.id == id) {
+            let client = self.attachments.swap_remove(index);
+            let _ = client.events.try_send(fault.message());
         }
     }
 
@@ -413,6 +378,7 @@ pub async fn run(
         if *shutdown.borrow() {
             break Ok(None);
         }
+        let mut emitted = false;
         tokio::select! {
             _ = shutdown.changed() => break Ok(None),
             _ = stop.changed() => break Ok(None),
@@ -436,11 +402,7 @@ pub async fn run(
                     session.input.clear();
                 }
                 Ok(count) => {
-                    if session.output(&buffer[..count]) {
-                        // Give runnable connection tasks on the same worker thread a turn
-                        // to flush queued display frames without ever blocking on slow peers.
-                        tokio::task::yield_now().await;
-                    }
+                    emitted = session.output(&buffer[..count]);
                 }
                 Err(error) => break Err(error),
             },
@@ -461,7 +423,6 @@ pub async fn run(
                             Err(Fault::new(ErrorCode::System, "PTY is closing"))
                         } else {
                             session.attach(
-                                size,
                                 Attachment {
                                     id,
                                     seq: 0,
@@ -474,7 +435,9 @@ pub async fn run(
                                 &pty,
                             )
                         };
+                        session.reconcile_size(|size| resize_pty(&pty, size));
                         let _ = done.send(result);
+                        continue;
                     }
                 }
                 Some(Command::Input(id, bytes)) if closing.is_none() && session.owns(id) => {
@@ -484,20 +447,21 @@ pub async fn run(
                         session.disconnect_client(
                             id,
                             Fault::new(ErrorCode::Capacity, "PTY input queue is full"),
-                            &pty,
                         );
                     }
                 }
-                Some(Command::Resize(id, size)) if closing.is_none() && session.owns(id) => {
-                    session.resize_client(id, size, &pty);
+                Some(Command::Resize(id, size)) if closing.is_none() => {
+                    if let Some(client) = session.attachments.iter_mut().find(|c| c.id == id) {
+                        client.size = size;
+                    }
                 }
                 Some(Command::Detach(id, done)) => {
-                    session.detach_client(id, &pty);
+                    session.attachments.retain(|client| client.id != id);
+                    session.reconcile_size(|size| resize_pty(&pty, size));
                     let _ = done.send(());
+                    continue;
                 }
-                Some(Command::Disconnected(id)) => {
-                    session.detach_client(id, &pty);
-                }
+                Some(Command::Disconnected) => {}
                 Some(Command::WorkingDirectory(reply)) => {
                     if closing.is_none() && !reply.is_closed() {
                         let _ = reply.send(pty.working_directory());
@@ -550,6 +514,13 @@ pub async fn run(
                 Some(Command::Input(..) | Command::Resize(..)) => {}
             }
         }
+        // A full command queue can coalesce disconnect notifications. Check
+        // closed receivers even on turns that did not produce any output.
+        session.reconcile_size(|size| resize_pty(&pty, size));
+        if emitted {
+            // Let runnable connection tasks flush frames without blocking on slow peers.
+            tokio::task::yield_now().await;
+        }
     };
 
     let status = match outcome {
@@ -566,7 +537,7 @@ pub async fn run(
                 }
             }
             if (final_output || session.terminal.synchronized_output_started().is_some())
-                && session.attached()
+                && !session.attachments.is_empty()
             {
                 session.terminal.flush_synchronized_output(false);
                 session.display(true, session.terminal.snapshot());
@@ -583,4 +554,75 @@ pub async fn run(
     };
     session.broadcast_exit(status_code(status));
     Ok(status)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn subscriber(id: u64, size: Size, capacity: usize) -> (Attachment, mpsc::Receiver<Message>) {
+        let (events, receiver) = mpsc::channel(capacity);
+        let (lagging, _) = oneshot::channel();
+        (
+            Attachment {
+                id,
+                seq: 0,
+                size,
+                shared: true,
+                meta: true,
+                events,
+                lagging,
+            },
+            receiver,
+        )
+    }
+
+    #[test]
+    fn metadata_eviction_and_snapshot_eviction_settle_in_one_turn() {
+        let small = Size::new(20, 70).unwrap();
+        let medium = Size::new(25, 80).unwrap();
+        let large = Size::new(30, 90).unwrap();
+        let (closed, gone) = subscriber(1, small, 2);
+        let (slow, _slow_reader) = subscriber(2, small, 1);
+        let (next, _next_reader) = subscriber(3, medium, 2);
+        let (healthy, mut reader) = subscriber(4, large, 4);
+        let mut session = Session {
+            terminal: Terminal::with_scrollback(small, 0),
+            size: small,
+            attachments: vec![closed, slow, next, healthy],
+            attachment_count: Arc::new(AtomicU16::new(4)),
+            input: VecDeque::new(),
+        };
+
+        // Fill the slow queue, then evict its client with a metadata-only change.
+        assert!(session.output(b"x"));
+        assert!(!session.output(b"\x1b]2;title\x07"));
+        assert!(!session.owns(2));
+        assert!(session.owns(1));
+        // The command queue can be full when this receiver closes.
+        drop(gone);
+        let mut sizes = Vec::new();
+        session.reconcile_size(|size| {
+            sizes.push(size);
+            Ok(())
+        });
+
+        assert_eq!(sizes, [medium, large]);
+        assert_eq!(session.attachment_count.load(Ordering::Relaxed), 1);
+        assert!(session.owns(4));
+        assert!(matches!(
+            reader.try_recv(),
+            Ok(Message::Update { seq: 1, .. })
+        ));
+        assert!(matches!(
+            reader.try_recv(),
+            Ok(Message::TerminalMeta { .. })
+        ));
+        for (seq, expected) in [(2, medium), (3, large)] {
+            assert!(matches!(
+                reader.try_recv(),
+                Ok(Message::Snapshot { seq: actual, size, .. }) if seq == actual && size == expected
+            ));
+        }
+    }
 }
