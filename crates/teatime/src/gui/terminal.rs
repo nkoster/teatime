@@ -172,24 +172,15 @@ impl Connection {
         .await?;
         if client.supports(SCROLLBACK) {
             let limit = u16::try_from(lines.min(u32::from(MAX_SCROLLBACK_SLICE))).unwrap_or(1);
-            client
-                .send(Message::ScrollbackQuery {
-                    target,
-                    offset: 0,
-                    limit: limit.max(1),
-                })
+            let (_, _, rows) = client
+                .read_scrollback(&self.target, target, 0, limit.max(1))
                 .await?;
-            match client.receive().await? {
-                Message::ScrollbackSlice { rows, .. } => {
-                    let mut out = String::new();
-                    for row in rows {
-                        out.push_str(&crate::strip_sgr(&row));
-                        out.push('\n');
-                    }
-                    Ok(out)
-                }
-                _ => Err(invalid("unexpected scrollback response")),
+            let mut out = String::new();
+            for row in rows {
+                out.push_str(&crate::strip_sgr(&row));
+                out.push('\n');
             }
+            Ok(out)
         } else if client.supports(HISTORY)
             && let PaneTarget::Session(name) = target
         {
@@ -242,33 +233,18 @@ impl Connection {
         let offset = req
             .legacy_offset
             .saturating_sub(u32::from(req.limit - req.before));
-        client
-            .send(Message::ScrollbackQuery {
-                target,
-                offset,
-                limit: req.limit,
-            })
+        let (total_lines, offset, rows) = client
+            .read_scrollback(&self.target, target, offset, req.limit)
             .await?;
-        match client.receive().await? {
-            Message::ScrollbackSlice {
-                total_lines,
-                offset,
+        Ok((
+            ScrollbackPage {
+                first: 0,
+                live: u64::from(total_lines),
+                start: u64::from(total_lines - offset - rows.len() as u32),
                 rows,
-            } => Ok((
-                ScrollbackPage {
-                    first: 0,
-                    live: u64::from(total_lines),
-                    start: u64::from(
-                        total_lines
-                            .saturating_sub(offset)
-                            .saturating_sub(rows.len() as u32),
-                    ),
-                    rows,
-                },
-                false,
-            )),
-            _ => Err(invalid("unexpected scrollback slice response")),
-        }
+            },
+            false,
+        ))
     }
 
     pub async fn search(
