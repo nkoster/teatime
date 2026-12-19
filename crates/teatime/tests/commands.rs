@@ -665,6 +665,100 @@ async fn cli_server_multiplexing_and_client_control_ipc() {
     assert!(fixture.call(&["server", "stop"]).status.success());
 }
 
+async fn history_with_replies(replies: &[(u32, u16, u32, &[&str])]) -> Output {
+    use teatime_protocol::{PaneTarget, SCROLLBACK};
+
+    let fixture = Fixture::new();
+    let socket = fixture.0.join("history.sock");
+    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    let server = async {
+        for &(offset, limit, total_lines, rows) in replies {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (read, mut write) = stream.into_split();
+            let mut reader = FrameReader::new(read, Incoming::Requests);
+            assert!(matches!(
+                reader.read().await.unwrap(),
+                Some(Message::Hello { .. })
+            ));
+            write_frame(
+                &mut write,
+                &Message::Welcome {
+                    version: VERSION,
+                    capabilities: ANSI_DISPLAY | SCROLLBACK,
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                reader.read().await.unwrap(),
+                Some(Message::ScrollbackQuery {
+                    target: PaneTarget::Pane(42),
+                    offset,
+                    limit,
+                })
+            );
+            write_frame(
+                &mut write,
+                &Message::ScrollbackSlice {
+                    total_lines,
+                    offset,
+                    rows: rows.iter().map(|row| row.to_string()).collect(),
+                },
+            )
+            .await
+            .unwrap();
+        }
+    };
+    let mut command = tokio::process::Command::from(fixture.command(&[
+        "--socket",
+        socket.to_str().unwrap(),
+        "history",
+        "--pane",
+        "42",
+        "--offset",
+        "7",
+        "-n",
+        "512",
+        "--ansi",
+        "--json",
+    ]));
+    timeout(WAIT, async {
+        let ((), output) = tokio::join!(server, command.kill_on_drop(true).output());
+        output.unwrap()
+    })
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn cli_history_joins_short_slices_from_newest_to_oldest() {
+    let styled = "\x1b[32m界e\u{301}\x1b[0m";
+    let output = history_with_replies(&[
+        (7, 512, 11, &["", "last"]),
+        (9, 510, 11, &[styled]),
+        (10, 509, 11, &["first"]),
+    ])
+    .await;
+    assert!(output.status.success(), "{output:?}");
+    let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(result["offset"], 7);
+    assert_eq!(result["total_lines"], 11);
+    assert_eq!(
+        result["rows"],
+        serde_json::json!(["first", styled, "", "last"])
+    );
+}
+
+#[tokio::test]
+async fn cli_history_rejects_stalled_or_changed_ranges_without_partial_output() {
+    for (total, rows) in [(11, &[][..]), (12, &["older"][..])] {
+        let output = history_with_replies(&[(7, 512, 11, &["last"]), (8, 511, total, rows)]).await;
+        assert!(!output.status.success());
+        assert!(output.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("scrollback"));
+    }
+}
+
 #[tokio::test]
 async fn cli_history_and_search_query_deep_scrollback_and_json() {
     let fixture = Fixture::new();
