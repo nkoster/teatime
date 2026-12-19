@@ -1102,9 +1102,10 @@ async fn attach(
         } => Ok(()),
         result = exchange => result,
     };
-    // Notify the pane task immediately on abrupt disconnect so multi-client
-    // viewport sizing reconciles without waiting for future PTY output.
-    let _ = entry.commands.try_send(Command::Disconnected(id));
+    // Close first, then wake an idle pane. If its queue is full, the pane
+    // will already observe the closed receiver on its next turn.
+    drop(display);
+    let _ = entry.commands.try_send(Command::Disconnected);
     result
 }
 
