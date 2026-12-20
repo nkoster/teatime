@@ -14,6 +14,7 @@ cargo build --locked --workspace
 cargo test --locked --workspace
 cargo test --locked --workspace --no-default-features
 cargo build --locked --workspace --release
+python3 .github/workflows/test_docs.py
 sh packaging/package.sh "${CARGO_TARGET_DIR:-target}/release" target/packages
 if [ "$(uname -s)" = Linux ]; then
     version=$("${CARGO_TARGET_DIR:-target}/release/teatime" --version | awk '{print $2}')
