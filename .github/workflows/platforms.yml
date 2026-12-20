@@ -3,7 +3,6 @@ name: Platform validation
 on:
   push:
     branches: ['**']
-    tags: ['v[0-9]+.[0-9]+.[0-9]+']
   pull_request:
   workflow_dispatch:
 
@@ -46,39 +45,39 @@ jobs:
           path: target/packages/
           if-no-files-found: error
 
-  release:
-    name: Publish tagged release
-    if: github.event_name == 'push' && github.ref_type == 'tag' && github.event.created
-    needs: native
+  fuzz:
+    if: github.event_name == 'workflow_dispatch'
+    uses: $/.github/workflows/fuzz-smoke.yml
+
+  audit:
+    if: github.event_name == 'workflow_dispatch'
+    uses: $/.github/workflows/dependency-audit.yml
+
+  candidate:
+    name: Assemble Linux candidate for review
+    if: github.event_name == 'workflow_dispatch'
+    needs: [native, fuzz, audit]
     runs-on: ubuntu-latest
-    permissions:
-      contents: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          fetch-tags: true
           persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          path: dist
+          path: builds
           pattern: teatime-linux-*
-          merge-multiple: true
-      - name: Publish Linux packages and release notes
+      - name: Check both builds and record the candidate
         env:
-          GH_TOKEN: ${{ github.token }}
-        shell: bash
+          NATIVE: ${{ needs.native.result }}
+          FUZZ: ${{ needs.fuzz.result }}
+          AUDIT: ${{ needs.audit.result }}
         run: |
-          tag="$GITHUB_REF_NAME"
-          version="${tag#v}"
-          test "$(git cat-file -t "refs/tags/$tag")" = tag
-          for arch in amd64 arm64; do
-            test -s "dist/teatime_${version}_${arch}.deb"
-          done
-          for arch in x86_64 aarch64; do
-            archive="teatime-${version}-linux-${arch}.tar.gz"
-            test -s "dist/$archive"
-            (cd dist && sha256sum "$archive" | cmp - "$archive.sha256")
-            cp "dist/$archive" "dist/teatime-linux-${arch}.tar.gz"
-            cp "dist/$archive.sha256" "dist/teatime-linux-${arch}.tar.gz.sha256"
-          done
-          gh release create "$tag" --verify-tag --title "Teatime $tag" --notes-from-tag dist/*
+          python3 packaging/linux/candidate.py assemble builds candidate \
+            "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT" \
+            "$NATIVE" "$FUZZ" "$AUDIT"
+          sha256sum candidate/manifest.json >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: candidate-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: candidate/
+          if-no-files-found: error
