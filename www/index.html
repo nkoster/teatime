@@ -80,9 +80,8 @@
           It's <span class="accent-gradient">Terminal</span> o'clock.
         </h1>
         <p class="hero-subtitle">
-          A terminal emulator with built-in multiplexing. Persistent sessions,
-          split panes, and SSH&nbsp;/&nbsp;Tailscale remotes that keep running when you detach,
-          close the window, or lose connection.
+          A terminal emulator with built-in multiplexing. Split your workspace across local
+          and remote sessions, then reconnect over SSH or Tailscale.
         </p>
 
         <!-- Copy/Paste Hero Install Widget -->
@@ -159,8 +158,9 @@
             </div>
             <h3>Server-Owned Persistence</h3>
             <p>
-              <code class="mono">teatimed</code> owns every PTY, child process group, VT state machine, and up to
-              50,000 lines of scrollback per pane. Close or restart the app—nothing dies.
+              Your session survives a closed window or a dropped connection as long as
+              <code class="mono">teatimed</code> and at least one shell in that session keep running.
+              Stopping the daemon ends all its sessions.
             </p>
             <div class="bento-code mono">teatime new dev &amp;&amp; teatime attach dev</div>
           </article>
@@ -190,7 +190,8 @@
             <h3>First-Class SSH &amp; Tailscale</h3>
             <p>
               Connect over standard OpenSSH or <code class="mono">tailscale://</code> with zero custom open ports.
-              Dropped connections automatically resync from a fresh server snapshot.
+              After a dropped connection, Teatime retries. Reconnecting by session name
+              shows a fresh snapshot of the active pane, which may have changed.
             </p>
             <div class="bento-code mono">teatime attach tail-lab/dev</div>
           </article>
@@ -205,8 +206,9 @@
             </div>
             <h3>Multi-Attach &amp; Live Client IPC</h3>
             <p>
-              Attach up to 8 concurrent clients to a single pane with deterministic resize and per-client backpressure,
-              or dispatch actions to running GUI windows over UID-verified IPC.
+              Share a pane across up to 8 attachments or use <code class="mono">--exclusive</code>.
+              The pane uses the smallest row and column counts independently.
+              Control running windows over UID-verified IPC.
             </p>
             <div class="bento-code mono">teatime -C gui-1234 action client.sidebar.toggle</div>
           </article>
@@ -251,7 +253,8 @@
           <span class="section-kicker mono">Clean Separation</span>
           <h2 class="section-title">Presentation on the client. Truth on the daemon.</h2>
           <p class="section-desc">
-            Two primary binaries, five focused Rust crates, bounded queues everywhere, and zero graphical libraries inside the server.
+            A desktop split opens a separate named session. A server split starts another shell
+            in the same session and makes it active. Existing connections stay with their original shells.
           </p>
         </div>
 
@@ -289,27 +292,27 @@
               <li>One async actor per PTY &amp; VT parser</li>
               <li>Sessions, windows &amp; split pane trees</li>
               <li>Bounded scrollback &amp; server search</li>
-              <li>Deterministic process group reaping</li>
+              <li>Waits for each shell leader on shutdown. Other process groups can outlive the session.</li>
             </ul>
           </div>
         </div>
 
         <div class="limits-bar mono">
           <div class="limit-stat">
-            <strong>64 panes</strong>
-            <span>Up to 16 sessions &amp; 16 windows/session</span>
+            <strong>64 panes / daemon</strong>
+            <span>16 sessions · 16 windows per session · 16 panes per window</span>
           </div>
           <div class="limit-stat">
-            <strong>8 clients / pane</strong>
-            <span>Concurrent multi-attach with lag isolation</span>
+            <strong>64 connections</strong>
+            <span>Per daemon · up to 8 shared attachments per pane</span>
           </div>
           <div class="limit-stat">
-            <strong>50,000 lines</strong>
-            <span>Configurable bounded scrollback per pane</span>
+            <strong>10,000 rows</strong>
+            <span>Default scrollback · 0–50,000 rows and up to 16 MiB of row data per pane</span>
           </div>
           <div class="limit-stat">
-            <strong>0 GPU deps</strong>
-            <span>100% headless daemon · static musl builds</span>
+            <strong>500 × 1000</strong>
+            <span>Maximum rows × columns · <a href="https://github.com/nkoster/teatime/blob/master/docs/architecture.md#operational-limits">All limits ↗</a></span>
           </div>
         </div>
       </div>
