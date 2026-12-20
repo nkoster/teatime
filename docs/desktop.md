@@ -1,25 +1,55 @@
 # Native desktop milestone
 
-The daemon owns shell processes, terminal state and attachments. A desktop
-split arranges views of separate named sessions. A server split creates
-another shell within a session. The desktop stores window geometry and layout
-and renders the ANSI projection of each attached server pane.
+The desktop saves window geometry and layout. The daemon owns the PTY, shell,
+screen and scrollback of each server pane. Closing a desktop window releases
+its attachments. You can return to a shell while it and its daemon are still
+running. A saved layout cannot restore a stopped process.
+
+## Splits and attachments
+
+Suppose your desktop shows shell A, the only pane in session `dev`.
+
+1. Choose **Split right**. The desktop opens shell B in a separate named
+   session next to A. Each session has one server pane.
+2. From another client, split A with `teatime pane split dev ID right`,
+   using A's pane ID from `teatime session layout dev`. The daemon starts
+   shell C in `dev` and makes C active. Your desktop still shows A and B.
+3. Choose **Reconnect** in A's view. The desktop attaches by name to
+   `dev` and now shows C, unless someone changed the active pane again.
+   B is unaffected. A keeps running without a view. To check all three
+   shells, compare the pane IDs, PIDs and attachment counts in
+   `teatime session layout NAME` for both sessions.
+
+Up to eight attachments can share one server pane when all negotiate
+`MULTI_ATTACH`. The PTY uses the fewest rows and fewest columns requested
+by any attached client. For example, 30 × 100 and 40 × 80 share a 30 × 80
+terminal. A CLI attachment with `--exclusive` requires an unattached pane
+and blocks other attachments to that pane until it disconnects.
+
+## History and scrolling
 
 History, Find and scrolling follow the shell shown in the view, even when
 another client splits the session or selects a different server pane. Closing
-the attached pane ends that attachment. Reconnecting by session name opens
-the server pane active at that time, which may be a different shell. The
-desktop returns to live output, closes stale History and repeats an open
-search on the new attachment.
+the attached server pane ends that attachment. On reconnect the desktop
+returns to live output, closes stale History and repeats an open search
+on the new attachment.
 
 Older daemons that omit `AttachedPane` can only be queried by session name
 from this view. If another client changes the active pane, reads can then
 show that pane's output. Use a daemon with `WORKING_DIRECTORY` support for
 pane-specific reads. See [ADR 0017](adr/0017-attachment-scoped-reads.md).
 
-When every saved session is confirmed missing on startup, open one fresh local
-shell in the main window. Connection failures keep the saved layout available
-for reconnecting.
+**History** shows recent rows above the live screen. The desktop limits the
+dialog to the configured row count and the negotiated
+[history limits](architecture.md#operational-limits). Setting the count to
+zero disables the dialog. The daemon reads its retention setting at startup.
+Use the mouse wheel or **Shift+PageUp** to browse earlier retained rows.
+
+## Launch and layout
+
+When the desktop confirms that every saved session is missing on startup,
+it opens one fresh local shell in the main window. Connection failures keep
+the saved layout available for reconnecting.
 
 The first `teatime` or `teatime gui` launch for a local server socket owns and
 restores its saved desktop. Later launches for the same socket open one native
@@ -44,6 +74,8 @@ terminal window in fullscreen. Changing **Start in fullscreen** applies
 immediately to open terminal windows. Once Settings is open inside a terminal
 window, it stays there when fullscreen ends. Select **Close settings** or
 press Escape to return to the terminal.
+
+## Selection, paste and links
 
 Double-click a word or drag with the left mouse button to select terminal text.
 Drag selection skips trailing whitespace on each line and preserves indentation
@@ -80,10 +112,12 @@ the default handler's desktop entry, Teatime also asks the window manager
 to activate that window. Window managers and compositors decide whether to
 grant the activation request.
 
+## Desktop acceptance criteria
+
 | Increment | Changes | Acceptance criteria |
 | --- | --- | --- |
 | Configuration and entry points | Extend `teatime` with typed XDG storage, configuration commands and server dispatch. | CLI and settings read the same schema. Validation, migration, concurrent writes and atomic replacement have tests. |
-| Native window and terminal | Add optional eframe, a bounded attachment worker and a terminal renderer. | No-argument launch or `gui` opens a native window and can start the daemon. A real shell renders and accepts input. Closing and reattaching preserves the shell. Headless Cargo builds omit the GUI stack. |
+| Native window and terminal | Add optional eframe, a bounded attachment worker and a terminal renderer. | No-argument launch or `gui` opens a native window and can start the daemon. A real shell renders and accepts input. Closing the window leaves the shell running. Reattaching by name shows the active pane. Headless Cargo builds omit the GUI stack. |
 | Appearance and layouts | Open directly to a terminal with defaults on first launch. Provide grouped settings, neutral chrome and themes, clipboard, native viewports, floating overlays and persisted tab/split layouts. | All four chrome bar positions preserve the active layout. Auto-hide single-tab mode and configurable canvas padding maximize terminal viewport space. Floating overlays (`Find`, prefix chord, status pills) never resize the PTY. Live appearance changes keep attachments open. Fixture themes round-trip and invalid themes fail validation. |
 | Desktop integration and verification | Package the launcher and original icon and verify X11 and Wayland separately. | The desktop entry launches `teatime`, headless tests still pass, and the GUI is exercised on each available compositor. |
 
