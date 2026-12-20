@@ -6,7 +6,9 @@ payload. A size of zero, unknown tag, unexpected direction, invalid field or
 trailing bytes in a fixed-size message is a protocol error. Integers below are
 unsigned and big-endian unless marked signed. A name is 1–64 ASCII bytes
 consisting of letters, digits, dot, underscore or hyphen. Sizes are two u16
-values, rows then columns, with limits of 500 rows and 1000 columns.
+values, rows then columns, in the range 1–500 rows and 1–1000 columns.
+See the [operational limits](architecture.md#operational-limits) for daemon
+capacity, retention and frame sizes.
 
 | Tag | Direction | Payload |
 | --- | --- | --- |
@@ -52,9 +54,12 @@ values, rows then columns, with limits of 500 rows and 1000 columns.
 | 40 | C → S | NewFrom: name_len u8, name, source PaneTarget |
 | 41 | S → C | AttachedPane: nonzero pane_id u32 |
 
+## Capability negotiation
+
 Hello and Welcome are required on every connection. The client must advertise
-bit 0, the ANSI display format. A client can additionally advertise:
-- bit 1 (`HISTORY`) for legacy plain scrollback retrieval (1–128 lines),
+bit 0, the ANSI display format. The following bits are optional.
+
+- bit 1 (`HISTORY`) for legacy plain scrollback retrieval (tags 16–17, 1–128 lines),
 - bit 2 (`SERVER_CONTROL`) for `Status` and `Shutdown`,
 - bit 3 (`MULTI_ATTACH`) for concurrent shared attachments to the same pane,
 - bit 4 (`MULTIPLEX`) for server-owned window and pane management (tags 21–30),
@@ -69,17 +74,11 @@ ignored. Error codes are 1 invalid request, 2 incompatible version or
 capability, 3 missing session, 4 existing session, 5 attached, 6 capacity,
 7 operating-system or internal failure. An Error ends the connection.
 
-After negotiation, New, List and Kill are single-request connections. Attach
-starts with an optional `AttachedPane` (bit 9), then a `Snapshot`. Its sequence
-is local to the attachment and starts at zero. Updates and replacement
-snapshots advance it by one. On a gap or disconnect, open a fresh connection
-and Attach for an independent snapshot.
-The client continues with Input, Resize or Detach. Detach receives Ok and ends
-the connection when it completes before the session exits. A shell exit may
-send Exit after any final display frames. A successful Kill acknowledges that
-the corresponding shell leader has been reaped and the session name released.
-A New operation already spawning a shell can complete after its requester
-disconnects.
+## Sessions and server control
+
+After negotiation, `New`, `List` and `Kill` use single-request connections.
+A `New` operation already spawning a shell can complete after its requester
+disconnects. `List` reports the PID of each session's active pane.
 
 `NewFrom` uses a single-request connection and requires bit 9. It creates a
 named session and returns `Ok` like `New`. The source identifies a pane on the
@@ -87,13 +86,63 @@ same daemon by ID or by the active pane of a named session. The daemon tries
 to start the new shell in the source shell's current working directory. It
 uses the default directory if the source is missing or the directory is
 unavailable. Working-directory lookup currently uses Linux procfs. On other
-platforms the daemon uses its default directory.
+platforms the daemon uses its default directory. Clients can use `New` with
+older daemons.
 
-On a successful `Attach` or `AttachPane` with bit 9 negotiated, the daemon
-sends `AttachedPane` immediately before the initial `Snapshot`. Its ID refers
-to the pane selected when the attachment opened, even if the session later
-selects a different pane. The snapshot sequence still starts at zero.
-Clients can use `New` with older daemons.
+Status and Shutdown use single-request connections and require bit 2
+(`SERVER_CONTROL`). Status returns the daemon PID, monotonic uptime in seconds,
+and current/maximum session and connection counts without affecting any session
+or attachment. Shutdown responds with Ok and initiates the same graceful daemon
+shutdown path as `SIGTERM`, joining connections, terminating and reaping all
+shell leaders, and removing the listening socket before exit.
+
+## Attachments and shared sizing
+
+`Attach` selects the named session's currently active pane. `AttachPane`
+selects a specific pane ID. Both stay on that pane even if a different
+pane becomes active. A successful attachment begins with the following
+frames in order.
+
+1. `AttachedPane` (tag 41) with the selected pane ID if and only if bit 9
+   (`WORKING_DIRECTORY`) was negotiated.
+2. `Snapshot` (tag 13) with sequence zero.
+
+Updates and replacement snapshots advance the attachment's sequence by one.
+On a gap or disconnect, negotiate a fresh connection and attach again.
+Attaching by name can now select a different shell.
+
+The client continues with `Input`, `Resize` or `Detach`. A successful `Detach`
+receives `Ok` and ends the connection. Neither detach nor connection loss
+terminates the shell. A shell exit may send `Exit` after any final display
+frames. Closing the last pane ends the session.
+
+Up to 8 clients may share a pane when every attachment negotiates bit 3
+(`MULTI_ATTACH`). The daemon takes the minimum row count and minimum column
+count independently across active attachments. It recomputes these dimensions on
+attach, resize, detach, disconnect and eviction of a client with a full display
+queue. When the dimensions change, the daemon resizes the PTY and terminal
+and sends each remaining client a replacement `Snapshot` at its next display
+sequence number. With no attachments the pane retains its last size until
+the next attach. Clients that do not advertise
+`MULTI_ATTACH` keep exclusive single-attachment semantics (`ErrorCode::Attached`).
+
+## Server windows and panes
+
+Multiplexing requests (tags 21, 23, 25–30) require bit 4 (`MULTIPLEX`). Each
+named session owns up to 16 windows and each window owns a binary split tree of
+up to 16 panes (capped globally at 64 panes per daemon). `SplitPane` and
+`NewWindow` each start a new shell in the same session, make its pane
+active and return `PaneCreated`. Their source directories are the target
+pane's and the active pane's, respectively, with the same fallback as
+`NewFrom`.
+
+`ClosePane` reaps the targeted pane leader and prunes empty windows or
+sessions. `Kill(name)` targets every pane across all windows of that session.
+The daemon waits for each targeted shell leader before acknowledging `Ok`.
+Processes outside the shell group and any confirmed foreground group can
+survive cleanup. See [ADR 0004](adr/0004-bounded-lifecycle.md).
+
+## Scrollback and search
 
 For `ScrollbackQuery`, `ScrollbackPageQuery` and `SearchQuery`, a session
 target resolves to the currently active pane at request time. A client reading
@@ -102,38 +151,11 @@ target. A closed pane returns `Missing`. Retrying by name could read another
 shell. Pane IDs are local to the running daemon. After reattaching, use the
 newly negotiated identity and discard outstanding replies from the old view.
 
-Legacy `History` uses a single-request connection, requires bit 1 (`HISTORY`)
-and accepts only a session name. It returns up to the requested number of
-rows above the live viewport, oldest first. History does not acquire an
-attachment, change the live viewport or transfer terminal input.
-
-Status and Shutdown also use single-request connections and require bit 2
-(`SERVER_CONTROL`). Status returns the daemon PID, monotonic uptime in seconds,
-and current/maximum session and connection counts without affecting any session
-or attachment. Shutdown responds with Ok and initiates the same graceful daemon
-shutdown path as `SIGTERM`, joining connections, terminating and reaping all
-shell leaders, and removing the listening socket before exit.
-
-When both the existing attachment(s) and an incoming `Attach` or `AttachPane`
-negotiate bit 3 (`MULTI_ATTACH`), up to 8 clients may attach to the same pane
-concurrently. The daemon takes the minimum row count and minimum column count
-independently across active attachments. It recomputes these dimensions on
-attach, resize, detach, disconnect and eviction of a client with a full display
-queue. When the dimensions change, the daemon resizes the PTY and terminal
-and sends each remaining client a replacement `Snapshot` at its next display
-sequence number. With no attachments the pane retains its last size until
-the next attach. Clients that do not advertise
-`MULTI_ATTACH` keep exclusive single-attachment semantics (`ErrorCode::Attached`).
-
-Multiplexing requests (tags 21, 23, 25–30) require bit 4 (`MULTIPLEX`). Each
-named session owns up to 16 windows and each window owns a binary split tree of
-up to 16 panes (capped globally at 64 panes per daemon). `SplitPane` and
-`NewWindow` spawn real PTY panes and return `PaneCreated`. Their source
-directories are the target pane's and the active pane's, respectively, with
-the same fallback as `NewFrom`. `ClosePane` reaps
-the targeted pane leader and prunes empty windows or sessions. `Kill(name)`
-terminates and reaps every pane across all windows of that session before
-acknowledging `Ok`.
+Legacy `History` (tag 16) uses a single-request connection, requires bit 1
+(`HISTORY`) and targets the active pane by session name only. It returns up
+to the requested number of rows above the live viewport, oldest first.
+History does not acquire an attachment, change the live viewport or
+transfer terminal input.
 
 Deep scrollback and search requests (tags 31 and 33) use single-request
 connections and require bit 5 (`SCROLLBACK`). `ScrollbackQuery` fetches up to
@@ -172,16 +194,19 @@ screen), a 0-based column, a width in terminal cells and a control-free excerpt.
 The range covers whole cells in the original row. For example, matching just
 the combining accent in `é` highlights the cell containing the `e`.
 
-`ScrollbackPageQuery` uses a single-request connection and requires bit 8. Line
-numbers are pane-local and start at zero. Each row appended to the primary
-screen's history advances the first live line by one, including when the oldest
-history row is evicted. The server clamps the requested position between the
-oldest retained line and the first live line, then includes up to the requested
-number of preceding rows. It returns up to `limit` consecutive rows, with
+`ScrollbackPageQuery` (tag 38) uses a single-request connection and requires
+bit 8 (`SCROLLBACK_PAGE`). Line numbers are pane-local and start at zero.
+Each row appended to the primary screen's history advances the first live
+line by one, including when the oldest history row is evicted. The server
+clamps the requested position between the oldest retained line and the first
+live line, then includes up to the requested number of preceding rows.
+It returns up to `limit` consecutive rows, with
 formatted history and live rows in a single snapshot.
 Oversized formatted rows can fall back to bounded plain text. The alternate
 screen returns an empty page with all three line numbers set to the first live
 line. Clients can fall back to `ScrollbackQuery` on older servers.
+
+## Terminal metadata and synchronized output
 
 Clients negotiating bit 6 (`TERMINAL_META`) during an attachment may receive
 out-of-band `TerminalMeta` frames (tag 35) after the initial `Snapshot` and
@@ -199,6 +224,8 @@ screen from the start of the redraw, and terminal metadata follows that
 screen. The daemon publishes the new screen on completion or at the 250 ms
 deadline, whichever comes first. A resize or shell exit also releases pending output.
 Clients receive the usual ANSI projection and metadata frames.
+
+## Capture and pane input
 
 Capture and SendPaneInput require `AGENT_IO` and use single-request connections.
 Capture returns `ScrollbackSlice` with plain rows from the active viewport,
@@ -221,7 +248,10 @@ mode determines cursor-key encoding. A text event contains 1–4084 UTF-8
 bytes and excludes control characters and Unicode line and paragraph
 separators. The actor adds bracketed paste markers when that mode is active.
 
-Requests are capped at 4097 bytes and responses at 4 MiB including the tag.
+## Frame limits and deadlines
+
+Requests are capped at 4097 bytes and responses at 4 MiB. Both limits
+include the tag and exclude the four-byte length prefix.
 The receiver checks the length and tag before allocating the body. The daemon
 gives Hello and the first request up to five seconds each. It allows idle
 attachments and applies a five-second completion deadline once it starts reading
@@ -236,7 +266,8 @@ OpenSSH and Tailscale SSH carry the same framed stream through the remote
 account's Unix socket. Reconnection performs a new Hello/Welcome and Attach
 or AttachPane exchange. Its initial Snapshot starts at sequence zero. The
 client discards pending input and previous projection sequence state when
-the transport drops. Attach preserves the daemon's existing PTY and screen.
+the transport drops. The snapshot shows the selected pane's current screen.
+Pane IDs can be reused after a daemon restart.
 
 Snapshot and Update contain complete ANSI projection operations. Valid
 sequences cover cursor position, cursor visibility and shape, erase display or
