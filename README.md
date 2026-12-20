@@ -15,9 +15,9 @@ terminal experience—built natively in Rust. No Electron, no tmux wrapper: just
 one fast workspace where a headless daemon owns every session, window, pane,
 and scrollback for local shells, remote OpenSSH hosts, and AI coding agents.
 
-![Teatime desktop running Antigravity CLI, OpenAI Codex, and a local shell in split panes](docs/assets/teatime-desktop.png)
+![Teatime desktop running Neovim, OpenAI Codex, and Antigravity CLI in split panes](docs/assets/teatime-desktop.png)
 
-*Antigravity CLI, OpenAI Codex, and a local shell side by side in a single persistent Teatime workspace.*
+*Neovim, OpenAI Codex, and Antigravity CLI side by side in a single persistent Teatime workspace.*
 
 - **Persistent by design:** Named sessions, windows, and split panes live in `teatimed` with their own PTYs and scrollback. Detach, close the window, or reconnect later right where you left off.
 - **Native desktop + headless CLI:** Native Wayland/X11 GUI with tabs, split panes, and a collapsible host sidebar, paired with a zero-graphics static musl binary for servers.
