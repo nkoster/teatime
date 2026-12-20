@@ -65,9 +65,65 @@ for limits on rollback.
 
 ## Publishing
 
-The [platform workflow](../.github/workflows/platforms.yml) builds and tests
-Linux on x86_64 and aarch64 and uploads the packages as CI artifacts. Pushing a
-new annotated `v<major>.<minor>.<patch>` tag publishes those packages to GitHub
-Releases after both builds pass. The release uses the tag annotation as its
-notes and includes unversioned tarball and checksum aliases for the installer.
-See the release preparation instructions in [AGENTS.md](../AGENTS.md).
+### Build a candidate
+
+Prepare the intended numeric version, changelog, website and notes as described
+in [AGENTS.md](../AGENTS.md). For a candidate, stop at the release commit.
+Keep any locally prepared tag private. In GitHub Actions, select
+[Platform validation](../.github/workflows/platforms.yml), choose **Run
+workflow** on the reviewed branch and check the full commit ID in the run.
+The workflow has read-only repository permissions. A tag push cannot publish
+a release.
+
+Only a manual run assembles a candidate. It requires the following checks on
+the same commit.
+
+- Linux x86_64 and aarch64 each pass [verify.sh](../.github/workflows/verify.sh)
+  with the locked workspace, default and headless configurations, packaging
+  and installer tests. Each runner checks Debian metadata, compares both
+  binaries with the tarball and checks the client and daemon versions.
+- [Fuzz smoke](../.github/workflows/fuzz-smoke.yml) passes for frames and terminal.
+- [Dependency audit](../.github/workflows/dependency-audit.yml) passes for
+  both the main and fuzz workspaces.
+
+Download the single `candidate-<commit>-<run ID>-<attempt>` artifact from that
+run and extract it into a fresh `candidate/` directory. Keep this bundle and
+the logs together before CI retention expires. Its `manifest.json` records the
+run, commit, release and protocol versions, check results and SHA-256 digests
+of both tarballs, their checksum files and both Debian packages.
+
+### Review and decide
+
+1. Compare `sha256sum candidate/manifest.json` with the run summary. Check
+   the commit, versions and results against the selected run and compare
+   `sha256sum candidate/teatime*` with the six hashes in the manifest.
+2. Test the downloaded packages on both target architectures. Record the
+   agreed support scope, manual test results, accepted limitations and
+   release notes alongside the run link and manifest digest.
+3. Record the maintainer's and reviewer's explicit approval of that commit,
+   version and manifest digest together. Without both approvals, stop here.
+   A changed commit, a rebuild or lost packages require a fresh review.
+
+### Publish the approved files
+
+After joint approval, the maintainer creates or verifies the annotated
+`v<major>.<minor>.<patch>` tag on the approved commit using the reviewed
+notes. Share that tag and verify that the remote tag object matches the
+local one. Set `TAG` to the tag name and `APPROVED_SHA256` to the manifest
+digest **from the decision record**. From the trusted checkout, stage the
+files into a new directory and create a draft in the intended repository.
+
+```sh
+python3 packaging/linux/candidate.py stage candidate dist "$TAG" "$APPROVED_SHA256" &&
+  gh release create "$TAG" --draft --verify-tag --title "Teatime $TAG" --notes-from-tag dist/*
+```
+
+Staging checks the local annotated tag, its commit, the approved manifest
+and the package hashes. It copies only the six versioned files and the four
+stable installer aliases. Each checksum alias retains the versioned filename.
+Inspect the draft, tag, notes and ten assets. The maintainer publishes the
+draft as the stable release after this final check. No rebuild is involved.
+
+Run `python3 -B packaging/linux/test_candidate.py` for the offline rehearsal
+with fixture packages and disposable Git repositories. See
+[ADR 0021](adr/0021-linux-release-candidates.md) for the trust boundary.
