@@ -36,5 +36,8 @@ one when the request leaves the version open.
 4. Commit the release files locally and create a new annotated tag at that
    commit with `git tag -a v<version> --cleanup=verbatim -F .stuff/release-notes.md`.
    Verify the tag target and that its annotation matches the notes file.
-   Report the commit, tag, notes, and package paths. The maintainer can then
-   push the branch and tag to trigger the release job.
+   Report the commit, tag, notes, and package paths. Keep the tag local.
+   The maintainer can run Platform validation on the branch to review that
+   exact commit. Preparing a candidate alone requires no tag. Follow the
+   [joint approval and publication procedure](docs/packaging.md#publishing)
+   before the maintainer shares the official tag or publishes any assets.
