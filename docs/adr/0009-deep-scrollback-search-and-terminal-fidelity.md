@@ -85,6 +85,13 @@ would make `Screen::clone()` inside `Terminal::advance` clone 10,000 rows
      row-run batching addresses the dominant GUI rendering bottleneck without
      complicating the TTY client path.
 
+## Clarification on scrollback accounting
+
+The 16 MiB ceiling in decision 1 applies to the sum of the stored row
+strings' byte lengths, including SGR formatting. Spare string capacity,
+container and row metadata, screen buffers and queues consume additional
+memory. See the [operational limits](../architecture.md#operational-limits).
+
 ## Follow-up on text placement
 
 The GUI anchors each glyph or cell cluster to its terminal column. Batching text
