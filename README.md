@@ -6,12 +6,23 @@
 [![Rust Edition 2024](https://img.shields.io/badge/Rust-edition%202024-orange?logo=rust)](Cargo.toml)
 [![Platform: Linux](https://img.shields.io/badge/platform-Linux%20%28x86__64%20%7C%20aarch64%29-lightgrey?logo=linux&logoColor=white)](.github/workflows/platforms.yml)
 
-**It's terminal o'clock!**
+**It's terminal o'clock. Your terminal, always on.**
 
-Teatime is a native Rust terminal emulator and multiplexer built around
-persistent sessions. The headless daemon manages named sessions, each with
-one or more windows and panes. Each server pane has its own shell,
-pseudoterminal (PTY), screen and scrollback.
+Close the window. Drop the connection. Your shells keep running. Inspired by
+[the story of Rex](https://www.youtube.com/watch?v=-lD7PGHfwZ0) (macOS-only),
+Teatime is an open-source Linux take on the same persistent, daemon-first
+terminal experience—built natively in Rust. No Electron, no tmux wrapper: just
+one fast workspace where a headless daemon owns every session, window, pane,
+and scrollback for local shells, remote OpenSSH hosts, and AI coding agents.
+
+![Teatime desktop running Antigravity CLI, OpenAI Codex, and a local shell in split panes](docs/assets/teatime-desktop.png)
+
+*Antigravity CLI, OpenAI Codex, and a local shell side by side in a single persistent Teatime workspace.*
+
+- **Persistent by design:** Named sessions, windows, and split panes live in `teatimed` with their own PTYs and scrollback. Detach, close the window, or reconnect later right where you left off.
+- **Native desktop + headless CLI:** Native Wayland/X11 GUI with tabs, split panes, and a collapsible host sidebar, paired with a zero-graphics static musl binary for servers.
+- **Built for agents & automation:** Machine-readable JSON CLI, bounded pane capture and input, and built-in skill installers for Codex, Claude Code, Copilot, Gemini CLI, Antigravity, Cursor, and OpenCode.
+- **Your setup, your rules:** Hot-reloaded Lua config (`init.lua`), themes, and dry-run migration from tmux, Ghostty, or Herd.
 
 **Pre-release.** Linux x86_64 and aarch64 are the CI and packaging targets.
 Local verification is on Linux x86_64. macOS and FreeBSD are unverified.
