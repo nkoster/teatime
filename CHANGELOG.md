@@ -5,6 +5,68 @@ All notable changes to Teatime are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.6] - 2026-12-20
+
+### Added
+
+- **Daemon version reporting**: `teatimed --version` now prints the release
+  and protocol versions so the Linux installer can verify both executables
+  before replacing them. The daemon reads the scrollback setting only when
+  started without an explicit scrollback limit.
+- **Release verification and candidate workflow**: Linux tarballs now ship
+  with `.sha256` checksum files. Platform validation runs manual release
+  candidate builds with dependency audits, fuzz smoke tests, offline
+  documentation checks, installer tests, and recorded package digests.
+
+### Fixed
+
+- **Pane-scoped history and search in the GUI**: History dialogs and search
+  now target the attached pane and track attachment generations, preventing
+  stale replies, cached rows, or highlights from carrying over across splits,
+  reconnects, or reused pane IDs.
+- **Shared PTY viewport sizing**: The daemon now recomputes shared row and
+  column minima after detach, disconnect, or slow-client eviction—including
+  when the command queue is full—and delivers replacement snapshots without
+  recursion or out-of-order frames.
+- **Scrollback pagination within frame limits**: Oversized styled scrollback
+  slices now return complete rows within the protocol frame limit. Both the
+  CLI and GUI follow short replies from the same target while rejecting
+  stalled or inconsistent ranges.
+- **Unicode terminal search**: Case-insensitive literal searches now match
+  Greek sigma forms consistently and map matches back to original cells,
+  including combining marks and wide glyphs, across both the live screen and
+  scrollback.
+- **Session termination race**: `Kill` now tracks each session by its first
+  window generation and waits for any concurrent unpublished pane or window
+  spawn to be terminated and reaped before acknowledging completion.
+- **Linux installer verification and rollback**: `www/install.sh` stays on
+  the latest stable release unless an explicit `--version` tag is provided,
+  verifies the tarball SHA-256 and both programs' release and protocol
+  versions before replacement, serializes updates, and attempts rollback on
+  replacement errors.
+- **Website downloads**: The landing page now defaults to the Linux tarball
+  command, aligns download hints and the `install.sh` preview with the
+  installer, highlights pre-release status and upgrade guidance, and aligns
+  session and cleanup guarantees with daemon behavior.
+
+### Security
+
+- **GUI font libraries**: Replaced unmaintained `ttf-parser` and `fontdb`
+  dependencies (`RUSTSEC-2026-0192`) with `fontique` and `read-fonts`,
+  reusing the renderer's font stack for system font discovery and validated
+  OpenType metadata inspection.
+
+### Documentation
+
+- Added ADRs 0017–0023 covering attachment-scoped reads, shared PTY sizing,
+  scrollback slice budgets, the Linux installer, release candidates, session
+  kill and pane publication coordination, and GUI font selection.
+- Expanded `README.md`, `docs/packaging.md`, `docs/protocol.md`,
+  `docs/architecture.md`, `docs/desktop.md`, `docs/remote.md`,
+  `docs/security.md`, and `docs/configuration.md` with operational limits,
+  platform coverage, upgrade and rollback procedures, SSH proxy setup, and
+  pre-release guidance.
+
 ## [0.1.5] - 2026-12-19
 
 ### Added
@@ -130,6 +192,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   multi-client attach with backpressure, and Linux release packaging (tarballs
   and `.deb`).
 
+[0.1.6]: https://github.com/nkoster/teatime/compare/v0.1.5...v0.1.6
 [0.1.5]: https://github.com/nkoster/teatime/compare/v0.1.4...v0.1.5
 [0.1.4]: https://github.com/nkoster/teatime/compare/v0.1.3...v0.1.4
 [0.1.3]: https://github.com/nkoster/teatime/compare/v0.1.2...v0.1.3
