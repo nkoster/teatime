@@ -802,17 +802,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "fontdb"
-version = "0.24.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2660c5e9157bf76d2db1294e4a9feba604ef610819a3b591088d0d8392a3290f"
-dependencies = [
- "log",
- "slotmap",
- "tinyvec",
-]
-
-[[package]]
 name = "fontique"
 version = "0.13.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2555,9 +2544,10 @@ name = "teatime"
 version = "0.1.5"
 dependencies = [
  "eframe",
- "fontdb",
+ "fontique",
  "image",
  "libc",
+ "read-fonts",
  "serde",
  "serde_json",
  "sha2",
@@ -2568,7 +2558,6 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
- "ttf-parser",
  "vt100",
  "x11rb",
 ]
@@ -2683,12 +2672,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "tinyvec"
-version = "1.13.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fd3ca314f692efd6c868f8408f53fe444634a845f96c028b97d35f6a1f79f0ee"
-
-[[package]]
 name = "tokio"
 version = "1.54.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2798,12 +2781,6 @@ dependencies = [
  "nom",
  "petgraph",
 ]
-
-[[package]]
-name = "ttf-parser"
-version = "0.25.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d2df906b07856748fa3f6e0ad0cbaa047052d4a7dd609e231c4f72cee8c36f31"
 
 [[package]]
 name = "type-map"

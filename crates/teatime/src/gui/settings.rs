@@ -2144,7 +2144,7 @@ mod tests {
                 let ctx = egui::Context::default();
                 chrome.apply(&ctx, super::super::theme::terminal_text_transfer(&theme));
                 let mut config = effective.clone();
-                let mut fonts = Some(SystemFonts::from_database(fontdb::Database::new()));
+                let mut fonts = Some(SystemFonts::default());
                 let mut settings = Settings::new(&config);
                 settings.page = page;
                 settings.theme_edit = Some(theme.clone());
@@ -2227,7 +2227,7 @@ mod tests {
         let mut config = effective.clone();
         let mut settings = Settings::new(&config);
         settings.page = Page::Typography;
-        let mut fonts = Some(SystemFonts::from_database(fontdb::Database::new()));
+        let mut fonts = Some(SystemFonts::default());
 
         let mut frame = |config: &mut Config, width, events| {
             let input = egui::RawInput {
@@ -2329,7 +2329,7 @@ mod tests {
         let mut config = effective.clone();
         let mut settings = Settings::new(&config);
         settings.page = Page::About;
-        let mut fonts = Some(SystemFonts::from_database(fontdb::Database::new()));
+        let mut fonts = Some(SystemFonts::default());
 
         for [width, height] in [WINDOW_SIZE, MIN_WINDOW_SIZE] {
             let input = egui::RawInput {

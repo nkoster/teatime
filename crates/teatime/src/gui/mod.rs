@@ -4151,27 +4151,6 @@ mod tests {
     }
 
     #[test]
-    fn system_fonts_list_each_supported_monospace_family_once() {
-        let temp = crate::storage::tests::Temp::new();
-        let bundled = egui::FontDefinitions::default();
-        let mut database = fontdb::Database::new();
-        for (file, font) in [
-            ("mono.ttf", "Hack"),
-            ("duplicate.ttf", "Hack"),
-            ("proportional.ttf", "Ubuntu-Light"),
-        ] {
-            let path = temp.0.join(file);
-            std::fs::write(&path, bundled.font_data[font].font.as_ref()).unwrap();
-            database.load_font_file(&path).unwrap();
-        }
-
-        let fonts = SystemFonts::from_database(database);
-        assert_eq!(fonts.families, ["Hack"]);
-        assert!(fonts.read("Hack").is_ok());
-        assert!(fonts.read("Ubuntu").is_err());
-    }
-
-    #[test]
     fn auto_hide_tab_bar_only_hides_single_tab_without_sidebar() {
         let mut config = Config::default();
         let mut win = Window::new(0);

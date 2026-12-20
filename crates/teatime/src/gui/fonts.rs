@@ -1,5 +1,5 @@
 use std::{
-    collections::BTreeSet,
+    collections::BTreeMap,
     fs::OpenOptions,
     io::{self, Read},
     os::unix::fs::OpenOptionsExt as _,
@@ -8,7 +8,11 @@ use std::{
 };
 
 use eframe::egui::{self, FontData, FontDefinitions, FontFamily, FontId};
-use fontdb::{Style, Weight};
+use fontique::{Blob, Collection, FontInfo, FontWeight, SourceId, SourceInfo, SourceKind};
+use read_fonts::{
+    FontRef, ReadError, TableProvider,
+    types::{NameId, Version16Dot16},
+};
 
 const MAX_FONT_FILE_BYTES: u64 = 16 * 1024 * 1024;
 const CANTARELL_REGULAR: &[u8] = include_bytes!("../../fonts/Cantarell-Regular.otf");
@@ -62,10 +66,10 @@ pub(super) fn variable_bold(regular: &FontData) -> Option<FontData> {
         .variation_axes()
         .into_iter()
         .find(|axis| axis.tag.to_be_bytes() == *b"wght")?;
-    let weight = f32::from(Weight::BOLD.0).min(axis.range.max);
+    let weight = FontWeight::BOLD.value().min(axis.range.max);
     if !axis.range.contains(axis.default)
         || weight <= axis.default
-        || weight < f32::from(Weight::SEMIBOLD.0)
+        || weight < FontWeight::SEMI_BOLD.value()
     {
         return None;
     }
@@ -74,101 +78,122 @@ pub(super) fn variable_bold(regular: &FontData) -> Option<FontData> {
     Some(bold)
 }
 
+#[derive(Default)]
 pub(super) struct SystemFonts {
-    database: fontdb::Database,
+    faces: BTreeMap<String, Vec<FontInfo>>,
     pub(super) families: Vec<String>,
 }
 
 impl SystemFonts {
     pub(super) fn load() -> Self {
-        let mut database = fontdb::Database::new();
-        database.load_system_fonts();
-        Self::from_database(database)
+        Self::from_collection(Collection::new(Default::default()))
     }
 
-    pub(super) fn from_database(mut database: fontdb::Database) -> Self {
-        let unsupported = database
-            .faces()
-            .filter(|face| {
-                let fontdb::Source::File(path) = &face.source else {
-                    return true;
-                };
-                !face.monospaced
-                    || !path.is_absolute()
-                    || !path
-                        .metadata()
-                        .is_ok_and(|meta| meta.is_file() && meta.len() <= MAX_FONT_FILE_BYTES)
-            })
-            .map(|face| face.id)
-            .collect::<Vec<_>>();
-        for id in unsupported {
-            database.remove_face(id);
+    fn from_collection(mut collection: Collection) -> Self {
+        let mut faces = BTreeMap::new();
+        let ids = collection.family_ids().collect::<Vec<_>>();
+        for id in ids {
+            let Some(family) = collection.family(id) else {
+                continue;
+            };
+            // Fontique matches style, width and weight, but doesn't expose fixed pitch.
+            let mut fonts = Vec::new();
+            for (index, font) in family.fonts().iter().enumerate() {
+                if read_face(font).is_err() {
+                    continue;
+                }
+                if index == family.default_font_index() {
+                    fonts.insert(0, font.clone());
+                } else {
+                    fonts.push(font.clone());
+                }
+            }
+            if !fonts.is_empty() {
+                faces.insert(family.name().to_owned(), fonts);
+            }
         }
-
-        let mut families = database
-            .faces()
-            .filter_map(|face| face.families.first())
-            .map(|(name, _)| name)
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .cloned()
-            .collect::<Vec<_>>();
+        let mut families = faces.keys().cloned().collect::<Vec<_>>();
         families.sort_by_cached_key(|family| family.to_lowercase());
-
-        Self { database, families }
+        Self { faces, families }
     }
 
-    pub(super) fn read(&self, family: &str) -> io::Result<egui::FontData> {
-        let id = self.database.query(&fontdb::Query {
-            families: &[fontdb::Family::Name(family)],
-            ..Default::default()
-        });
-        match id.and_then(|id| self.database.face_source(id)) {
-            Some((fontdb::Source::File(path), index)) => read_font(&path, index),
-            _ => Err(io::Error::other(format!(
-                "No supported font found for {family}."
-            ))),
-        }
+    pub(super) fn read(&self, family: &str) -> io::Result<FontData> {
+        let face = self
+            .faces
+            .get(family)
+            .and_then(|fonts| fonts.first())
+            .ok_or_else(|| io::Error::other(format!("No supported font found for {family}.")))?;
+        read_face(face)
     }
 
     pub(super) fn static_bold(&self, regular: &FontData) -> Option<FontData> {
-        use ttf_parser::name_id::{FAMILY, TYPOGRAPHIC_FAMILY};
-
-        let face = ttf_parser::Face::parse(regular.bytes(), regular.index).ok()?;
-        let style = if face.is_oblique() {
-            Style::Oblique
-        } else if face.is_italic() {
-            Style::Italic
-        } else {
-            Style::Normal
-        };
-        let names: Vec<_> = face
-            .names()
-            .into_iter()
-            .filter(|name| matches!(name.name_id, TYPOGRAPHIC_FAMILY | FAMILY))
-            .filter_map(|name| name.to_string())
-            .collect();
-        let width = face.width().to_number();
-        let weight = face.weight().to_number();
-        let candidate = self
-            .database
-            .faces()
-            .filter(|candidate| {
-                candidate.style == style
-                    && candidate.stretch.to_number() == width
-                    && candidate.weight >= Weight::SEMIBOLD
-                    && candidate.weight.0 > weight
-                    && candidate
-                        .families
-                        .iter()
-                        .any(|(name, _)| names.contains(name))
+        // A custom file need not be installed. Match its actual face, including its TTC index.
+        let source = SourceInfo::new(
+            SourceId::new(),
+            SourceKind::Memory(Blob::new(regular.font.clone())),
+        );
+        let face = FontInfo::from_source(source, regular.index)?;
+        let names = FontRef::from_index(regular.bytes(), regular.index)
+            .ok()?
+            .name()
+            .ok()?;
+        let distance = |font: &FontInfo| (font.weight().value() - FontWeight::BOLD.value()).abs();
+        let candidate = names
+            .name_record()
+            .iter()
+            .filter(|record| {
+                matches!(
+                    record.name_id(),
+                    NameId::TYPOGRAPHIC_FAMILY_NAME | NameId::FAMILY_NAME
+                )
             })
-            .min_by_key(|candidate| candidate.weight.0.abs_diff(Weight::BOLD.0))?;
-        let fontdb::Source::File(path) = &candidate.source else {
-            return None;
-        };
-        read_font(path, candidate.index).ok()
+            .filter_map(|record| record.string(names.string_data()).ok())
+            .filter_map(|name| self.faces.get(&name.to_string()))
+            .flatten()
+            .filter(|candidate| {
+                candidate.style() == face.style()
+                    && candidate.width() == face.width()
+                    && candidate.weight() >= FontWeight::SEMI_BOLD
+                    && candidate.weight() > face.weight()
+            })
+            .min_by(|a, b| distance(a).total_cmp(&distance(b)))?;
+        read_face(candidate).ok()
     }
+}
+
+fn read_face(face: &FontInfo) -> io::Result<FontData> {
+    let SourceKind::Path(path) = face.source().kind() else {
+        return Err(io::Error::other("font must be a regular file"));
+    };
+    read_font(path, face.index())
+}
+
+fn is_monospaced(bytes: &[u8], index: u32) -> Result<bool, ReadError> {
+    // FontRef validates only the directory. Read the tables needed for layout
+    // before handing the selected face to egui.
+    let face = FontRef::from_index(bytes, index)?;
+    for table in face.table_directory().table_records() {
+        if u64::from(table.offset()) + u64::from(table.length()) > bytes.len() as u64 {
+            return Err(ReadError::OutOfBounds);
+        }
+    }
+    let head = face.head()?;
+    let maxp = face.maxp()?;
+    if !(16..=16384).contains(&head.units_per_em())
+        || !matches!(head.index_to_loc_format(), 0 | 1)
+        || !matches!(
+            maxp.version(),
+            Version16Dot16::VERSION_0_5 | Version16Dot16::VERSION_1_0
+        )
+        || maxp.num_glyphs() == 0
+        || face.hmtx()?.h_metrics().is_empty()
+        || face.cmap()?.encoding_records().is_empty()
+    {
+        return Err(ReadError::MalformedData(
+            "invalid font metrics or character map",
+        ));
+    }
+    Ok(face.post()?.is_fixed_pitch() != 0)
 }
 
 pub(super) fn read_font(path: &Path, index: u32) -> io::Result<egui::FontData> {
@@ -179,17 +204,24 @@ pub(super) fn read_font(path: &Path, index: u32) -> io::Result<egui::FontData> {
         .read(true)
         .custom_flags(libc::O_NONBLOCK)
         .open(path)?;
-    if !file.metadata()?.is_file() {
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
         return Err(io::Error::other("font must be a regular file"));
     }
-    let mut bytes = Vec::new();
+    if metadata.len() > MAX_FONT_FILE_BYTES {
+        return Err(io::Error::other("font file exceeds 16 MiB"));
+    }
+    let mut bytes = Vec::with_capacity(metadata.len() as usize);
     file.take(MAX_FONT_FILE_BYTES + 1).read_to_end(&mut bytes)?;
     if bytes.len() as u64 > MAX_FONT_FILE_BYTES {
         return Err(io::Error::other("font file exceeds 16 MiB"));
     }
-    let font = ttf_parser::Face::parse(&bytes, index)
-        .map_err(|error| io::Error::other(error.to_string()))?;
-    if !font.is_monospaced() {
+    if !is_monospaced(&bytes, index).map_err(|error| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("invalid font face {index}: {error}"),
+        )
+    })? {
         return Err(io::Error::other("choose a monospaced font"));
     }
     Ok(egui::FontData::from_blob(Arc::new(bytes), index))
@@ -199,23 +231,167 @@ pub(super) fn read_font(path: &Path, index: u32) -> io::Result<egui::FontData> {
 mod tests {
     use super::*;
 
+    fn installed(dir: &Path) -> SystemFonts {
+        let mut collection = Collection::new(fontique::CollectionOptions {
+            system_fonts: false,
+            shared: false,
+        });
+        collection.load_fonts_from_paths([dir]);
+        SystemFonts::from_collection(collection)
+    }
+
+    // Pack bundled faces into a TTC v1. Table offsets are relative to the
+    // beginning of the collection, not the individual face directory.
+    fn collection(faces: &[&[u8]]) -> Vec<u8> {
+        let mut bytes = b"ttcf\x00\x01\x00\x00".to_vec();
+        bytes.extend((faces.len() as u32).to_be_bytes());
+        bytes.resize(12 + faces.len() * 4, 0);
+        for (i, face) in faces.iter().enumerate() {
+            bytes.resize(bytes.len().next_multiple_of(4), 0);
+            let base = bytes.len();
+            let slot = 12 + i * 4;
+            bytes[slot..slot + 4].copy_from_slice(&(base as u32).to_be_bytes());
+            bytes.extend_from_slice(face);
+            let count = u16::from_be_bytes([face[4], face[5]]) as usize;
+            let (records, _) = bytes[base + 12..].as_chunks_mut::<16>();
+            for record in &mut records[..count] {
+                let offset = u32::from_be_bytes(record[8..12].try_into().unwrap());
+                record[8..12].copy_from_slice(&(base as u32 + offset).to_be_bytes());
+            }
+        }
+        bytes
+    }
+
     #[test]
-    fn font_selection_uses_a_heavier_face_from_the_same_family() {
+    fn system_fonts_list_each_supported_monospace_family_once() {
+        let temp = crate::storage::tests::Temp::new();
+        let bundled = FontDefinitions::default();
+        for (file, font) in [
+            ("mono.ttf", "Hack"),
+            ("duplicate.ttf", "Hack"),
+            ("proportional.ttf", "Ubuntu-Light"),
+        ] {
+            std::fs::write(temp.0.join(file), bundled.font_data[font].bytes()).unwrap();
+        }
+
+        let fonts = installed(&temp.0);
+        assert_eq!(fonts.families, ["Hack"]);
+        assert_eq!(
+            fonts.read("Hack").unwrap().bytes(),
+            bundled.font_data["Hack"].bytes()
+        );
+        assert!(fonts.read("Ubuntu").is_err());
+    }
+
+    #[test]
+    fn collection_indices_select_regular_and_bold_faces() {
+        let temp = crate::storage::tests::Temp::new();
+        let bundled = FontDefinitions::default();
+        let path = temp.0.join("fonts.ttc");
+        let bytes = collection(&[
+            CANTARELL_REGULAR,
+            HACK_BOLD,
+            bundled.font_data["Hack"].bytes(),
+        ]);
+        std::fs::write(&path, &bytes).unwrap();
+
+        let fonts = installed(&temp.0);
+        assert_eq!(fonts.families, ["Hack"]);
+        let regular = fonts.read("Hack").unwrap();
+        assert_eq!(regular.index, 2);
+        assert_eq!(regular.bytes(), bytes);
+        let bold = fonts.static_bold(&regular).unwrap();
+        assert_eq!(bold.index, 1);
+        assert!(fonts.static_bold(&bold).is_none());
+        assert!(
+            read_font(&path, 0)
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("monospaced")
+        );
+        assert!(
+            read_font(&path, 3)
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("face 3")
+        );
+    }
+
+    #[test]
+    fn custom_font_uses_same_family_bold_or_leaves_synthesis_to_the_renderer() {
         let temp = crate::storage::tests::Temp::new();
         let regular = FontDefinitions::default().font_data["Hack"].clone();
         let regular_path = temp.0.join("regular.ttf");
         let bold_path = temp.0.join("bold.ttf");
         std::fs::write(&regular_path, regular.bytes()).unwrap();
-        std::fs::write(&bold_path, HACK_BOLD).unwrap();
-        let mut database = fontdb::Database::new();
-        database.load_font_file(&regular_path).unwrap();
+        let regular = read_font(&regular_path, 0).unwrap();
+        assert!(variable_bold(&regular).is_none());
+        // Change the UTF-16 family name while retaining the bold face's other attributes.
+        let mut unrelated = HACK_BOLD.to_vec();
+        for (i, name) in HACK_BOLD.windows(8).enumerate() {
+            if name == b"\0H\0a\0c\0k" {
+                unrelated[i + 1] = b'P';
+            }
+        }
+        std::fs::write(temp.0.join("other.ttf"), unrelated).unwrap();
+        let fonts = installed(&temp.0);
+        assert!(fonts.read("Pack").is_ok());
+        let bold = fonts.static_bold(&regular);
+        assert!(bold.is_none());
+        let fallback = definitions(Some((regular.clone(), bold)));
+        assert!(!fallback.families.contains_key(&bold_id(14.0).family));
+        assert_eq!(
+            fallback.families[&FontFamily::Monospace][0],
+            "user-terminal"
+        );
 
-        let regular_only = SystemFonts::from_database(database.clone());
-        assert!(regular_only.static_bold(&regular).is_none());
-        database.load_font_file(&bold_path).unwrap();
-        let fonts = SystemFonts::from_database(database);
-        let selected = fonts.static_bold(&regular).unwrap();
-        assert_eq!(selected.bytes(), HACK_BOLD);
-        assert_eq!(fonts.read("Hack").unwrap().bytes(), regular.bytes());
+        std::fs::write(&bold_path, HACK_BOLD).unwrap();
+        let fonts = installed(&temp.0);
+        assert_eq!(fonts.static_bold(&regular).unwrap().bytes(), HACK_BOLD);
+        // A missing file after discovery must also fall back safely.
+        std::fs::remove_file(bold_path).unwrap();
+        assert!(fonts.static_bold(&regular).is_none());
+    }
+
+    #[test]
+    fn rejects_proportional_and_damaged_fonts() {
+        let temp = crate::storage::tests::Temp::new();
+        let path = temp.0.join("test.otf");
+        std::fs::write(&path, CANTARELL_REGULAR).unwrap();
+        assert_eq!(
+            read_font(&path, 0).err().unwrap().to_string(),
+            "choose a monospaced font"
+        );
+        // Preserve the directory and fixed-pitch flag but break the metrics table.
+        let mut damaged = HACK_BOLD.to_vec();
+        let offset = damaged.windows(4).position(|tag| tag == b"hhea").unwrap();
+        damaged[offset..offset + 4].copy_from_slice(b"xxxx");
+        for bytes in [
+            b"broken".as_slice(),
+            &damaged,
+            &HACK_BOLD[..HACK_BOLD.len() - 1],
+        ] {
+            std::fs::write(&path, bytes).unwrap();
+            let error = read_font(&path, 0).err().unwrap();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+            assert!(error.to_string().contains("invalid font face"));
+        }
+    }
+
+    #[test]
+    fn font_size_limit_includes_exactly_sixteen_mib() {
+        let temp = crate::storage::tests::Temp::new();
+        let path = temp.0.join("large.ttf");
+        std::fs::write(&path, HACK_BOLD).unwrap();
+        let file = OpenOptions::new().write(true).open(&path).unwrap();
+        file.set_len(16 * 1024 * 1024).unwrap();
+        assert!(read_font(&path, 0).is_ok());
+        file.set_len(16 * 1024 * 1024 + 1).unwrap();
+        assert_eq!(
+            read_font(&path, 0).err().unwrap().to_string(),
+            "font file exceeds 16 MiB"
+        );
     }
 }

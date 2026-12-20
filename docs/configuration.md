@@ -19,7 +19,16 @@ Color scheme** to choose Light or Automatic. The terminal uses its own
 Open **Settings → Typography & Cursor** to choose an installed monospace
 family or the built-in font. The selection applies to open panes and saves to
 `config.json`. To load a font from an absolute path, expand **Custom font file**.
-Font settings in `init.lua` take precedence. For glyphs missing from the
+Font settings in `init.lua` take precedence.
+
+Choose a regular file of at most 16 MiB marked as monospaced. For a font
+collection, a custom path selects the first face. Use the installed family
+picker to select the preferred face by family. If the configured font
+cannot be loaded, the GUI reports the problem and uses the built-in font.
+For bold text, Teatime tries the weight axis, then a heavier face of the
+same family, style and width. It can synthesize bold when neither is available.
+
+For glyphs missing from the
 selected font and bundled fonts, Teatime loads installed system fonts on
 demand. The selected monospace font determines the terminal grid. If no font
 provides a Braille pattern, Teatime draws it within the cell.
