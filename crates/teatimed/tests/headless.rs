@@ -1272,6 +1272,98 @@ async fn multi_client_eviction_restores_shared_size_for_both_survivors() {
 }
 
 #[tokio::test]
+async fn kill_and_pane_creation_in_both_orders_with_two_attached_clients() {
+    let mut daemon = Daemon::start().await;
+    let name = "reusable".parse::<Name>().unwrap();
+    let other = "independent".parse::<Name>().unwrap();
+    let other_pid = daemon.create(&other).await;
+    let (mut display, mut peer) = Display::attach(&daemon, &other, Size::DEFAULT).await;
+    let mut pid = daemon.create(&name).await;
+    for window in [false, true] {
+        for kill_first in [false, true] {
+            let (_, left) =
+                Display::attach_shared(&daemon, &name, Size::DEFAULT, Size::DEFAULT).await;
+            let (_, right) =
+                Display::attach_shared(&daemon, &name, Size::DEFAULT, Size::DEFAULT).await;
+            let mut query = Peer::connect_with(&daemon.socket, ANSI_DISPLAY | MULTIPLEX).await;
+            query.send(Message::LayoutQuery(name.clone())).await;
+            let Message::Layout(layout) = query.receive().await else {
+                panic!("expected Layout")
+            };
+            let LayoutNode::Leaf {
+                pane_id,
+                attachments: 2,
+                ..
+            } = layout.windows[0].root
+            else {
+                panic!("expected two attached clients");
+            };
+            let mut creator = Peer::connect_with(&daemon.socket, ANSI_DISPLAY | MULTIPLEX).await;
+            let request = if window {
+                Message::NewWindow {
+                    session: name.clone(),
+                    title: "logs".into(),
+                }
+            } else {
+                Message::SplitPane {
+                    session: name.clone(),
+                    pane_id,
+                    axis: SplitAxis::Horizontal,
+                }
+            };
+            if kill_first {
+                assert_eq!(
+                    daemon.request(Message::Kill(name.clone())).await,
+                    Message::Ok
+                );
+                assert_reaped(pid);
+                creator.send(request).await;
+                assert_error(creator.receive().await, ErrorCode::Missing);
+            } else {
+                creator.send(request).await;
+                let Message::PaneCreated { pid: child, .. } = creator.receive().await else {
+                    panic!("expected PaneCreated");
+                };
+                assert_eq!(
+                    daemon.request(Message::Kill(name.clone())).await,
+                    Message::Ok
+                );
+                assert_reaped(pid);
+                assert_reaped(child);
+            }
+            pid = daemon.create(&name).await;
+            for mut client in [left, right] {
+                loop {
+                    match client.receive().await {
+                        Message::Snapshot { .. } | Message::Update { .. } => {}
+                        Message::Exit(137) => break,
+                        message => panic!("expected exit, got {message:?}"),
+                    }
+                }
+            }
+            let mut stale = Peer::connect_with(&daemon.socket, ANSI_DISPLAY | MULTIPLEX).await;
+            stale
+                .send(Message::ClosePane {
+                    session: name.clone(),
+                    pane_id,
+                })
+                .await;
+            assert_error(stale.receive().await, ErrorCode::Missing);
+            assert_eq!(daemon.list().await.len(), 2);
+            signal(pid, 0).unwrap();
+            peer.input(format!("echo round-{pid}-$$\r").as_bytes())
+                .await;
+            display
+                .until(&mut peer, &format!("round-{pid}-{other_pid}"))
+                .await;
+        }
+    }
+    daemon.shutdown().await;
+    assert_reaped(pid);
+    assert_reaped(other_pid);
+}
+
+#[tokio::test]
 async fn server_owned_multiplexing_windows_panes_split_close_and_kill_reap() {
     let daemon = Daemon::start().await;
     let name = "mux".parse::<Name>().unwrap();

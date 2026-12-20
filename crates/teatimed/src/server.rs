@@ -57,8 +57,28 @@ struct PaneEntry {
     attachments: Arc<AtomicU16>,
 }
 
+struct SessionEntry {
+    layout: ServerSession,
+    // Window IDs never repeat, even if the first window has since closed.
+    generation: u32,
+    closing: bool,
+    // The spawn lock admits at most one addition at a time.
+    pending: Option<watch::Receiver<Option<bool>>>,
+}
+
+impl SessionEntry {
+    fn new(window_id: u32, pane_id: u32) -> Self {
+        Self {
+            layout: ServerSession::new(window_id, pane_id),
+            generation: window_id,
+            closing: false,
+            pending: None,
+        }
+    }
+}
+
 struct Sessions {
-    sessions: BTreeMap<Name, ServerSession>,
+    sessions: BTreeMap<Name, SessionEntry>,
     panes: BTreeMap<u32, PaneEntry>,
     tasks: JoinSet<io::Result<ExitStatus>>,
     next_window_id: u32,
@@ -94,9 +114,28 @@ impl Sessions {
         Ok(id)
     }
 
+    fn open_session(&mut self, name: &Name) -> Result<&mut SessionEntry, Fault> {
+        self.sessions
+            .get_mut(name)
+            .filter(|s| !s.closing)
+            .ok_or_else(Fault::gone)
+    }
+
+    fn open_generation(
+        &mut self,
+        name: &Name,
+        generation: u32,
+    ) -> Result<&mut SessionEntry, Fault> {
+        let session = self.open_session(name)?;
+        if session.generation != generation {
+            return Err(Fault::gone());
+        }
+        Ok(session)
+    }
+
     fn active_pane(&self, name: &Name) -> Result<PaneEntry, Fault> {
         let session = self.sessions.get(name).ok_or_else(Fault::gone)?;
-        let pane_id = session.active_pane_id().ok_or_else(Fault::gone)?;
+        let pane_id = session.layout.active_pane_id().ok_or_else(Fault::gone)?;
         self.panes.get(&pane_id).cloned().ok_or_else(Fault::gone)
     }
 
@@ -114,6 +153,7 @@ impl Sessions {
     fn session_layout(&self, name: &Name) -> Result<SessionLayout, Fault> {
         let session = self.sessions.get(name).ok_or_else(Fault::gone)?;
         let meta: BTreeMap<u32, (u32, u16)> = session
+            .layout
             .all_pane_ids()
             .into_iter()
             .filter_map(|id| {
@@ -122,7 +162,7 @@ impl Sessions {
                     .map(|p| (id, (p.pid, p.attachments.load(Ordering::Relaxed))))
             })
             .collect();
-        Ok(session.to_protocol(name.clone(), &meta))
+        Ok(session.layout.to_protocol(name.clone(), &meta))
     }
 }
 
@@ -139,7 +179,15 @@ impl Default for ServerConfig {
     }
 }
 
+#[cfg(test)]
+struct SpawnPause {
+    started: oneshot::Sender<libc::pid_t>,
+    resume: oneshot::Receiver<()>,
+}
+
 struct Registry {
+    #[cfg(test)]
+    pause: Mutex<Option<SpawnPause>>,
     state: Mutex<Sessions>,
     spawn: tokio::sync::Mutex<()>,
     spawned: Notify,
@@ -152,6 +200,8 @@ struct Registry {
 impl Registry {
     fn new(stop: watch::Sender<bool>, scrollback_lines: usize) -> Self {
         Self {
+            #[cfg(test)]
+            pause: Mutex::default(),
             state: Mutex::default(),
             spawn: tokio::sync::Mutex::new(()),
             spawned: Notify::new(),
@@ -202,7 +252,7 @@ impl Registry {
             let empty = state
                 .sessions
                 .get_mut(&entry.session)
-                .is_some_and(|session| session.remove_pane(pane_id));
+                .is_some_and(|session| session.layout.remove_pane(pane_id));
             if empty {
                 state.sessions.remove(&entry.session);
             }
@@ -323,7 +373,7 @@ async fn spawn_pty<'a>(
     registry: &'a Registry,
     shutdown: &mut watch::Receiver<bool>,
     session_name: &Name,
-    precheck: impl FnOnce(&Sessions) -> Result<Option<PaneEntry>, Fault>,
+    precheck: impl FnOnce(&mut Sessions) -> Result<Option<PaneEntry>, Fault>,
 ) -> Result<(tokio::sync::MutexGuard<'a, ()>, Pty), Fault> {
     let spawn_guard = tokio::select! {
         biased;
@@ -336,11 +386,11 @@ async fn spawn_pty<'a>(
         return Err(Fault::new(ErrorCode::System, "daemon is shutting down"));
     }
     let source = {
-        let state = registry.lock();
+        let mut state = registry.lock();
         if state.panes.len() >= MAX_PANES {
             return Err(Fault::new(ErrorCode::Capacity, "pane limit reached"));
         }
-        precheck(&state)?
+        precheck(&mut state)?
     };
     let directory = match source {
         Some(entry) => tokio::select! {
@@ -362,6 +412,14 @@ async fn spawn_pty<'a>(
             return Err(Fault::new(ErrorCode::System, "PTY spawn task failed"));
         }
     };
+    #[cfg(test)]
+    {
+        let pause = registry.pause.lock().unwrap().take();
+        if let Some(pause) = pause {
+            pause.started.send(pty.pid).unwrap();
+            pause.resume.await.unwrap();
+        }
+    }
     Ok((spawn_guard, pty))
 }
 
@@ -377,11 +435,11 @@ async fn working_directory(entry: PaneEntry) -> Option<File> {
 fn publish_pane(
     state: &mut Sessions,
     session_name: &Name,
+    pane_id: u32,
     pty: Pty,
     shutdown: watch::Receiver<bool>,
     scrollback_lines: usize,
-) -> Result<(u32, u32), Fault> {
-    let pane_id = state.alloc_pane_id()?;
+) -> u32 {
     let pid = pty.pid as u32;
     let (commands, inbox) = mpsc::channel(COMMAND_QUEUE);
     let (finished, _) = watch::channel(None);
@@ -411,7 +469,7 @@ fn publish_pane(
             attachments,
         },
     );
-    Ok((pane_id, pid))
+    pid
 }
 
 async fn create(
@@ -434,11 +492,18 @@ async fn create(
     let (window_id, pane_id, pid) = {
         let mut state = registry.lock();
         let window_id = state.alloc_window_id()?;
-        let (pane_id, pid) =
-            publish_pane(&mut state, &name, pty, shutdown, registry.scrollback_lines)?;
+        let pane_id = state.alloc_pane_id()?;
+        let pid = publish_pane(
+            &mut state,
+            &name,
+            pane_id,
+            pty,
+            shutdown,
+            registry.scrollback_lines,
+        );
         state
             .sessions
-            .insert(name.clone(), ServerSession::new(window_id, pane_id));
+            .insert(name.clone(), SessionEntry::new(window_id, pane_id));
         (window_id, pane_id, pid)
     };
     registry.spawned.notify_one();
@@ -446,120 +511,113 @@ async fn create(
     Ok(())
 }
 
-async fn split_pane(
-    session_name: Name,
-    target_pane_id: u32,
-    axis: SplitAxis,
-    registry: Shared,
-    mut shutdown: watch::Receiver<bool>,
-) -> Result<(u32, u32, u32), Fault> {
-    let (_spawn_guard, pty) = spawn_pty(&registry, &mut shutdown, &session_name, |state| {
-        let session = state.sessions.get(&session_name).ok_or_else(Fault::gone)?;
-        session.can_split(target_pane_id)?;
-        Ok(state.panes.get(&target_pane_id).cloned())
-    })
-    .await?;
-
-    let published = {
-        let mut state = registry.lock();
-        let can_still = state
-            .sessions
-            .get(&session_name)
-            .ok_or_else(Fault::gone)
-            .and_then(|s| s.can_split(target_pane_id));
-        match can_still {
-            Ok(_) => {
-                let (pane_id, pid) = publish_pane(
-                    &mut state,
-                    &session_name,
-                    pty,
-                    shutdown,
-                    registry.scrollback_lines,
-                )?;
-                let window_id = state
-                    .sessions
-                    .get_mut(&session_name)
-                    .ok_or_else(Fault::gone)?
-                    .apply_split(target_pane_id, pane_id, axis)?;
-                Ok((window_id, pane_id, pid))
-            }
-            Err(fault) => Err((fault, pty)),
-        }
-    };
-    let (window_id, pane_id, pid) = match published {
-        Ok(ids) => ids,
-        Err((fault, mut pty)) => {
-            let _ = pty.terminate().await;
-            return Err(fault);
-        }
-    };
-    registry.spawned.notify_one();
-    tracing::info!(
-        session = %session_name,
-        window = window_id,
-        pane = pane_id,
-        pid,
-        "pane split created"
-    );
-    Ok((window_id, pane_id, pid))
+enum Addition {
+    Split { target: u32, axis: SplitAxis },
+    Window { title: String },
 }
 
-async fn new_window(
-    session_name: Name,
-    title: String,
+impl Sessions {
+    fn apply_addition(
+        &mut self,
+        name: &Name,
+        generation: u32,
+        addition: Addition,
+    ) -> Result<(u32, u32), Fault> {
+        let pane_id = self.alloc_pane_id()?;
+        let (session, window_id) = match addition {
+            Addition::Split { target, axis } => {
+                let session = self.open_generation(name, generation)?;
+                let window_id = session.layout.apply_split(target, pane_id, axis)?;
+                (session, window_id)
+            }
+            Addition::Window { title } => {
+                let window_id = self.alloc_window_id()?;
+                let session = self.open_generation(name, generation)?;
+                session.layout.add_window(window_id, title, pane_id)?;
+                (session, window_id)
+            }
+        };
+        // Kill will now wait on the published pane's own completion.
+        session.pending = None;
+        Ok((window_id, pane_id))
+    }
+}
+
+async fn add_pane(
+    name: Name,
+    addition: Addition,
     registry: Shared,
     mut shutdown: watch::Receiver<bool>,
-) -> Result<(u32, u32, u32), Fault> {
-    let (_spawn_guard, pty) = spawn_pty(&registry, &mut shutdown, &session_name, |state| {
-        let session = state.sessions.get(&session_name).ok_or_else(Fault::gone)?;
-        session.can_add_window()?;
-        Ok(state.active_pane(&session_name).ok())
-    })
-    .await?;
-
-    let published = {
-        let mut state = registry.lock();
-        let can_still = state
-            .sessions
-            .get(&session_name)
-            .ok_or_else(Fault::gone)
-            .and_then(|s| s.can_add_window());
-        match can_still {
-            Ok(()) => {
-                let window_id = state.alloc_window_id()?;
-                let (pane_id, pid) = publish_pane(
-                    &mut state,
-                    &session_name,
-                    pty,
-                    shutdown,
-                    registry.scrollback_lines,
-                )?;
-                state
-                    .sessions
-                    .get_mut(&session_name)
-                    .ok_or_else(Fault::gone)?
-                    .add_window(window_id, title, pane_id)?;
-                Ok((window_id, pane_id, pid))
-            }
-            Err(fault) => Err((fault, pty)),
-        }
+) -> Result<Message, Fault> {
+    let event = match addition {
+        Addition::Split { .. } => "pane split created",
+        Addition::Window { .. } => "window created",
     };
-    let (window_id, pane_id, pid) = match published {
-        Ok(ids) => ids,
-        Err((fault, mut pty)) => {
-            let _ = pty.terminate().await;
+    // Bind even a name-only NewWindow before queueing for the spawn lock.
+    let generation = registry.lock().open_session(&name)?.generation;
+    let (finished, pending) = watch::channel(None);
+    let spawned = spawn_pty(&registry, &mut shutdown, &name, |state| {
+        let session = state.open_generation(&name, generation)?;
+        let source = match &addition {
+            Addition::Split { target, .. } => {
+                session.layout.can_split(*target)?;
+                *target
+            }
+            Addition::Window { .. } => {
+                session.layout.can_add_window()?;
+                session.layout.active_pane_id().ok_or_else(Fault::gone)?
+            }
+        };
+        session.pending = Some(pending);
+        Ok(state.panes.get(&source).cloned())
+    })
+    .await;
+    let (_spawn_guard, mut pty) = match spawned {
+        Ok(pair) => pair,
+        Err(fault) => {
+            // No child to reap.
+            finished.send_replace(Some(true));
             return Err(fault);
         }
     };
-    registry.spawned.notify_one();
-    tracing::info!(
-        session = %session_name,
-        window = window_id,
-        pane = pane_id,
-        pid,
-        "window created"
-    );
-    Ok((window_id, pane_id, pid))
+
+    let fault = {
+        let mut state = registry.lock();
+        // Mutate the layout and install the pane task in one critical section.
+        // On any failure we still own the PTY and must wait for its leader.
+        match state.apply_addition(&name, generation, addition) {
+            Ok((window_id, pane_id)) => {
+                let pid = publish_pane(
+                    &mut state,
+                    &name,
+                    pane_id,
+                    pty,
+                    shutdown,
+                    registry.scrollback_lines,
+                );
+                drop(state);
+                registry.spawned.notify_one();
+                tracing::info!(session = %name, window = window_id, pane = pane_id, pid, "{event}");
+                return Ok(Message::PaneCreated {
+                    window_id,
+                    pane_id,
+                    pid,
+                });
+            }
+            Err(fault) => fault,
+        }
+    };
+    let cleanup = pty.terminate().await;
+    drop(pty);
+    finished.send_replace(Some(cleanup.is_ok()));
+    if let Err(error) = cleanup {
+        tracing::error!(session = %name, %error, "unpublished shell cleanup failed");
+        return Err(Fault::new(
+            ErrorCode::System,
+            "could not confirm shell reaping",
+        ));
+    }
+    Err(fault)
 }
 
 fn lookup_session_pane(registry: &Registry, name: &Name) -> Result<PaneEntry, Fault> {
@@ -582,23 +640,29 @@ async fn send_command(entry: &PaneEntry, command: Command) -> Result<(), Fault> 
 }
 
 async fn kill_session(registry: &Registry, name: &Name) -> Result<(), Fault> {
-    let entries: Vec<PaneEntry> = {
-        let state = registry.lock();
-        let session = state.sessions.get(name).ok_or_else(Fault::gone)?;
-        session
+    let (entries, pending) = {
+        let mut state = registry.lock();
+        let session = state.open_session(name)?;
+        // Seal the layout before sampling it. No later publication can escape
+        // this set, even if a pane task has stopped but has yet to be reaped.
+        session.closing = true;
+        let pending = session.pending.take();
+        let entries = session
+            .layout
             .all_pane_ids()
             .into_iter()
-            .filter_map(|id| state.panes.get(&id).cloned())
-            .collect()
+            .map(|id| state.panes.get(&id).cloned().ok_or_else(Fault::gone))
+            .collect::<Result<Vec<_>, _>>()?;
+        (entries, pending)
     };
-    if entries.is_empty() {
-        return Err(Fault::gone());
-    }
-    let mut waiters: Vec<_> = entries.iter().map(|e| e.finished.subscribe()).collect();
     for entry in &entries {
         entry.stop.send_replace(());
     }
-    for waiter in &mut waiters {
+    for mut waiter in entries
+        .iter()
+        .map(|e| e.finished.subscribe())
+        .chain(pending)
+    {
         match timeout(IO_TIMEOUT, waiter.wait_for(Option::is_some)).await {
             Ok(Ok(result)) if *result == Some(true) => {}
             _ => {
@@ -616,7 +680,7 @@ async fn close_pane(registry: &Registry, name: &Name, pane_id: u32) -> Result<()
     let entry = {
         let state = registry.lock();
         let session = state.sessions.get(name).ok_or_else(Fault::gone)?;
-        if !session.contains_pane(pane_id) {
+        if !session.layout.contains_pane(pane_id) {
             return Err(Fault::new(
                 ErrorCode::Missing,
                 "pane does not exist in session",
@@ -716,7 +780,7 @@ async fn connection(
                     .sessions
                     .iter()
                     .filter_map(|(name, session)| {
-                        let pane_id = session.active_pane_id()?;
+                        let pane_id = session.layout.active_pane_id()?;
                         let pid = state.panes.get(&pane_id)?.pid;
                         Some(SessionInfo {
                             name: name.clone(),
@@ -807,21 +871,20 @@ async fn connection(
             session,
             pane_id,
             axis,
-        } if multiplex => split_pane(session, pane_id, axis, registry, shutdown)
+        } if multiplex => {
+            add_pane(
+                session,
+                Addition::Split {
+                    target: pane_id,
+                    axis,
+                },
+                registry,
+                shutdown,
+            )
             .await
-            .map(|(window_id, pane_id, pid)| Message::PaneCreated {
-                window_id,
-                pane_id,
-                pid,
-            }),
+        }
         Message::NewWindow { session, title } if multiplex => {
-            new_window(session, title, registry, shutdown)
-                .await
-                .map(|(window_id, pane_id, pid)| Message::PaneCreated {
-                    window_id,
-                    pane_id,
-                    pid,
-                })
+            add_pane(session, Addition::Window { title }, registry, shutdown).await
         }
         Message::ClosePane { session, pane_id } if multiplex => tokio::select! {
             biased;
@@ -832,41 +895,29 @@ async fn connection(
             session,
             window_id,
             pane_id,
-        } if multiplex => {
-            let mut state = registry.lock();
-            state
-                .sessions
-                .get_mut(&session)
-                .ok_or_else(Fault::gone)
-                .and_then(|s| s.select_pane(window_id, pane_id))
-                .map(|()| Message::Ok)
-        }
+        } if multiplex => registry
+            .lock()
+            .open_session(&session)
+            .and_then(|s| s.layout.select_pane(window_id, pane_id))
+            .map(|()| Message::Ok),
         Message::RenameWindow {
             session,
             window_id,
             title,
-        } if multiplex => {
-            let mut state = registry.lock();
-            state
-                .sessions
-                .get_mut(&session)
-                .ok_or_else(Fault::gone)
-                .and_then(|s| s.rename_window(window_id, title))
-                .map(|()| Message::Ok)
-        }
+        } if multiplex => registry
+            .lock()
+            .open_session(&session)
+            .and_then(|s| s.layout.rename_window(window_id, title))
+            .map(|()| Message::Ok),
         Message::ResizeSplit {
             session,
             pane_id,
             share_milli,
-        } if multiplex => {
-            let mut state = registry.lock();
-            state
-                .sessions
-                .get_mut(&session)
-                .ok_or_else(Fault::gone)
-                .and_then(|s| s.resize_split(pane_id, share_milli))
-                .map(|()| Message::Ok)
-        }
+        } if multiplex => registry
+            .lock()
+            .open_session(&session)
+            .and_then(|s| s.layout.resize_split(pane_id, share_milli))
+            .map(|()| Message::Ok),
         Message::Attach { name, size } => match lookup_session_pane(&registry, &name) {
             Ok(entry) => {
                 return tokio::select! {
@@ -1113,6 +1164,149 @@ async fn attach(
 mod tests {
     use super::*;
 
+    fn assert_reaped(pid: libc::pid_t) {
+        // SAFETY: Signal 0 checks the positive PID of our own PTY child.
+        assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
+        assert_eq!(io::Error::last_os_error().raw_os_error(), Some(libc::ESRCH));
+    }
+
+    async fn assert_pending(future: impl Future) {
+        tokio::select! {
+            biased;
+            _ = future => panic!("operation completed prematurely"),
+            () = std::future::ready(()) => {}
+        }
+    }
+
+    async fn kill_during_spawn(window: bool, reap_first: bool) {
+        let (stop, shutdown) = watch::channel(false);
+        let registry = Arc::new(Registry::new(stop, 0));
+        let name = "overlap".parse::<Name>().unwrap();
+        create(name.clone(), None, registry.clone(), shutdown.clone())
+            .await
+            .unwrap();
+        let original = registry.lock().active_pane(&name).unwrap();
+        let other = "unrelated".parse::<Name>().unwrap();
+        create(other.clone(), None, registry.clone(), shutdown.clone())
+            .await
+            .unwrap();
+        let (started, pid) = oneshot::channel();
+        let (resume, paused) = oneshot::channel();
+        *registry.pause.lock().unwrap() = Some(SpawnPause {
+            started,
+            resume: paused,
+        });
+        let mut addition = std::pin::pin!(async {
+            let addition = if window {
+                Addition::Window {
+                    title: "logs".into(),
+                }
+            } else {
+                Addition::Split {
+                    target: original.pane_id,
+                    axis: SplitAxis::Horizontal,
+                }
+            };
+            add_pane(name.clone(), addition, registry.clone(), shutdown).await
+        });
+        let pid = tokio::select! {
+            pid = pid => pid.unwrap(),
+            result = &mut addition => panic!("expected paused spawn, got {result:?}"),
+        };
+        let mut kill = std::pin::pin!(kill_session(&registry, &name));
+        assert_pending(&mut kill).await;
+        if reap_first {
+            // Even removing the last visible pane cannot complete Kill yet.
+            assert_eq!(registry.reap().await, Some(true));
+            assert_pending(&mut kill).await;
+        }
+        // The global spawn lock is still held by the paused addition.
+        assert!(history(&registry, &other, 1).await.is_ok());
+        resume.send(()).unwrap();
+        let result = addition.await;
+        if !reap_first {
+            // Force publication to race with an original pane still registered.
+            assert_eq!(registry.reap().await, Some(true));
+        }
+        kill.await.unwrap();
+        assert_reaped(original.pid as libc::pid_t);
+        assert_reaped(pid);
+        assert_eq!(result.unwrap_err().code, ErrorCode::Missing);
+        assert_eq!(registry.status().session_count, 1);
+        let (killed, reaped) = tokio::join!(kill_session(&registry, &other), registry.reap());
+        killed.unwrap();
+        assert_eq!(reaped, Some(true));
+        assert_eq!(registry.status().session_count, 0);
+        assert!(registry.lock().panes.is_empty());
+    }
+
+    #[tokio::test]
+    async fn kill_during_split_or_new_window_reaps_unpublished_shell() {
+        for window in [false, true] {
+            for reap_first in [false, true] {
+                timeout(IO_TIMEOUT, kill_during_spawn(window, reap_first))
+                    .await
+                    .unwrap();
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn delayed_new_window_and_kill_cannot_follow_a_reused_name() {
+        let (stop, shutdown) = watch::channel(false);
+        let registry = Arc::new(Registry::new(stop, 0));
+        let name = "reused".parse::<Name>().unwrap();
+        create(name.clone(), None, registry.clone(), shutdown.clone())
+            .await
+            .unwrap();
+        let old = registry.lock().active_pane(&name).unwrap();
+
+        // Queue New first, then NewWindow, while the old session still exists.
+        let guard = registry.spawn.lock().await;
+        let mut replacement = std::pin::pin!(create(
+            name.clone(),
+            None,
+            registry.clone(),
+            shutdown.clone()
+        ));
+        let mut window = std::pin::pin!(add_pane(
+            name.clone(),
+            Addition::Window {
+                title: "late".into()
+            },
+            registry.clone(),
+            shutdown
+        ));
+        assert_pending(&mut replacement).await;
+        assert_pending(&mut window).await;
+        let mut kill = std::pin::pin!(kill_session(&registry, &name));
+        assert_pending(&mut kill).await;
+        assert_eq!(
+            timeout(IO_TIMEOUT, registry.reap()).await.unwrap(),
+            Some(true)
+        );
+        assert_reaped(old.pid as libc::pid_t);
+        drop(guard);
+
+        replacement.await.unwrap();
+        let fresh = registry.lock().active_pane(&name).unwrap();
+        assert_ne!(fresh.pane_id, old.pane_id);
+        assert_eq!(window.await.unwrap_err().code, ErrorCode::Missing);
+        kill.await.unwrap();
+        assert_eq!(
+            registry.lock().session_layout(&name).unwrap().windows.len(),
+            1
+        );
+        assert_eq!(registry.lock().active_pane(&name).unwrap().pid, fresh.pid);
+        assert!(history(&registry, &name, 1).await.is_ok());
+        fresh.stop.send_replace(());
+        assert_eq!(
+            timeout(IO_TIMEOUT, registry.reap()).await.unwrap(),
+            Some(true)
+        );
+        assert_reaped(fresh.pid as libc::pid_t);
+    }
+
     #[tokio::test]
     async fn session_task_failure_releases_registry_entry_and_notifies_waiters() {
         let (stop, _) = watch::channel(false);
@@ -1144,7 +1338,7 @@ mod tests {
             );
             state
                 .sessions
-                .insert(name.clone(), ServerSession::new(window_id, pane_id));
+                .insert(name.clone(), SessionEntry::new(window_id, pane_id));
         }
         assert_eq!(registry.reap().await, Some(false));
         assert_eq!(

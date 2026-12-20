@@ -138,7 +138,17 @@ pane's and the active pane's, respectively, with the same fallback as
 
 `ClosePane` reaps the targeted pane leader and prunes empty windows or
 sessions. `Kill(name)` targets every pane across all windows of that session.
-The daemon waits for each targeted shell leader before acknowledging `Ok`.
+A concurrent `SplitPane` or `NewWindow` either publishes before the session
+starts closing and is included in the kill, or loses that race and receives
+`Missing`. Before acknowledging `Ok`, the daemon waits for every targeted
+shell leader, including any started for an addition it could no longer
+publish. Failed or unconfirmed cleanup returns `System`.
+
+The name can be reused immediately. A queued addition stays bound to the
+session the daemon first resolved. A new request by name, including a retry
+of `Kill`, can target the replacement. See
+[ADR 0022](adr/0022-session-kill-and-pane-publication.md).
+
 Processes outside the shell group and any confirmed foreground group can
 survive cleanup. See [ADR 0004](adr/0004-bounded-lifecycle.md).
 

@@ -28,7 +28,9 @@ impl Pty {
             directory.filter(|file| file.metadata().is_ok_and(|meta| meta.nlink() != 0));
         let (master, slave) = open(size)?;
         let master = Master(PollFile::new(master)?);
+        // In-process lifecycle tests must not start a developer's login shell.
         let shell = env::var_os("SHELL")
+            .filter(|_| !cfg!(test))
             .filter(|path| Path::new(path).is_absolute())
             .unwrap_or_else(|| "/bin/sh".into());
         let mut command = Command::new(shell);
