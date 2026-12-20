@@ -23,42 +23,63 @@ target/debug/teatime
 ```
 
 Teatime opens a terminal with built-in defaults when no preferences are saved.
-It discovers or starts the local server and restores any saved layout and shell
-sessions. Launch Teatime again while the app is running to open a new window with
-a fresh shell. A different local server socket has its own graphical client and
-saved layout.
+It discovers or starts the local server, restores the saved layout and reconnects
+to sessions that are still running. Launch Teatime again while the app is running
+to open a new window with a fresh shell. A different local server socket has its
+own graphical client and saved layout.
 
 Open Settings from the toolbar, with **Ctrl+,**, or with `teatime config`. Use the collapsible
 **Sidebar** (`Ctrl+Shift+B` or `Prefix S`) to browse local and remote hosts,
 right-click panes or tabs for context actions, or run `teatime config bindings`
 to inspect all active keybindings and prefix sequences (default prefix `Ctrl+B`).
 
-The CLI can also run and manage the same daemon:
+### Try a persistent shell
+
+From a terminal in the project directory, run the whole line below. By default,
+the CLI starts the local daemon if needed. The `&&` runs `attach` only if `new`
+succeeds. If the name is taken, choose a fresh name, replace both occurrences
+of `first-visit` and retry. Use that same name throughout the exercise.
 
 ```sh
-target/debug/teatime server start
-target/debug/teatime server status
-target/debug/teatime new dev
-target/debug/teatime list --json
-target/debug/teatime attach dev
-target/debug/teatime server logs -n 50
-target/debug/teatime server stop
+target/debug/teatime new first-visit && target/debug/teatime attach first-visit
 ```
 
-Use `teatime server run` (or bare `teatime server`) for a foreground daemon, and
-`teatime server install` / `uninstall` for login/boot user service management.
+1. In the new shell, run `echo $$` to see its process ID (PID) in sh, Bash or Zsh.
+2. Press **Ctrl-]** to detach. Your shell keeps running.
+3. Back in the original terminal, run `target/debug/teatime list`. Find
+   `first-visit` and check that its PID matches.
+4. Run `target/debug/teatime attach first-visit` to return to the same shell.
+   Once you're back in the exercise shell, type `exit` to end it.
+
+### Manage sessions and the daemon
+
+Closing a desktop window or detaching a terminal leaves the shells running.
+Typing `exit` ends the current shell and closes its pane. The session ends
+when its last pane closes. To end an entire session, use `teatime kill NAME`.
+This terminates the shells in every pane of every window in that session.
+
+**Stopping the daemon ends all sessions on that server.** Save your work in
+every session before running `teatime server stop`. A saved desktop layout
+cannot bring back processes after a daemon restart or reboot.
+
+Use `teatime server status` to check the daemon and `teatime server logs -n 50`
+to read recent logs. Use `teatime server start` to start it in the background
+or `teatime server run` (or bare `teatime server`) to run it in the foreground.
+Use `teatime server install` / `uninstall` for login/boot user service management.
+
+### CLI options and connections
+
 CLI session commands auto-start a missing local daemon by default (override with
 `--autostart` / `--no-autostart`) and support `-S`/`--server` (local path,
 `unix://`, `ssh://`, `tailscale://`, or a configured remote host label), `--timeout`, `--color`,
 `-v`/`--verbose`, `--json`, `teatime connect user@host`, and
 `teatime attach user@host/dev`.
 
-Press **Ctrl-]** to detach. Run `teatime attach dev` again to see the current
-screen. Use `teatime kill dev` to end the shell. The daemon uses an absolute
-`$SHELL` or defaults to `/bin/sh`. The client needs a controlling terminal
-within 120 rows by 300 columns. The `list` command prints tab-separated names
-and PIDs (or JSON with `--json`). An attachment returns the shell's exit status
-when it receives a normal exit notification.
+The daemon uses an absolute `$SHELL` or defaults to `/bin/sh`. A TTY attachment
+needs a controlling terminal with 1–500 rows and 1–1000 columns.
+The `list` command prints tab-separated names and PIDs (or JSON with `--json`).
+An attachment returns the shell's exit status when it receives a normal exit
+notification.
 
 Both binaries accept `--socket PATH` or the `TEATIME_SOCKET` environment
 variable (`teatime` also accepts `-S`/`--server`). Global options can appear
@@ -81,8 +102,7 @@ target/debug/teatime -C gui-1234 action client.sidebar.toggle
 ```
 
 The GUI's **View → History** reads up to 128 retained rows from the server.
-Sessions live until the shell exits or the daemon stops. Manage remote
-destinations with `teatime remote add|list|remove|test|install`. Remote
+Manage remote destinations with `teatime remote add|list|remove|test|install`. Remote
 TTY and GUI attachments recover from connection loss using a fresh
 snapshot. Use a `tailscale://USER@HOST` destination for Tailscale SSH.
 See the [remote guide](docs/remote.md) for deployment and tailnet setup.
@@ -91,6 +111,8 @@ Run `teatime skill setup` to install the Codex workflows for session control,
 migration and remote setup, or pass `--agent` for `claude`, `copilot`, `gemini`,
 `antigravity`, `cursor`, `opencode`, or `agents`. See the
 [agent guide](docs/agents.md) for JSON commands, capture and pane input.
+
+### Installation and configuration
 
 On Linux, `make release` builds the workspace in release mode and installs both
 binaries under `~/.local/bin`. `make static-release` builds statically linked
