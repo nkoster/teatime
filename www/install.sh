@@ -22,11 +22,14 @@ Options:
   --version TAG   Select a tag, including a pre-release (default: latest stable)
   --prefix DIR    Install prefix (binaries go in DIR/bin). Default: ~/.local
   --no-desktop    Skip installing the Linux desktop entry and icon
-  --dry-run       Print planned actions without downloading or modifying files
+  --dry-run       Print URLs and prefix without downloading or modifying files
   -h, --help      Show this help message
 
 The archive needs a matching .sha256 file and both programs must support
 --version. Use direct downloads for legacy releases through v0.1.5.
+Download or verification errors stop installation without switching channels.
+On replacement errors the installer attempts to restore previous files.
+Replacing files leaves a running daemon and its sessions in place.
 
 Environment variables:
   TEATIME_VERSION Same as --version
@@ -90,7 +93,7 @@ OS="$(uname -s)"
 case "$OS" in
     Linux) ;;
     Darwin|FreeBSD)
-        die "Prebuilt curl tarballs currently target Linux. On $OS, build from source: https://github.com/$REPO#run-locally"
+        die "This installer targets Linux. Builds on $OS are unverified. See https://github.com/$REPO/blob/master/docs/packaging.md#support-matrix"
         ;;
     *)
         die "Unsupported operating system: $OS"
