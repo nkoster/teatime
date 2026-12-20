@@ -6,7 +6,7 @@
 [![Rust Edition 2024](https://img.shields.io/badge/Rust-edition%202024-orange?logo=rust)](Cargo.toml)
 [![Platform: Linux](https://img.shields.io/badge/platform-Linux%20%28x86__64%20%7C%20aarch64%29-lightgrey?logo=linux&logoColor=white)](.github/workflows/platforms.yml)
 
-**It's terminal o'clock. Your terminal, always on.**
+**It's terminal o'clock!**
 
 Close the window. Drop the connection. Your shells keep running. Inspired by
 [the story of Rex](https://www.youtube.com/watch?v=-lD7PGHfwZ0) (macOS-only),

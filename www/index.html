@@ -4,13 +4,13 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Teatime — Terminal Emulator &amp; Multiplexer</title>
-  <meta name="description" content="Teatime is a pre-release Rust terminal emulator for Linux with built-in session multiplexing, OpenSSH and experimental Tailscale SSH.">
+  <meta name="description" content="Keep local shells, OpenSSH sessions and AI coding agents running when you close the window. Teatime is a native Rust terminal and multiplexer for Linux (pre-release).">
   <meta name="theme-color" content="#0b0c10">
   <link rel="icon" type="image/svg+xml" href="./assets/favicon.svg">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600;700&display=swap" rel="stylesheet">
-  <link rel="stylesheet" href="./styles.css?v=0.1.6&amp;installer=4">
+  <link rel="stylesheet" href="./styles.css?v=0.1.6&amp;desktop=1">
 </head>
 <body>
   <!-- Sticky Topbar -->
@@ -49,41 +49,43 @@
     <!-- Hero Section -->
     <section class="hero">
       <div class="container">
-        <div class="eyebrow mono">
-          <span class="live-dot" aria-hidden="true"></span>
-          <span>Terminal Emulator &amp; Multiplexer · Written in Rust · MIT License</span>
-        </div>
-
-        <!-- Smooth 60fps Interactive ASCII Art Logo derived from .stuff/teatime-animated.webp -->
-        <div class="ascii-stage">
-          <div class="ascii-canvas-wrap">
-            <canvas
-              id="teatime-ascii-canvas"
-              role="img"
-              aria-label="Animated ASCII art of the Teatime teapot logo with a blinking green terminal prompt and rising steam"
-            ></canvas>
+        <div class="hero-intro">
+          <div class="hero-copy">
+            <div class="eyebrow mono">
+              <span class="live-dot" aria-hidden="true"></span>
+              <span>Pre-release · Linux x86_64 &amp; aarch64</span>
+            </div>
+            <h1 class="hero-title">
+              It's <span class="accent-gradient">terminal</span> o'clock!
+            </h1>
+            <p class="hero-subtitle">
+              <strong>Close the window. Drop the connection. Your shells keep running.</strong>
+              Teatime is an open-source terminal emulator and multiplexer for Linux, written in Rust.
+              Run local shells, remote OpenSSH sessions and AI coding agents side by side.
+            </p>
           </div>
-          <div class="ascii-meta-bar mono">
-            <span class="ascii-meta-left">
-              <span class="t-green">&gt;_</span>
-              <span id="ascii-theme-label">theme: obsidian</span>
-              <span class="ascii-hint">· move cursor or click teapot</span>
-            </span>
-            <span class="ascii-meta-controls">
-              <button class="mini-pill-btn mono" type="button" id="ascii-ripple-btn">Pulse</button>
-              <button class="mini-pill-btn mono" type="button" id="ascii-toggle-btn" aria-pressed="false">Pause</button>
-            </span>
+
+          <div class="ascii-stage">
+            <div class="ascii-canvas-wrap">
+              <canvas
+                id="teatime-ascii-canvas"
+                role="img"
+                aria-label="Animated ASCII art of the Teatime teapot logo with a blinking green terminal prompt and rising steam"
+              ></canvas>
+            </div>
+            <div class="ascii-meta-bar mono">
+              <span class="ascii-meta-left">
+                <span class="t-green">&gt;_</span>
+                <span id="ascii-theme-label">theme: obsidian</span>
+                <span class="ascii-hint">· click the teapot</span>
+              </span>
+              <span class="ascii-meta-controls">
+                <button class="mini-pill-btn mono" type="button" id="ascii-ripple-btn">Pulse</button>
+                <button class="mini-pill-btn mono" type="button" id="ascii-toggle-btn" aria-pressed="false">Pause</button>
+              </span>
+            </div>
           </div>
         </div>
-
-        <h1 class="hero-title">
-          It's <span class="accent-gradient">Terminal</span> o'clock.
-        </h1>
-        <p class="hero-subtitle">
-          A terminal emulator with built-in multiplexing for local and OpenSSH sessions.
-          <strong>Pre-release for Linux x86_64 and aarch64.</strong>
-          Tailscale SSH is experimental.
-        </p>
 
         <!-- Copy/Paste Hero Install Widget -->
         <div class="install-box" aria-label="Install Teatime">
@@ -126,14 +128,25 @@
         </div>
 
         <div class="hero-badges mono">
-          <span>Your terminal. Anywhere.</span>
+          <span>MIT License</span>
           <span class="dot-sep" aria-hidden="true"></span>
           <span>No Electron</span>
           <span class="dot-sep" aria-hidden="true"></span>
-          <span>Headless Daemon</span>
+          <span>No tmux wrapper</span>
           <span class="dot-sep" aria-hidden="true"></span>
           <span>Zero Telemetry</span>
         </div>
+
+        <figure class="desktop-preview">
+          <a href="./assets/teatime-desktop.png" aria-label="View the Teatime desktop screenshot at full size">
+            <img src="./assets/teatime-desktop.png" width="1295" height="827"
+                 alt="Teatime desktop with Antigravity CLI above a local shell on the left and OpenAI Codex on the right">
+          </a>
+          <figcaption>
+            Antigravity CLI, OpenAI Codex and a local shell in one persistent workspace.
+            <a href="./assets/teatime-desktop.png">View full size</a>
+          </figcaption>
+        </figure>
       </div>
     </section>
 
@@ -142,9 +155,11 @@
       <div class="container">
         <div class="section-header">
           <span class="section-kicker mono">Terminal + Multiplexer</span>
-          <h2 class="section-title">Multiplexing isn't bolted on. It's the foundation.</h2>
+          <h2 class="section-title">Pick up where you left off.</h2>
           <p class="section-desc">
-            Every feature respects strict separation between the headless daemon and native presentation client.
+            Inspired by <a href="https://www.youtube.com/watch?v=-lD7PGHfwZ0">the story of Rex</a> on macOS,
+            Teatime brings persistent terminals to Linux. Start work on the desktop, detach
+            and return to the same shell from the command line.
           </p>
         </div>
 
@@ -157,11 +172,11 @@
                 <path d="m7 9 3 2-3 2M13 13h4"/>
               </svg>
             </div>
-            <h3>Server-Owned Persistence</h3>
+            <h3>Persistent by design</h3>
             <p>
-              Your session survives a closed window or a dropped connection as long as
-              <code class="mono">teatimed</code> and at least one shell in that session keep running.
-              Stopping the daemon ends all its sessions.
+              <code class="mono">teatimed</code> keeps named sessions, windows and split panes running.
+              Each pane has its own shell, PTY and scrollback. A session ends when its last shell exits
+              or the daemon stops.
             </p>
             <div class="bento-code mono">teatime new dev &amp;&amp; teatime attach dev</div>
           </article>
@@ -173,10 +188,11 @@
                 <path d="M9 3v18M15 12h6"/>
               </svg>
             </div>
-            <h3>Native GPU Desktop + Headless CLI</h3>
+            <h3>Native desktop and headless CLI</h3>
             <p>
-              Native Wayland &amp; X11 windows with tabs, split panes, collapsible host sidebar, and Classic or Glass
-              appearance—plus a zero-graphics static musl CLI for servers.
+              Use tabs, split panes and a collapsible host sidebar on Wayland or X11.
+              Choose Classic or Glass for the desktop. For servers, build a static musl CLI
+              without graphics dependencies.
             </p>
             <div class="bento-code mono">make static-release</div>
           </article>
@@ -205,7 +221,7 @@
                 <path d="M22 21v-2a4 4 0 0 0-3-3.87M16 3.13a4 4 0 0 1 0 7.75"/>
               </svg>
             </div>
-            <h3>Multi-Attach &amp; Live Client IPC</h3>
+            <h3>Share a pane across clients</h3>
             <p>
               Share a pane across up to 8 attachments or use <code class="mono">--exclusive</code>.
               The pane uses the smallest row and column counts independently.
@@ -221,10 +237,11 @@
                 <path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z"/>
               </svg>
             </div>
-            <h3>Lua Config &amp; Instant Migration</h3>
+            <h3>Live Lua configuration</h3>
             <p>
-              Configure keybindings, prefix sequences, and themes in hot-reloaded <code class="mono">init.lua</code>
-              or Settings—or import your existing tmux, Ghostty, or Herd setup with dry-run previews.
+              Change themes and keybindings in Settings or edit <code class="mono">init.lua</code>
+              and see changes live. Preview a migration from tmux, Ghostty or Herd with
+              <code class="mono">--dry-run</code> before importing.
             </p>
             <div class="bento-code mono">teatime config migrate ghostty --dry-run</div>
           </article>
@@ -236,10 +253,11 @@
                 <polyline points="8 6 2 12 8 18"/>
               </svg>
             </div>
-            <h3>Scriptable &amp; Agent-Ready</h3>
+            <h3>Agents and automation</h3>
             <p>
-              Machine-readable <code class="mono">--json</code> commands, bounded pane capture and one-shot input
-              over <code class="mono">AGENT_IO</code>, plus built-in skill installers for Codex, Claude Code, Copilot, Gemini CLI, Antigravity, Cursor, OpenCode, and <code class="mono">~/.agents/skills</code>.
+              Use <code class="mono">--json</code> in scripts. Capture a limited number of rows and send
+              one-shot input to a pane with <code class="mono">AGENT_IO</code>.
+              Install skills for Codex, Claude Code, Copilot, Gemini CLI, Antigravity, Cursor and OpenCode.
             </p>
             <div class="bento-code mono">teatime skill setup --agent opencode</div>
           </article>

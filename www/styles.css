@@ -332,8 +332,20 @@ pre,
 /* ---------- Hero ---------- */
 .hero {
   position: relative;
-  padding: 26px 0 64px;
+  padding: 48px 0 64px;
   text-align: center;
+}
+
+.hero-intro {
+  display: grid;
+  grid-template-columns: 1.15fr minmax(0, 1fr);
+  gap: 36px;
+  align-items: center;
+  margin-bottom: 36px;
+}
+
+.hero-copy {
+  text-align: left;
 }
 
 .hero::before {
@@ -376,8 +388,6 @@ pre,
 /* ASCII Stage */
 .ascii-stage {
   position: relative;
-  max-width: 640px;
-  margin: 0 auto 18px;
   padding: 10px 12px 9px;
   border-radius: 20px;
   background: var(--bg-card);
@@ -420,7 +430,8 @@ pre,
   margin-top: 6px;
   border-top: 1px solid var(--border);
   font-size: 0.74rem;
-  color: var(--text-muted);
+  color: var(--text-secondary);
+  flex-wrap: wrap;
 }
 
 .ascii-meta-left {
@@ -454,12 +465,12 @@ pre,
 }
 
 .hero-title {
-  margin: 0 auto 10px;
-  max-width: 780px;
-  font-size: clamp(2.15rem, 4.6vw, 3.45rem);
+  margin: 0 0 18px;
+  font-size: clamp(2rem, 4.15vw, 2.92rem);
   font-weight: 800;
-  line-height: 1.06;
+  line-height: 1.14;
   letter-spacing: -0.04em;
+  text-wrap: balance;
 }
 
 .hero-title .accent-gradient {
@@ -470,16 +481,51 @@ pre,
 }
 
 .hero-subtitle {
-  margin: 0 auto 22px;
-  max-width: 650px;
+  margin: 0;
+  max-width: 520px;
   font-size: clamp(0.96rem, 1.55vw, 1.08rem);
   color: var(--text-secondary);
   line-height: 1.6;
 }
 
+.hero-subtitle strong {
+  color: var(--text);
+  font-weight: 600;
+}
+
+.desktop-preview {
+  margin: 36px 0 0;
+}
+
+.desktop-preview img {
+  display: block;
+  width: 100%;
+  height: auto;
+  border-radius: 12px;
+  box-shadow: var(--shadow-lg);
+  cursor: zoom-in;
+}
+
+.desktop-preview figcaption {
+  margin-top: 16px;
+  color: var(--text-secondary);
+  font-size: 0.9rem;
+  text-wrap: balance;
+}
+
+.desktop-preview figcaption a,
+.section-desc a {
+  color: var(--accent-bright);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+.desktop-preview figcaption a {
+  white-space: nowrap;
+}
+
 /* ---------- Hero Install Command Widget ---------- */
 .install-box {
-  max-width: 860px;
   margin: 0 auto;
   border-radius: 16px;
   background: var(--bg-terminal);
@@ -560,7 +606,6 @@ pre,
   min-width: 0;
 }
 
-.bento-code::-webkit-scrollbar,
 .snippet-body pre::-webkit-scrollbar,
 .cmd-item-code::-webkit-scrollbar {
   height: 0;
@@ -630,7 +675,7 @@ pre,
   gap: 10px 20px;
   flex-wrap: wrap;
   font-size: 0.82rem;
-  color: var(--text-muted);
+  color: var(--text-secondary);
 }
 
 .hero-badges span {
@@ -745,9 +790,7 @@ pre,
   border: 1px solid var(--border);
   font-size: 0.74rem;
   color: var(--accent-bright);
-  overflow-x: auto;
-  scrollbar-width: none;
-  white-space: nowrap;
+  overflow-wrap: anywhere;
 }
 
 /* ---------- Architecture Diagram ---------- */
@@ -1148,6 +1191,12 @@ pre,
 }
 
 /* ---------- Responsive ---------- */
+@media (max-width: 1100px) {
+  .ascii-hint {
+    display: none;
+  }
+}
+
 @media (max-width: 960px) {
   .bento-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -1167,6 +1216,28 @@ pre,
   }
 }
 
+@media (max-width: 840px) {
+  .hero {
+    padding: 32px 0 42px;
+  }
+  .hero-intro {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 24px;
+    margin-bottom: 24px;
+  }
+  .hero-copy {
+    text-align: center;
+  }
+  .hero-subtitle {
+    margin: auto;
+  }
+  .ascii-stage {
+    width: 100%;
+    max-width: 420px;
+    margin: auto;
+  }
+}
+
 @media (max-width: 680px) {
   .container {
     padding: 0 16px;
@@ -1182,7 +1253,7 @@ pre,
     padding: 0 10px;
   }
   .bento-grid {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
   }
   .install-cmd-row {
     flex-direction: column;
@@ -1192,11 +1263,20 @@ pre,
     justify-content: center;
   }
   .ascii-meta-bar {
-    flex-direction: row;
-    align-items: center;
+    padding-inline: 0;
+    justify-content: center;
   }
-  .ascii-hint {
+  .hero-badges .dot-sep {
     display: none;
+  }
+}
+
+@media (max-width: 360px) {
+  .arch-pill {
+    padding-inline: 8px;
+  }
+  .hero-title {
+    font-size: 1.8rem;
   }
 }
 
