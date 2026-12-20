@@ -19,5 +19,7 @@ if [ "$(uname -s)" = Linux ]; then
     version=$("${CARGO_TARGET_DIR:-target}/release/teatime" --version | awk '{print $2}')
     TEATIME_TEST_PACKAGE="target/packages/teatime-$version-linux-$(uname -m).tar.gz" \
         python3 packaging/linux/test_installer.py
+    python3 -B packaging/linux/test_candidate.py
+    python3 packaging/linux/candidate.py record target/packages
 fi
 cargo build --locked --release -p teatime --no-default-features
