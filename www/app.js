@@ -9,6 +9,7 @@
   const RELEASE_TAG = `v${RELEASE_VERSION}`;
   const RELEASE_BASE_URL = `https://github.com/nkoster/teatime/releases/download/${RELEASE_TAG}`;
   const INSTALL_SCRIPT_URL = "https://teatime.w3b.net/install.sh";
+  const INSTALL_ARGS = `-s -- --version ${RELEASE_TAG}`;
 
   const THEME_COLORS = {
     juniper: "#090e0d",
@@ -19,9 +20,9 @@
 
   const HERO_TABS = {
     curl: {
-      raw: `curl -fsSL ${INSTALL_SCRIPT_URL} | sh`,
-      html: `<span class="cmd-prompt">$</span><span class="cmd-bin">curl</span> <span class="cmd-flag">-fsSL</span> <span class="cmd-url">${INSTALL_SCRIPT_URL}</span> <span class="cmd-op">|</span> <span class="cmd-bin">sh</span>`,
-      note: "Latest stable · requires a .sha256 file · direct downloads through v0.1.5",
+      raw: `curl -fsSL ${INSTALL_SCRIPT_URL} | sh ${INSTALL_ARGS}`,
+      html: `<span class="cmd-prompt">$</span><span class="cmd-bin">curl</span> <span class="cmd-flag">-fsSL</span> <span class="cmd-url">${INSTALL_SCRIPT_URL}</span> <span class="cmd-op">|</span> <span class="cmd-bin">sh</span> <span class="cmd-flag">${INSTALL_ARGS}</span>`,
+      note: `Pre-release ${RELEASE_TAG} · detects architecture and verifies SHA-256`,
     },
     "tarball-x86": {
       raw: `curl -fLO ${RELEASE_BASE_URL}/teatime-${RELEASE_VERSION}-linux-x86_64.tar.gz`,
@@ -163,21 +164,24 @@
   } catch (_) {}
 
   // ---------- Hero Install Tabs ----------
-  let activeHeroTab = "tarball-x86";
+  let activeHeroTab = "curl";
   const heroTabs = document.querySelectorAll("[data-install-tab]");
   const heroCmdDisplay = document.getElementById("hero-cmd-display");
   const heroCmdNote = document.getElementById("hero-cmd-note");
   const heroCopyBtn = document.getElementById("hero-copy-btn");
 
+  function selectHeroTab(tab) {
+    const key = tab.dataset.installTab;
+    if (!HERO_TABS[key]) return;
+    activeHeroTab = key;
+    heroTabs.forEach((t) => t.setAttribute("aria-selected", String(t === tab)));
+    if (heroCmdDisplay) heroCmdDisplay.innerHTML = HERO_TABS[key].html;
+    if (heroCmdNote) heroCmdNote.textContent = HERO_TABS[key].note;
+  }
+
   heroTabs.forEach((tab) => {
-    tab.addEventListener("click", () => {
-      const key = tab.dataset.installTab;
-      if (!HERO_TABS[key]) return;
-      activeHeroTab = key;
-      heroTabs.forEach((t) => t.setAttribute("aria-selected", String(t === tab)));
-      if (heroCmdDisplay) heroCmdDisplay.innerHTML = HERO_TABS[key].html;
-      if (heroCmdNote) heroCmdNote.textContent = HERO_TABS[key].note;
-    });
+    if (tab.getAttribute("aria-selected") === "true") selectHeroTab(tab);
+    tab.addEventListener("click", () => selectHeroTab(tab));
   });
 
   if (heroCopyBtn) {
@@ -187,6 +191,10 @@
   }
 
   // ---------- Individual Copy Buttons ----------
+  setPreCommand(document.getElementById("installer-cmd-pre"), HERO_TABS.curl.raw);
+  const installerCopy = document.getElementById("installer-copy-btn");
+  if (installerCopy) installerCopy.dataset.copyText = HERO_TABS.curl.raw;
+
   document.querySelectorAll("[data-copy-text]").forEach((btn) => {
     btn.addEventListener("click", () => {
       copyText(btn.getAttribute("data-copy-text") || "", btn);

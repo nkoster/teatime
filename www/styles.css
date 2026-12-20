@@ -553,16 +553,13 @@ pre,
 }
 
 .install-cmd-scroll {
-  overflow-x: auto;
-  scrollbar-width: none;
-  white-space: nowrap;
+  overflow-wrap: anywhere;
   font-size: 0.82rem;
   line-height: 1.5;
   flex: 1;
   min-width: 0;
 }
 
-.install-cmd-scroll::-webkit-scrollbar,
 .bento-code::-webkit-scrollbar,
 .snippet-body pre::-webkit-scrollbar,
 .cmd-item-code::-webkit-scrollbar {
@@ -682,6 +679,10 @@ pre,
   margin: 0;
   color: var(--text-secondary);
   font-size: 1.02rem;
+}
+
+.section-desc + .section-desc {
+  margin-top: 12px;
 }
 
 .t-green { color: #2ef25c; }
@@ -982,6 +983,15 @@ pre,
   min-width: 0;
 }
 
+/* The install panels keep a dark terminal background in the light theme. */
+[data-theme="porcelain"] .install-box,
+[data-theme="porcelain"] .snippet-card {
+  --accent-bright: #a0e4c6;
+  --accent-ink: #091310;
+  --text-secondary: #b6cec4;
+  --border: rgba(160, 228, 198, 0.26);
+}
+
 .snippet-head {
   display: flex;
   align-items: center;
@@ -1011,6 +1021,11 @@ pre,
   white-space: nowrap;
   flex: 1;
   min-width: 0;
+}
+
+#installer-cmd-pre {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }
 
 /* ---------- Modal for Inspecting install.sh ---------- */

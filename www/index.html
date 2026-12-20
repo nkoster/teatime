@@ -10,7 +10,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600;700&display=swap" rel="stylesheet">
-  <link rel="stylesheet" href="./styles.css?v=0.1.6">
+  <link rel="stylesheet" href="./styles.css?v=0.1.6&amp;installer=4">
 </head>
 <body>
   <!-- Sticky Topbar -->
@@ -89,10 +89,10 @@
         <div class="install-box" aria-label="Install Teatime">
           <div class="install-box-header">
             <div class="install-tabs mono" role="tablist" aria-label="Install method">
-              <button class="install-tab" type="button" role="tab" aria-selected="true" data-install-tab="tarball-x86">tar.gz x86_64</button>
+              <button class="install-tab" type="button" role="tab" aria-selected="true" data-install-tab="curl">curl (pre-release)</button>
+              <button class="install-tab" type="button" role="tab" aria-selected="false" data-install-tab="tarball-x86">tar.gz x86_64</button>
               <button class="install-tab" type="button" role="tab" aria-selected="false" data-install-tab="tarball-arm">tar.gz ARM64</button>
               <button class="install-tab" type="button" role="tab" aria-selected="false" data-install-tab="deb">.deb</button>
-              <button class="install-tab" type="button" role="tab" aria-selected="false" data-install-tab="curl">curl (stable)</button>
               <button class="install-tab" type="button" role="tab" aria-selected="false" data-install-tab="source">Source</button>
             </div>
             <button class="inspect-link mono" type="button" id="open-script-modal">
@@ -108,7 +108,7 @@
 
           <div class="install-cmd-row">
             <div class="install-cmd-scroll mono" id="hero-cmd-display">
-              <span class="cmd-prompt">$</span><span class="cmd-bin">curl</span> <span class="cmd-flag">-fLO</span> <span class="cmd-url">https://github.com/nkoster/teatime/releases/download/v0.1.6/teatime-0.1.6-linux-x86_64.tar.gz</span>
+              <span class="cmd-prompt">$</span><span class="cmd-bin">curl</span> <span class="cmd-flag">-fsSL</span> <span class="cmd-url">https://teatime.w3b.net/install.sh</span> <span class="cmd-op">|</span> <span class="cmd-bin">sh</span> <span class="cmd-flag">-s -- --version v0.1.6</span>
             </div>
             <button class="copy-btn" type="button" id="hero-copy-btn" data-copy-target="hero">
               <svg class="icon-copy" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
@@ -120,7 +120,7 @@
           </div>
 
           <div class="install-footnote mono">
-            <span id="hero-cmd-note">Linux x86_64 release tarball (v0.1.6) · contains binaries, desktop entry &amp; icon</span>
+            <span id="hero-cmd-note">Pre-release v0.1.6 · detects architecture and verifies SHA-256</span>
             <span>glibc 2.35+ · Wayland &amp; X11</span>
           </div>
         </div>
@@ -326,16 +326,18 @@
           <span class="section-kicker mono">Get Teatime</span>
           <h2 class="section-title">Install on Linux.</h2>
           <p class="section-desc">
-            <strong>Pre-release.</strong> CI targets Ubuntu 22.04 on x86_64 and aarch64.
-            macOS and FreeBSD are unverified.
-            <a href="https://github.com/nkoster/teatime/blob/master/docs/packaging.md#support-matrix"><u>Support matrix</u></a> ·
-            <a href="https://github.com/nkoster/teatime/blob/master/docs/packaging.md#upgrade-and-rollback"><u>Upgrade and rollback</u></a>
+            <strong>Keep <code class="mono">--version</code> in the command to install this pre-release.</strong>
+            Without it, the installer looks for a stable release.
+            It verifies the archive’s SHA-256 checksum and both programs’ versions and protocol
+            before replacing any files. If replacement fails, it tries to restore the previous files.
           </p>
           <p class="section-desc">
-            <strong>For v0.1.5 and earlier, download the tarball or <code class="mono">.deb</code> directly.</strong>
-            The installer needs a tarball and its SHA-256 file. It checks both programs’ versions and protocol before replacement.
-            Failed checks stop installation. If replacement fails, it tries to restore the previous files.
-            The default channel is stable. For a pre-release use <code class="mono">| sh -s -- --version TAG</code> with its exact tag.
+            CI targets Ubuntu 22.04 on x86_64 and aarch64. macOS and FreeBSD are unverified.
+            For v0.1.5 and earlier, <a href="https://github.com/nkoster/teatime/releases">download the tarball or .deb directly</a>.
+          </p>
+          <p class="section-desc">
+            <a href="https://github.com/nkoster/teatime/blob/master/docs/packaging.md#support-matrix">Support matrix</a> ·
+            <a href="https://github.com/nkoster/teatime/blob/master/docs/packaging.md#upgrade-and-rollback">Upgrade and rollback</a>
           </p>
         </div>
 
@@ -352,12 +354,12 @@
             <div class="install-cards-stack">
               <div class="snippet-card">
                 <div class="snippet-head mono">
-                  <span>1. Latest stable (auto-detects architecture)</span>
+                  <span>1. Pre-release installer (auto-detects architecture)</span>
                   <button class="inspect-link mono" type="button" data-open-modal="true">View script</button>
                 </div>
                 <div class="snippet-body">
-                  <pre class="mono"><span class="cmd-prompt">$</span>curl -fsSL https://teatime.w3b.net/install.sh | sh</pre>
-                  <button class="icon-copy-btn" type="button" data-copy-text="curl -fsSL https://teatime.w3b.net/install.sh | sh" aria-label="Copy quick installer command">
+                  <pre class="mono" id="installer-cmd-pre"><span class="cmd-prompt">$</span>curl -fsSL https://teatime.w3b.net/install.sh | sh -s -- --version v0.1.6</pre>
+                  <button class="icon-copy-btn" type="button" id="installer-copy-btn" aria-label="Copy quick installer command">
                     <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
                   </button>
                 </div>
@@ -512,6 +514,6 @@
   </div>
 
   <script src="./ascii-logo.js?v=0.1.6"></script>
-  <script src="./app.js?v=0.1.6&amp;installer=3"></script>
+  <script src="./app.js?v=0.1.6&amp;installer=4"></script>
 </body>
 </html>
