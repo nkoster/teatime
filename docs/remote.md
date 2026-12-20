@@ -1,30 +1,20 @@
 # Remote sessions
 
-Register an SSH destination, verify the Teatime connection and attach to a
-persistent session.
+## Prepare the destination
+
+Set up noninteractive OpenSSH authentication and verify the host key using
+your usual SSH setup. Register the destination locally.
 
 ```sh
 teatime remote add lab alice@lab.example
-teatime remote test lab
-teatime connect lab dev
-teatime attach lab/dev
-teatime remote list --json
-teatime remote remove lab
 ```
 
-OpenSSH uses the destination's configured authentication and requires a
-trusted host key before forwarding Teatime frames. Establish trust and
-configure noninteractive authentication using your normal SSH setup. The
-first connection runs a Teatime proxy as the remote Unix account. The same
-account owns the daemon and terminal sessions.
-
-After an established remote attachment drops, the TTY and desktop clients
-keep the last screen visible and show a reconnecting indicator. They retry
-with exponential backoff and jitter for up to 60 seconds. A new snapshot
-restores the screen, with input resuming on the new attachment. Input entered
-while reconnecting is discarded. Ctrl-] still detaches a TTY, and closing a
-desktop view cancels its reconnect. A shell exit or an explicit protocol
-refusal ends the attachment.
+Even `remote test` runs `teatime proxy` on the destination. The SSH command
+uses the remote account's executable `~/.local/bin/teatime` first, then
+looks for `teatime` on its noninteractive `PATH`. If a compatible client
+is already there, [test the connection](#test-and-attach). The proxy
+can start the account's daemon on demand. If autostart is disabled,
+start the daemon on the host first.
 
 ## Install on a Linux host
 
@@ -33,7 +23,6 @@ host.
 
 ```sh
 teatime remote install lab --yes --binary target/release/teatime --timeout 60s
-teatime remote test lab
 ```
 
 The installer defaults to the current Teatime binary and accepts a Linux
@@ -44,7 +33,27 @@ managed installation when present. `--enable-service` also enables the
 remote systemd user service. Transfer verification checks correspondence to
 the selected local artifact, whose provenance is controlled by the operator.
 
+## Test and attach
+
+Run `teatime remote test lab` to check the proxy and session list. Then
+run `teatime connect lab dev` to create or join the `dev` session. Press
+**Ctrl-]** to detach and use `teatime attach lab/dev` to return.
+List destinations with `teatime remote list --json`. To forget the local
+label, use `teatime remote remove lab`.
+
+After an established remote attachment drops, the TTY and desktop clients
+keep the last screen visible and show a reconnecting indicator. They retry
+with exponential backoff and jitter for up to 60 seconds. A new snapshot
+restores the screen, with input resuming on the new attachment. Input entered
+while reconnecting is discarded. Ctrl-] still detaches a TTY, and closing a
+desktop view cancels its reconnect. A shell exit or an explicit protocol
+refusal ends the attachment.
+
 ## Tailscale SSH
+
+**Experimental.** The [transport tests](../crates/teatime/tests/commands.rs)
+use a simulated Tailscale CLI. A [live tailnet test](../ROADMAP.md) is
+pending. The same remote proxy prerequisite applies.
 
 Use Tailscale SSH on a node under your tailnet's network and SSH access
 policy. The Tailscale CLI requires the node's normal operator permissions.
@@ -58,7 +67,7 @@ teatime server tailscale enable
 # On the client
 teatime remote add tail-lab tailscale://alice@lab.example.ts.net
 teatime remote test tail-lab
-teatime attach tail-lab/dev
+teatime connect tail-lab dev
 ```
 
 Use the destination node's full MagicDNS name and the target Unix username.
