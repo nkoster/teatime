@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Teatime — Terminal Emulator &amp; Multiplexer</title>
-  <meta name="description" content="It's Terminal o'clock! Teatime is an open-source terminal emulator with built-in session multiplexing, written in Rust, with SSH &amp; Tailscale remote support.">
+  <meta name="description" content="Teatime is a pre-release Rust terminal emulator for Linux with built-in session multiplexing, OpenSSH and experimental Tailscale SSH.">
   <meta name="theme-color" content="#0b0c10">
   <link rel="icon" type="image/svg+xml" href="./assets/favicon.svg">
   <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -80,8 +80,9 @@
           It's <span class="accent-gradient">Terminal</span> o'clock.
         </h1>
         <p class="hero-subtitle">
-          A terminal emulator with built-in multiplexing. Split your workspace across local
-          and remote sessions, then reconnect over SSH or Tailscale.
+          A terminal emulator with built-in multiplexing for local and OpenSSH sessions.
+          <strong>Pre-release for Linux x86_64 and aarch64.</strong>
+          Tailscale SSH is experimental.
         </p>
 
         <!-- Copy/Paste Hero Install Widget -->
@@ -187,13 +188,13 @@
                 <path d="M3 12h18M12 3a14 14 0 0 1 0 18M12 3a14 14 0 0 0 0 18"/>
               </svg>
             </div>
-            <h3>First-Class SSH &amp; Tailscale</h3>
+            <h3>Remote sessions over SSH</h3>
             <p>
-              Connect over standard OpenSSH or <code class="mono">tailscale://</code> with zero custom open ports.
-              After a dropped connection, Teatime retries. Reconnecting by session name
-              shows a fresh snapshot of the active pane, which may have changed.
+              Set up <code class="mono">teatime proxy</code> on the host first.
+              If OpenSSH drops, Teatime retries. Reconnecting by name shows the
+              current active pane. Tailscale SSH is experimental pending a live tailnet test.
             </p>
-            <div class="bento-code mono">teatime attach tail-lab/dev</div>
+            <div class="bento-code mono">teatime attach lab/dev</div>
           </article>
 
           <article class="bento-card">
@@ -278,7 +279,7 @@
             <ul class="arch-list">
               <li>Checked binary framing &amp; deadlines</li>
               <li>Unix domain sockets (peer UID verified)</li>
-              <li>OpenSSH &amp; Tailscale SSH relay</li>
+              <li>OpenSSH and experimental Tailscale SSH</li>
               <li>Snapshots, deltas &amp; slow-client eviction</li>
             </ul>
           </div>
@@ -325,9 +326,16 @@
           <span class="section-kicker mono">Get Teatime</span>
           <h2 class="section-title">Install on Linux.</h2>
           <p class="section-desc">
-            For v0.1.5 and earlier, download the tarball or <code class="mono">.deb</code> directly.
-            The installer requires a release with a SHA-256 file. It checks both programs before replacing them and restores previous files if replacement fails.
-            To select a pre-release, replace <code class="mono">| sh</code> with <code class="mono">| sh -s -- --version TAG</code> and supply its exact tag.
+            <strong>Pre-release.</strong> CI targets Ubuntu 22.04 on x86_64 and aarch64.
+            macOS and FreeBSD are unverified.
+            <a href="https://github.com/nkoster/teatime/blob/master/docs/packaging.md#support-matrix"><u>Support matrix</u></a> ·
+            <a href="https://github.com/nkoster/teatime/blob/master/docs/packaging.md#upgrade-and-rollback"><u>Upgrade and rollback</u></a>
+          </p>
+          <p class="section-desc">
+            <strong>For v0.1.5 and earlier, download the tarball or <code class="mono">.deb</code> directly.</strong>
+            The installer needs a tarball and its SHA-256 file. It checks both programs’ versions and protocol before replacement.
+            Failed checks stop installation. If replacement fails, it tries to restore the previous files.
+            The default channel is stable. For a pre-release use <code class="mono">| sh -s -- --version TAG</code> with its exact tag.
           </p>
         </div>
 
@@ -430,7 +438,7 @@
               <div class="cmd-item">
                 <div class="cmd-item-text">
                   <code class="cmd-item-code mono">teatime remote add lab alice@host</code>
-                  <span class="cmd-item-note">Register an SSH or tailscale:// remote host</span>
+                  <span class="cmd-item-note">Register a host, then set up the remote proxy</span>
                 </div>
                 <button class="icon-copy-btn" type="button" data-copy-text="teatime remote add lab alice@host" aria-label="Copy remote add command">
                   <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
@@ -504,6 +512,6 @@
   </div>
 
   <script src="./ascii-logo.js?v=0.1.5"></script>
-  <script src="./app.js?v=0.1.5&amp;installer=2"></script>
+  <script src="./app.js?v=0.1.5&amp;installer=3"></script>
 </body>
 </html>
