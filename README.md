@@ -9,9 +9,9 @@
 **It's terminal o'clock!**
 
 Teatime is a native Rust terminal emulator and multiplexer built around
-persistent sessions. The desktop app arranges named shells into windows,
-tabs and split panes. Each named session has an independent pseudo
-teletypewriter (TTY), aka PTY, and shell managed by the headless daemon.
+persistent sessions. The headless daemon manages named sessions, each with
+one or more windows and panes. Each server pane has its own shell,
+pseudoterminal (PTY), screen and scrollback.
 
 ## Run locally
 
@@ -51,6 +51,19 @@ target/debug/teatime new first-visit && target/debug/teatime attach first-visit
 4. Run `target/debug/teatime attach first-visit` to return to the same shell.
    Once you're back in the exercise shell, type `exit` to end it.
 
+### Which shell am I using?
+
+- **Desktop split** opens a new named session with its own shell alongside
+  the original view. The two sessions can run on different hosts.
+- **Server split** (`teatime pane split`) starts another shell in the same
+  session and makes the new pane active. Existing attachments stay with
+  their original shells.
+- **Reconnect by name** opens the session's active pane at that moment.
+  To return to a specific shell, find its pane ID and PID with
+  `teatime session layout NAME` and use `teatime pane attach ID`.
+  Pane IDs are local to the running daemon. See the
+  [desktop example](docs/desktop.md#splits-and-attachments).
+
 ### Manage sessions and the daemon
 
 Closing a desktop window or detaching a terminal leaves the shells running.
@@ -76,8 +89,10 @@ CLI session commands auto-start a missing local daemon by default (override with
 `teatime attach user@host/dev`.
 
 The daemon uses an absolute `$SHELL` or defaults to `/bin/sh`. A TTY attachment
-needs a controlling terminal with 1–500 rows and 1–1000 columns.
-The `list` command prints tab-separated names and PIDs (or JSON with `--json`).
+needs a controlling terminal with 1–500 rows and 1–1000 columns. A shared
+pane uses the smallest row count and smallest column count independently.
+The `list` command prints each session name and its active shell's PID,
+separated by a tab (or JSON with `--json`).
 An attachment returns the shell's exit status when it receives a normal exit
 notification.
 
@@ -101,10 +116,15 @@ target/debug/teatime clients --json
 target/debug/teatime -C gui-1234 action client.sidebar.toggle
 ```
 
-The GUI's **View → History** reads up to 128 retained rows from the server.
+The daemon retains up to 10,000 rows per pane by default. The desktop
+**History** dialog shows up to 512 recent rows with `SCROLLBACK` or 128
+with the legacy session-only `HISTORY` request. Your scrollback setting and
+the available rows can lower those counts. Scroll up in the terminal to
+browse older pages. See the [operational limits](docs/architecture.md#operational-limits).
+
 Manage remote destinations with `teatime remote add|list|remove|test|install`. Remote
-TTY and GUI attachments recover from connection loss using a fresh
-snapshot. Use a `tailscale://USER@HOST` destination for Tailscale SSH.
+TTY and GUI clients retry a dropped attachment and receive a fresh screen
+snapshot on success. Use a `tailscale://USER@HOST` destination for Tailscale SSH.
 See the [remote guide](docs/remote.md) for deployment and tailnet setup.
 
 Run `teatime skill setup` to install the Codex workflows for session control,
