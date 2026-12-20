@@ -8,12 +8,13 @@
 
 **It's terminal o'clock!**
 
-Close the window. Drop the connection. Your shells keep running. Inspired by
-[the story of Rex](https://www.youtube.com/watch?v=-lD7PGHfwZ0) (macOS-only),
-Teatime is an open-source Linux take on the same persistent, daemon-first
-terminal experience—built natively in Rust. No Electron, no tmux wrapper: just
-one fast workspace where a headless daemon owns every session, window, pane,
-and scrollback for local shells, remote OpenSSH hosts, and AI coding agents.
+Close the window. Drop the connection. Your shells keep running.
+
+Teatime is an open-source terminal emulator and multiplexer for Linux, built
+natively in Rust. A persistent, headless daemon owns your sessions, windows,
+panes, and scrollback across local shells, remote SSH hosts, and AI coding agents.
+
+No Electron. No tmux wrapper. Just one persistent workspace.
 
 ![Teatime desktop running Neovim, OpenAI Codex, and Antigravity CLI in split panes](docs/assets/teatime-desktop.png)
 
@@ -197,5 +198,14 @@ CI checks the main and fuzz Rust workspaces on dependency changes and weekly.
 It uses `cargo-deny` to check RustSec advisories, licenses, and crate sources.
 GitHub Actions are pinned to full commit SHAs. See the
 [audit commands and coverage](docs/security.md#dependency-audits).
+
+## Inspiration
+
+Teatime was originally inspired by [the story of Rex](https://www.youtube.com/watch?v=-lD7PGHfwZ0),
+a terminal for macOS. Its design also draws inspiration from Terminator and tmux.
+
+Teatime is an independent implementation written from scratch in Rust.
+
+## License
 
 Licensed under the [MIT License](LICENSE).
