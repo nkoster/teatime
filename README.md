@@ -13,6 +13,15 @@ persistent sessions. The headless daemon manages named sessions, each with
 one or more windows and panes. Each server pane has its own shell,
 pseudoterminal (PTY), screen and scrollback.
 
+**Pre-release.** Linux x86_64 and aarch64 are the CI and packaging targets.
+Local verification is on Linux x86_64. macOS and FreeBSD are unverified.
+Tailscale SSH is experimental pending a live tailnet test. Terminal rendering
+implements a subset of xterm behavior. See the [support matrix](docs/packaging.md#support-matrix).
+
+For v0.1.5 and earlier, use the [direct Linux downloads](https://github.com/nkoster/teatime/releases).
+The [installer](docs/packaging.md#linux-installer) requires newer release assets.
+Before updating, review [how to preserve running sessions and roll back](docs/packaging.md#upgrade-and-rollback).
+
 ## Run locally
 
 Build with stable Rust and launch the desktop app:
@@ -124,8 +133,8 @@ browse older pages. See the [operational limits](docs/architecture.md#operationa
 
 Manage remote destinations with `teatime remote add|list|remove|test|install`. Remote
 TTY and GUI clients retry a dropped attachment and receive a fresh screen
-snapshot on success. Use a `tailscale://USER@HOST` destination for Tailscale SSH.
-See the [remote guide](docs/remote.md) for deployment and tailnet setup.
+snapshot on success. Follow the [remote guide](docs/remote.md) to set up
+`teatime proxy` on the destination before testing the connection.
 
 Run `teatime skill setup` to install the Codex workflows for session control,
 migration and remote setup, or pass `--agent` for `claude`, `copilot`, `gemini`,
@@ -143,7 +152,7 @@ directory. A headless build is available with
 `cargo build --release -p teatime --no-default-features`. The independent
 `teatimed --foreground` entry point is also available.
 Run `make package` for host-specific distribution artifacts. See the
-[packaging guide](docs/packaging.md) for Linux, macOS and FreeBSD.
+[packaging guide](docs/packaging.md) for build and runtime requirements.
 
 `teatime config paths` shows the XDG storage locations. Preferences live in
 `config.json` and each server socket has a `desktop-*.json` layout under the
@@ -156,11 +165,6 @@ for overrides with binding source locations and live reload. Use
 `teatime config migrate <tmux|ghostty|herd> --dry-run` to preview an import.
 See the [configuration guide](docs/configuration.md) for the Lua API and import coverage.
 
-Linux x86_64 is the local verification baseline. The platform workflow
-builds and tests Linux on x86_64 and aarch64 (macOS and FreeBSD are not
-currently validated in CI). The ANSI projection implements a subset of xterm
-behavior.
-
 ## Development
 
 ```sh
@@ -168,6 +172,7 @@ cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 cargo build --workspace --release
+python3 .github/workflows/test_docs.py
 cargo check --workspace --all-targets --no-default-features --target x86_64-unknown-linux-musl
 cargo bench -p teatimed --bench terminal
 ```
