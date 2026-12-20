@@ -21,7 +21,7 @@
     curl: {
       raw: `curl -fsSL ${INSTALL_SCRIPT_URL} | sh`,
       html: `<span class="cmd-prompt">$</span><span class="cmd-bin">curl</span> <span class="cmd-flag">-fsSL</span> <span class="cmd-url">${INSTALL_SCRIPT_URL}</span> <span class="cmd-op">|</span> <span class="cmd-bin">sh</span>`,
-      note: "Latest stable with SHA-256 · use direct downloads through v0.1.5",
+      note: "Latest stable · requires a .sha256 file · direct downloads through v0.1.5",
     },
     "tarball-x86": {
       raw: `curl -fLO ${RELEASE_BASE_URL}/teatime-${RELEASE_VERSION}-linux-x86_64.tar.gz`,
@@ -31,7 +31,7 @@
     "tarball-arm": {
       raw: `curl -fLO ${RELEASE_BASE_URL}/teatime-${RELEASE_VERSION}-linux-aarch64.tar.gz`,
       html: `<span class="cmd-prompt">$</span><span class="cmd-bin">curl</span> <span class="cmd-flag">-fLO</span> <span class="cmd-url">${RELEASE_BASE_URL}/teatime-${RELEASE_VERSION}-linux-aarch64.tar.gz</span>`,
-      note: `Linux ARM64 (aarch64) release tarball (${RELEASE_TAG}) · Ubuntu 22.04+ / glibc 2.35+`,
+      note: `Linux ARM64 (aarch64) release tarball (${RELEASE_TAG}) · contains binaries, desktop entry & icon`,
     },
     deb: {
       raw: `curl -fLO ${RELEASE_BASE_URL}/teatime_${RELEASE_VERSION}_amd64.deb && sudo apt install ./teatime_${RELEASE_VERSION}_amd64.deb`,
@@ -51,16 +51,19 @@
 # Full source at ./install.sh (${INSTALL_SCRIPT_URL})
 #
 # 1. Detects Linux architecture (x86_64 or aarch64)
-# 2. Downloads the stable tarball and its .sha256 file unless you select a tag
+# 2. Downloads a tarball and its .sha256 file (latest stable or a selected tag)
 # 3. Checks SHA-256 and both programs' release and protocol versions
-# 4. Installs both programs in ~/.local/bin and optional desktop files in the XDG data directory
-# 5. Restores previous files on replacement errors
+# 4. Stops on download or verification failure without changing channels
+# 5. Installs both programs in ~/.local/bin and optional desktop files in the XDG data directory
+# 6. Attempts rollback on replacement errors and reports backups that need manual recovery
+#
+# Use direct downloads through v0.1.5. Replacing files leaves a running daemon in place.
 #
 # Options:
 #   --version TAG   Select a specific release or pre-release with a checksum
 #   --prefix DIR    Custom install prefix (default: ~/.local)
 #   --no-desktop    Skip desktop launcher & icon
-#   --dry-run       Preview URL and install paths without downloading`;
+#   --dry-run       Preview URLs and prefix without downloading`;
 
   // ---------- Clipboard helper with toast ----------
   let toastTimer = null;
