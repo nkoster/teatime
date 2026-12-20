@@ -1,11 +1,13 @@
 # Architecture
 
-The headless milestone is a daemon with a resident, named single-pane shell and
-a native TTY client. Session persistence is the lifetime of the daemon. A
-disconnect releases the attachment, leaving the PTY, shell and terminal emulator
-running. The Linux milestone requires real PTY I/O, kernel resize, independent
-session and client lifetimes, a fresh screen snapshot on attach, deterministic
-leader reaping, resource cleanup, integration coverage and clean Cargo checks.
+The daemon owns named sessions, each organized into windows and split pane
+trees. Each pane has its own PTY, shell and terminal state. A disconnect
+releases the attachment and leaves the pane running. A shell exit closes its
+pane. The last pane to close ends the session. Stopping the daemon ends all
+its sessions. The Linux milestone requires real PTY I/O, kernel resize,
+independent session and client lifetimes, a fresh screen snapshot on attach,
+deterministic leader reaping, resource cleanup, integration coverage and
+clean Cargo checks.
 
 The workspace has five crates. The dependency direction is:
 
@@ -22,14 +24,15 @@ The workspace has five crates. The dependency direction is:
   independent `teatimed` binary use the same headless daemon library. The
   client's adapter registry installs user-level skills and hooks.
 
-A single asynchronous task owns each PTY, child handle, terminal parser and
-attachment. PTY allocation and shell spawn run on a blocking worker under
-a separate spawn lock. Serialization protects the interval between PTY
-allocation and close-on-exec without blocking lookups, listing or reaping.
-The daemon collects completed session tasks and removes their registry entries.
-Session tasks update state with or without an attachment. The task sends an
-initial snapshot and subsequent terminal-model updates in order over one
-bounded channel. Resize changes the kernel PTY and the model in the same task
+A single asynchronous task owns each pane's PTY, child handle, terminal parser
+and set of attachments. PTY allocation and shell spawn run on a blocking
+worker under a separate spawn lock. Serialization protects the interval
+between PTY allocation and close-on-exec without blocking lookups, listing
+or reaping.
+The daemon collects completed pane tasks and removes their registry entries.
+Pane tasks update state with or without an attachment. Each attachment has
+its own bounded channel for the initial snapshot and subsequent updates.
+Resize changes the kernel PTY and the model in the same task
 and emits a replacement snapshot. Child exit drains up to 128 KiB of immediately
 available data. If the slave closes first, the daemon waits briefly for the
 leader's exit status before terminating a leader that's still running. Explicit
@@ -37,16 +40,12 @@ kill and daemon shutdown bypass the command queue, signal the shell group and
 any confirmed foreground group, reap the leader and close the master.
 The portable cleanup limits are described in [ADR 0004](adr/0004-bounded-lifecycle.md).
 
-The daemon owns named sessions organized into windows and split pane trees,
-with one async task per PTY pane. Clients negotiating `MULTI_ATTACH` can attach
-concurrently to the same pane (up to 8 subscribers) under a deterministic
-minimum-viewport resize policy and independent per-client lag eviction.
-The GUI arranges local and remote views into desktop windows, tabs and splits,
-exposes a UID-verified client-control socket (`-C/--client`) for live `Action`
-dispatch while keeping `teatimed` presentation-free, and consumes the same ANSI
-projection as the TTY. Scrollback requests retrieve history from the session
-owner independently of attach. The OpenSSH adapter relays the existing protocol
-through a remote Unix socket. See [ADR 0005](adr/0005-native-desktop.md),
+The GUI arranges views of local and remote sessions into desktop windows, tabs
+and [splits](desktop.md#splits-and-attachments). It exposes a UID-verified
+client-control socket (`-C/--client`) for live `Action` dispatch and consumes
+the same ANSI projection as the TTY. Scrollback requests retrieve history
+from the pane without taking an attachment. The OpenSSH adapter relays the
+existing protocol through a remote Unix socket. See [ADR 0005](adr/0005-native-desktop.md),
 [ADR 0008](adr/0008-server-multiplexing-and-client-ipc.md), and
 [ADR 0009](adr/0009-deep-scrollback-search-and-terminal-fidelity.md).
 
@@ -57,14 +56,25 @@ bounded queue and current terminal modes. See
 
 ## Operational limits
 
-The daemon admits up to 64 simultaneous connections, 16 sessions, 64 total
-panes (up to 16 windows per session and 16 panes per window), and 8 concurrent
-shared attachments per pane. Each pane retains configurable bounded scrollback
-(default 10,000 lines, configurable 0–50,000 lines, capped at 16 MiB per pane),
-a 16-command mailbox, up to 32 KiB of pending PTY input and sixteen queued display
-messages per attachment, plus a possible message in flight. Grids are bounded to
-500 rows by 1000 columns with checked frame-size fallback. If an attachment's
-display queue fills, the daemon evicts only that lagging connection and keeps
+| Resource | Limits |
+| --- | --- |
+| Server layout | 16 sessions per daemon, 16 windows per session, 16 panes per window, 64 panes total per daemon |
+| Connections | 64 simultaneous connections per daemon, up to 8 shared attachments or one exclusive attachment per pane |
+| Terminal size | 1–500 rows × 1–1000 columns. Shared panes take the minimum of each dimension independently. |
+| Retained scrollback | 10,000 rows per pane by default, configurable from 0 to 50,000 at daemon startup. Up to 16 MiB of stored row data per pane. |
+| History dialog | Up to 512 rows with `SCROLLBACK` or 128 with legacy `HISTORY`, subject to the desktop setting and available rows |
+| Frame size | 4097 bytes per request, 4 MiB per response, 1 MiB per `Capture` response. Counts include the tag and exclude the four-byte length prefix. |
+
+The daemon evicts the oldest rows to stay within both retention limits.
+It counts the UTF-8 bytes in stored rows, including formatting. Spare
+allocation capacity, metadata, screen buffers and queues use additional
+memory. A [scrollback response](protocol.md#scrollback-and-search) can
+reach its byte limit before its row limit. The desktop can fetch more than
+one response for the dialog and load older pages as the user scrolls.
+
+Each pane has a 16-command mailbox and up to 32 KiB of pending PTY input.
+Each attachment can queue sixteen display messages plus one in flight.
+If a display queue fills, the daemon evicts only that lagging connection and keeps
 processing the PTY and healthy peers. Handshake, writes and completion of started
 frames have deadlines. The benchmark measures terminal parsing, deep scrollback
 retention, ANSI projection and server-side search and excludes socket and UI costs.
