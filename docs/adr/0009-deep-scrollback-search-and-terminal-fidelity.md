@@ -22,9 +22,9 @@ would make `Screen::clone()` inside `Terminal::advance` clone 10,000 rows
    SGR-formatted rows). Bound retention by both a configurable line limit
    (`--scrollback` / `TEATIME_SCROLLBACK` / `config.terminal.scrollback_lines`,
    default `10_000`, range `0..=50_000`) and a hard per-pane memory ceiling
-   (`16 MiB`, with `16 KiB` single-row cap). Call `clear_scrollback()` before
-   resizing so `vt100`'s internal unbounded scrollback counter never injects
-   phantom blank rows when growing height.
+   (`16 MiB`, with `16 KiB` single-row cap). The model skips pulling rows
+   from its internal scrollback when its capacity is zero. See
+   [ADR 0024](0024-resize-retention.md).
 
 2. **Negotiated `SCROLLBACK` (bit 5) and `TERMINAL_META` (bit 6) protocol v1 extensions.**
    - `ScrollbackQuery` (tag 31) / `ScrollbackSlice` (tag 32) return paginated

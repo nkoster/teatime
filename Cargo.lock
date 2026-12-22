@@ -2594,6 +2594,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "teatime-vt100"
+version = "0.18.1"
+dependencies = [
+ "itoa",
+ "unicode-width",
+ "vte",
+]
+
+[[package]]
 name = "teatimed"
 version = "0.1.6"
 dependencies = [
@@ -2601,11 +2610,11 @@ dependencies = [
  "regex",
  "teatime-protocol",
  "teatime-unix",
+ "teatime-vt100",
  "tokio",
  "tracing",
  "tracing-subscriber",
  "unicode-width",
- "vt100",
 ]
 
 [[package]]

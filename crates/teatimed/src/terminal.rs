@@ -47,10 +47,6 @@ impl Terminal {
     pub fn resize(&mut self, size: Size) {
         // The resize snapshot establishes a new display baseline for every client.
         self.0.callbacks_mut().finish_synchronized_output();
-        // Clear vt100's internal unbounded scrollback counter before resizing so
-        // growing height never injects phantom blank rows; scrollback is owned
-        // in State::scrollback via on_scroll.
-        self.0.screen_mut().clear_scrollback();
         self.0.set_size(size.rows(), size.cols());
         self.0.callbacks_mut().clear_hyperlinks();
     }
@@ -280,10 +276,10 @@ impl Terminal {
 
     pub fn capture(&self, offset: u32, limit: u16, history: bool) -> (u32, u32, Vec<String>) {
         let screen = self.0.screen();
-        let (height, width) = screen.size();
+        let screen_rows = screen.retained_rows();
         let scrollback = &self.0.callbacks().scrollback.rows;
         let history_rows = if history { scrollback.len() } else { 0 };
-        let total = history_rows + usize::from(height.get());
+        let total = history_rows + screen_rows.len();
         let offset = (offset as usize).min(total);
         let end = total - offset;
         let start = end.saturating_sub(usize::from(limit));
@@ -305,7 +301,7 @@ impl Terminal {
         }
         let first = start.saturating_sub(history_rows);
         let last = end.saturating_sub(history_rows);
-        for row in screen.rows(0, width.get()).skip(first).take(last - first) {
+        for row in screen_rows.skip(first).take(last - first) {
             add(row);
         }
         (total as u32, offset as u32, rows.into())
@@ -1180,6 +1176,84 @@ mod tests {
         client.process(update.as_bytes());
         assert_eq!(client.screen().contents(), "second");
         assert!(terminal.synchronized_output_started().is_none());
+    }
+
+    #[test]
+    fn resize_retains_both_parts_of_a_wrapped_line() {
+        let wide = Size::new(4, 10).unwrap();
+        let narrow = Size::new(4, 8).unwrap();
+        let mut terminal = Terminal::new(wide);
+        terminal.advance(b"abcdefghijkl\r\nnext", false);
+
+        terminal.resize(narrow);
+        assert_eq!(
+            terminal.capture(0, 4, false).2,
+            ["abcdefghij", "kl", "next", ""]
+        );
+        let mut client = vt100::Parser::new(narrow.rows(), narrow.cols(), 0);
+        client.process(terminal.snapshot().as_bytes());
+        assert_eq!(client.screen().contents(), "abcdefgh\nkl\nnext");
+
+        terminal.resize(wide);
+        let mut client = vt100::Parser::new(wide.rows(), wide.cols(), 0);
+        client.process(terminal.snapshot().as_bytes());
+        assert_eq!(client.screen().contents(), "abcdefghijkl\nnext");
+    }
+
+    #[test]
+    fn narrowed_rows_reach_scrollback_with_their_full_contents() {
+        let mut terminal = Terminal::new(Size::new(2, 12).unwrap());
+        terminal.advance("abc界\u{301}suffix\r\nnext".as_bytes(), false);
+        terminal.resize(Size::new(2, 4).unwrap());
+        terminal.advance(b"\r\nnew", false);
+
+        assert_eq!(terminal.history(1), "abc界\u{301}suffix\n");
+    }
+
+    #[test]
+    fn resize_round_trip_preserves_wide_styled_cells_and_cursor() {
+        let wide = Size::new(4, 12).unwrap();
+        let mut terminal = Terminal::new(wide);
+        terminal.advance("abc\x1b[31m界\u{301}\x1b[0msuffix".as_bytes(), false);
+        for width in [4, 1, 8, 3, 12] {
+            terminal.resize(Size::new(4, width).unwrap());
+            assert_eq!(terminal.capture(0, 1, false).2, [""]);
+            assert_eq!(terminal.capture(3, 1, false).2, ["abc界\u{301}suffix"]);
+        }
+        terminal.advance(b"!", false);
+        let mut client = vt100::Parser::new(wide.rows(), wide.cols(), 0);
+        client.process(terminal.snapshot().as_bytes());
+        assert_eq!(client.screen().contents(), "abc界\u{301}suffix!");
+        assert_eq!(
+            client.screen().cell(0, 3).unwrap().fgcolor(),
+            vt100::Color::Idx(1)
+        );
+        assert!(client.screen().cell(0, 4).unwrap().is_wide_continuation());
+    }
+
+    #[test]
+    fn resize_preserves_rows_below_the_cursor_and_respects_clear_screen() {
+        let tall = Size::new(4, 12).unwrap();
+        let small = Size::new(2, 4).unwrap();
+        let mut terminal = Terminal::new(tall);
+        terminal.advance(b"primary-top\r\nprimary-low\x1b[H\x1b[?1049h", false);
+        terminal.advance(b"alternate\x1b[4;1Hbottom-row", false);
+
+        terminal.resize(small);
+        assert_eq!(
+            terminal.capture(0, 4, false).2,
+            ["alternate", "", "", "bottom-row"]
+        );
+        terminal.resize(tall);
+        assert_eq!(terminal.0.screen().contents(), "alternate\n\n\nbottom-row");
+
+        terminal.resize(small);
+        terminal.advance(b"\x1b[2J", false);
+        terminal.resize(tall);
+        assert_eq!(terminal.0.screen().contents(), "");
+        terminal.advance(b"\x1b[?1049l", false);
+        assert_eq!(terminal.0.screen().contents(), "primary-top\nprimary-low");
+        assert_eq!(terminal.scrollback_len(), 0);
     }
 
     #[test]

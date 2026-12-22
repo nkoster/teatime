@@ -385,6 +385,29 @@ fn assert_error(message: Message, expected: ErrorCode) {
     );
 }
 
+#[tokio::test]
+async fn resize_snapshots_restore_columns_after_narrowing() {
+    let mut daemon = Daemon::start().await;
+    let name = "resize-columns".parse::<Name>().unwrap();
+    daemon.create(&name).await;
+    let wide = Size::new(8, 24).unwrap();
+    let narrow = Size::new(8, 12).unwrap();
+    let (mut display, mut peer) = Display::attach(&daemon, &name, wide).await;
+    peer.input(b"printf '\\033[2J\\033[Hresize-preserves-%s\\r\\n' letters; read -r unused\r")
+        .await;
+    display.until(&mut peer, "resize-preserves-letters").await;
+
+    peer.send(Message::Resize(narrow)).await;
+    display.until_size(&mut peer, narrow).await;
+    assert!(display.contents().contains("resize-prese"));
+    assert!(!display.contents().contains("resize-preserves-letters"));
+
+    peer.send(Message::Resize(wide)).await;
+    display.until_size(&mut peer, wide).await;
+    assert!(display.contents().contains("resize-preserves-letters"));
+    daemon.shutdown().await;
+}
+
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn new_terminals_inherit_the_source_shell_working_directory() {

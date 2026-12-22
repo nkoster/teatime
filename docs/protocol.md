@@ -238,9 +238,10 @@ Clients receive the usual ANSI projection and metadata frames.
 ## Capture and pane input
 
 Capture and SendPaneInput require `AGENT_IO` and use single-request connections.
-Capture returns `ScrollbackSlice` with plain rows from the active viewport,
-optionally preceded by retained scrollback. `total_lines` includes the live
-viewport height and counts blank rows. Offset is clamped to that total. The
+Capture returns `ScrollbackSlice` with plain rows from the active screen
+buffer, including columns and lower rows retained outside the viewport after
+a resize. Retained scrollback can optionally precede these rows. `total_lines`
+counts blank rows and offset is clamped to that total. The
 body is capped at 1 MiB including the tag and row lengths. When the selected
 rows exceed that budget, the response keeps the newest complete rows within
 the requested range. Receiving fewer than `min(limit, total_lines - offset)`

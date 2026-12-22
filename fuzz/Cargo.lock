@@ -277,6 +277,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "teatime-vt100"
+version = "0.18.1"
+dependencies = [
+ "itoa",
+ "unicode-width",
+ "vte",
+]
+
+[[package]]
 name = "teatimed"
 version = "0.1.6"
 dependencies = [
@@ -284,11 +293,11 @@ dependencies = [
  "regex",
  "teatime-protocol",
  "teatime-unix",
+ "teatime-vt100",
  "tokio",
  "tracing",
  "tracing-subscriber",
  "unicode-width",
- "vt100",
 ]
 
 [[package]]
@@ -380,17 +389,6 @@ name = "unicode-width"
 version = "0.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ca718471876992059f251e33aafc334346ada08042b7661dd1fe313a9bced557"
-
-[[package]]
-name = "vt100"
-version = "0.18.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "eb05cdd19ae8707bf6a0a269972c07e6358103a7079faec749dec318a5b3dc23"
-dependencies = [
- "itoa",
- "unicode-width",
- "vte",
-]
 
 [[package]]
 name = "vte"

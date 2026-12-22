@@ -13,7 +13,7 @@ tokio = { workspace = true, features = ["macros", "net", "process", "rt-multi-th
 tracing.workspace = true
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt"] }
 unicode-width.workspace = true
-vt100 = { version = "0.18.1", default-features = false }
+vt100 = { package = "teatime-vt100", path = "../vendor/vt100", default-features = false }
 
 [[bench]]
 name = "terminal"

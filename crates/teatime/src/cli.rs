@@ -166,7 +166,7 @@ Read retained scrollback rows above the live terminal viewport.
 const CAPTURE_USAGE: &str =
     "Usage: teatime capture <SESSION | --pane ID> [OPTIONS] [-S TARGET] [--json]
 
-Capture plain terminal rows without attaching or resizing.
+Capture plain terminal rows, including text retained outside the viewport after a resize.
   --history                 Include retained scrollback before the live screen
   -n, --lines N             Maximum rows to retrieve (1–512, default: 100)
   --offset N                Skip this many rows from the bottom (default: 0)";
