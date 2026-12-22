@@ -23,6 +23,11 @@ use tokio::{
 const WAIT: Duration = Duration::from_secs(4);
 static SERIAL: AtomicU32 = AtomicU32::new(0);
 
+enum SessionLeader {
+    Client,
+    Shell,
+}
+
 struct Client {
     child: Child,
     directory: PathBuf,
@@ -33,8 +38,8 @@ struct Client {
 }
 
 impl Client {
-    fn start() -> Self {
-        Self::start_with(|command, directory| {
+    fn start_local(session_leader: SessionLeader) -> Self {
+        Self::start_with(session_leader, |command, directory| {
             command
                 .arg("--socket")
                 .arg(directory.join("control.sock"))
@@ -42,7 +47,10 @@ impl Client {
         })
     }
 
-    fn start_with(configure: impl FnOnce(&mut Command, &std::path::Path)) -> Self {
+    fn start_with(
+        session_leader: SessionLeader,
+        configure: impl FnOnce(&mut Command, &std::path::Path),
+    ) -> Self {
         let directory = loop {
             let path = std::env::temp_dir().join(format!(
                 "teatime-client-{}-{}",
@@ -60,7 +68,21 @@ impl Client {
         let (master, slave) = open_pty();
         let saved = attributes(&slave);
         assert_ne!(saved.c_lflag & libc::ICANON, 0);
-        let mut command = Command::new(env!("CARGO_BIN_EXE_teatime"));
+        let executable = env!("CARGO_BIN_EXE_teatime");
+        let mut command = if matches!(session_leader, SessionLeader::Client) {
+            Command::new(executable)
+        } else {
+            // Darwin revokes the slave when the session leader exits. Keep a
+            // shell as leader until the parent has checked the exited client's TTY.
+            let mut shell = Command::new("/bin/sh");
+            shell.args([
+                "-c",
+                r#""$@"; status=$?; printf client-exited >&0; read -r ack; exit "$status""#,
+                "restore",
+                executable,
+            ]);
+            shell
+        };
         configure(&mut command, &directory);
         command
             .stdin(Stdio::from(slave.try_clone().unwrap()))
@@ -171,6 +193,14 @@ impl Client {
         .unwrap()
     }
 
+    async fn assert_restored_after_exit(&mut self, expected_code: i32) {
+        // Read both markers together since a single PTY read can contain both.
+        self.read_through(b"\x1b[?1049lclient-exited").await;
+        self.assert_restored();
+        self.master.write_all(b"\n").await.unwrap();
+        assert_eq!(self.exit().await.code(), Some(expected_code));
+    }
+
     fn assert_restored(&self) {
         let current = attributes(&self.slave);
         assert_eq!(current.c_iflag, self.saved.c_iflag);
@@ -244,20 +274,18 @@ fn attributes(tty: &File) -> libc::termios {
 
 #[tokio::test]
 async fn truncated_daemon_frame_restores_tty_and_leaves_alternate_screen() {
-    let mut client = Client::start();
+    let mut client = Client::start_local(SessionLeader::Shell);
     let mut writer = client.attach("initial-screen".into()).await;
     client.read_through(b"initial-screen").await;
     assert_eq!(attributes(&client.slave).c_lflag & libc::ICANON, 0);
     writer.write_all(b"\0\0\0\x0f\x0e\0").await.unwrap();
     drop(writer);
-    client.read_through(b"\x1b[?1049l").await;
-    assert_eq!(client.exit().await.code(), Some(1));
-    client.assert_restored();
+    client.assert_restored_after_exit(1).await;
 }
 
 #[tokio::test]
 async fn signal_restores_termios_before_blocked_screen_cleanup() {
-    let mut client = Client::start();
+    let mut client = Client::start_local(SessionLeader::Client);
     let _writer = client.attach("x".repeat(512 * 1024)).await;
     client.read_through(b"xxxxxxxxxxxxxxxx").await;
     assert_eq!(attributes(&client.slave).c_lflag & libc::ICANON, 0);
@@ -305,7 +333,7 @@ async fn ssh_attach_gets_a_fresh_snapshot_after_proxy_loss_without_replaying_inp
 
     let executable = env!("CARGO_BIN_EXE_teatime");
     let mut daemon = None;
-    let mut client = Client::start_with(|command, directory| {
+    let mut client = Client::start_with(SessionLeader::Shell, |command, directory| {
         let socket = directory.join("server.sock");
         let binary_dir = directory.join("bin");
         fs::create_dir(&binary_dir).unwrap();
@@ -418,9 +446,7 @@ exec "$RECONNECT_TEATIME" --socket "$RECONNECT_FIXTURE/server.sock" proxy
         .unwrap();
     client.read_through(b"state=persistent").await;
     client.master.write_all(b"\x1d").await.unwrap();
-    client.read_through(b"\x1b[?1049l").await;
-    assert_eq!(client.exit().await.code(), Some(0));
-    client.assert_restored();
+    client.assert_restored_after_exit(0).await;
 
     drop(daemon);
 }
