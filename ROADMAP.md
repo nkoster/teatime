@@ -1,6 +1,6 @@
 # Teatime roadmap
 
-**Pre-release · v0.1.7 · Roadmap updated 2026-12-21**
+**Pre-release · v0.1.7 · Roadmap updated 2026-12-22**
 
 The next milestone is to validate one Linux release candidate on **x86_64
 and aarch64**. The desktop, headless CLI and daemon are available for
@@ -15,6 +15,7 @@ what has been verified for each platform and transport.
 | [P11](#p11-history-and-unicode-search) | Proposed | Stable History results during output and equivalent Unicode spellings |
 | [P12](#p12-maintenance-and-performance) | Proposed | Protocol examples, GUI maintenance and latency measurements |
 | [P13](#p13-additional-platforms) | Proposed | Native macOS and FreeBSD validation |
+| [P14](#p14-terminal-font-rendering) | Proposed | Match Terminator on Linux and evaluate readability and rendering performance |
 
 [PROJECT.md](PROJECT.md) describes the design goals and the
 [development phases](docs/roadmap.md) give the high-level sequence.
@@ -250,10 +251,12 @@ from 0 to 50,000, with a 16 MiB limit on stored row data per pane.
   current `vt100` model lacks these attributes. Check rendering and preserved
   styles through snapshots, incremental updates and history.
 
-**Deferred rendering and protocol choices.** The GUI batches backgrounds
-and anchors glyphs to terminal columns. Compare glyph caching and shaping
-options such as `cosmic-text` on combining marks, emoji, zero-width joiners
-and fallback fonts. Preserve cell alignment, selection and cursor placement.
+**Rendering.** The GUI batches backgrounds and anchors glyphs to terminal
+columns. [P14](#p14-terminal-font-rendering) covers glyph caching, shaping
+and display scaling while preserving cell alignment and cursor placement.
+Keep `cosmic-text` as an alternative for comparison.
+
+**Deferred protocol choices.**
 Use [P12 measurements](#p12-maintenance-and-performance) to decide whether
 to revisit screen cloning and client-side ANSI parsing. Compare structured
 cell deltas or a different terminal model with the current ANSI projection,
@@ -481,6 +484,60 @@ These proposed improvements address two remaining limitations after P9.
   platform paths, window integration and compositor behavior. Extend CI
   to cover formatting, Clippy, GUI and headless tests and release builds
   for each supported OS and architecture.
+
+## P14 Terminal font rendering
+
+Match the sharpness of Terminator on Linux while preserving the terminal
+grid across displays. Keep egui for the interface and prototype a switchable
+terminal text renderer in the GUI client. The daemon, headless client and
+wire protocol remain unchanged.
+
+### Linux reference and prototype
+
+- [x] Reproduce a 36-cell line from Terminator 2.1.1 with VTE 0.68.0.
+  Separate Pango/Cairo and FreeType experiments matched all 9,108 pixels
+  of the reference screenshot outside Teatime. The broader study compared
+  twelve rendering variants across three fonts and five sizes.
+- [ ] Preserve the original crop, font checksum, library versions and
+  display settings as a reproducible fixture independent of the renderer.
+  Use Fira Mono for Powerline Regular at 14 pt and 96 dpi, 11 × 23 pixel
+  cells, an 18 pixel baseline and `#AAAAAA` text on opaque black.
+- [ ] Extend [font selection](docs/adr/0023-gui-font-selection.md) to check
+  glyph advances when the fixed-pitch flag is unset. Accept the reference
+  font while retaining file validation and rejecting proportional faces.
+- [ ] Rasterize with FreeType into a bounded GPU glyph atlas. Support
+  grayscale and per-channel LCD masks with contrast settings independent
+  of the interface. Use one physical pixel grid for glyphs, the cursor,
+  selections, mouse hit testing, box drawing and Powerline separators.
+- [ ] Compare the final Teatime framebuffer against the fixture with light
+  hinting, horizontal RGB subpixels and FreeType's default LCD filter.
+  Require zero differing RGB values on the reference setup.
+
+### Display and text coverage
+
+- [ ] Respect Linux hinting and subpixel preferences. Use filtered LCD
+  rendering on opaque backgrounds with known RGB or BGR order and 1:1
+  pixel mapping. Fall back to grayscale for transparency, resampling or
+  unknown display geometry.
+- [ ] Test light and dark themes at 88% and 100% opacity and display scales
+  of 100%, 125%, 150% and 200%. Move windows between displays and verify
+  that rebuilding the atlas keeps text, selections and hit targets aligned.
+- [ ] Prototype HarfBuzz shaping on Linux while preserving server-defined
+  cell positions. Check bold, italic, combining marks, wide CJK characters,
+  emoji sequences with zero-width joiners and fallback fonts for clipping
+  and overlap. Evaluate CoreText behind the same rendering interface on
+  native macOS hardware as part of [P13](#p13-additional-platforms).
+
+### Choosing the default
+
+- [ ] Run blind comparisons against Terminator and the current renderer
+  at equal physical size, font and contrast. Record reading time, errors
+  on pairs such as `0/O`, `1/l/I` and `rn/m`, and preference per display.
+- [ ] Measure startup time, atlas memory and p50, p95 and p99 frame times
+  during rapid scrolling with cold and warm caches on the same hardware.
+- [ ] Before changing the default, pass the reference and regression tests
+  and document readability, performance, trade-offs and fallback behavior
+  in an [architecture decision record](docs/adr/).
 
 ## Engineering checks
 
