@@ -16,16 +16,13 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - platform: linux-x86_64
-            runner: ubuntu-22.04
-          - platform: linux-aarch64
-            runner: ubuntu-22.04-arm
-          - platform: macos-aarch64
-            runner: macos-15
-          # Enable Intel after validating Apple Silicon.
-          # - platform: macos-x86_64
-          #   runner: macos-15-intel
+        # Iterate on Apple Silicon only. PRs and manual runs keep full coverage.
+        include: >-
+          ${{ fromJSON(github.event_name == 'push' && github.ref == 'refs/heads/macos-support'
+            && '[{"platform":"macos-aarch64","runner":"macos-15"}]'
+            || '[{"platform":"linux-x86_64","runner":"ubuntu-22.04"},
+                 {"platform":"linux-aarch64","runner":"ubuntu-22.04-arm"},
+                 {"platform":"macos-aarch64","runner":"macos-15"}]') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

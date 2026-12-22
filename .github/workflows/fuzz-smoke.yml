@@ -2,6 +2,8 @@ name: Fuzz smoke
 
 on:
   push:
+    branches-ignore: [macos-support]
+    tags: ['**']
   pull_request:
   workflow_call:
 

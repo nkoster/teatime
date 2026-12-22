@@ -8,6 +8,8 @@ on:
       - 'deny.toml'
       - '.github/workflows/dependency-audit.yml'
   push:
+    branches-ignore: [macos-support]
+    tags: ['**']
     paths:
       - '**/Cargo.toml'
       - '**/Cargo.lock'
