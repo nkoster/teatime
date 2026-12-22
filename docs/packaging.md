@@ -12,7 +12,7 @@ for the commit and architecture you plan to use.
 | Local sessions and desktop | PTY lifecycle in CI. Graphical behavior depends on the display environment. | [Shell I/O, resize, detach and reconnect](../crates/teatimed/tests/headless.rs). Check [X11 and Wayland separately](desktop.md#desktop-acceptance-criteria) on the target system. |
 | OpenSSH | Proxy and reconnect tests use a local SSH stand-in. | [Snapshot after proxy loss](../crates/teatime/tests/restore.rs). [Test the destination](remote.md#test-and-attach) before use. |
 | Tailscale SSH | Experimental. Live tailnet verification is pending. | [Simulated routing and policy refusal](../crates/teatime/tests/commands.rs). Repeat the [setup](remote.md#tailscale-ssh) on two authorized nodes. |
-| macOS Apple Silicon | Experimental native CI on macOS 15. Distribution and GUI behavior remain unverified. | [Platform validation](../.github/workflows/platforms.yml) runs workspace checks and [packages the app](../packaging/package.sh). |
+| macOS Apple Silicon | Experimental native CI on macOS 26. Distribution and GUI behavior remain unverified. | [Platform validation](../.github/workflows/platforms.yml) runs workspace checks and [packages the app](../packaging/package.sh). |
 | macOS Intel and FreeBSD | Unsupported. No native CI or validated distribution. | [Packaging scripts](../packaging/package.sh) only. |
 
 ## Build packages
