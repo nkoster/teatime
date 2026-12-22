@@ -65,7 +65,7 @@ impl Client {
         command
             .stdin(Stdio::from(slave.try_clone().unwrap()))
             .stdout(Stdio::null())
-            .stderr(Stdio::null());
+            .stderr(File::create(directory.join("client.stderr")).unwrap());
         // SAFETY: The child exclusively uses stdin as its new controlling TTY.
         // Both operations are async-signal-safe and do not allocate.
         unsafe {
@@ -107,13 +107,18 @@ impl Client {
         )
         .await
         .unwrap();
-        assert!(matches!(
-            timeout(WAIT, reader.read()).await.unwrap().unwrap(),
-            Some(Message::Attach {
-                size: Size::DEFAULT,
-                ..
-            })
-        ));
+        let request = timeout(WAIT, reader.read()).await.unwrap().unwrap();
+        assert!(
+            matches!(
+                request,
+                Some(Message::Attach {
+                    size: Size::DEFAULT,
+                    ..
+                })
+            ),
+            "expected Attach, got {request:?}, stderr: {}",
+            self.stderr()
+        );
         timeout(
             WAIT,
             write_frame(
@@ -131,13 +136,21 @@ impl Client {
         writer
     }
 
+    fn stderr(&self) -> String {
+        fs::read_to_string(self.directory.join("client.stderr")).unwrap()
+    }
+
     async fn read_through(&self, needle: &[u8]) {
         timeout(WAIT, async {
             let mut output = Vec::new();
             let mut chunk = [0; 4096];
             while !output.windows(needle.len()).any(|window| window == needle) {
                 let count = self.master.read(&mut chunk).await.unwrap();
-                assert!(count > 0);
+                assert!(
+                    count > 0,
+                    "TTY closed before {needle:?}, stderr: {}",
+                    self.stderr()
+                );
                 output.extend_from_slice(&chunk[..count]);
             }
         })

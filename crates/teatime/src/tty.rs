@@ -1,5 +1,5 @@
 use std::{
-    fs::OpenOptions,
+    fs::{File, OpenOptions},
     io::{self, Write},
     mem::MaybeUninit,
     os::{
@@ -17,15 +17,46 @@ pub struct Tty {
     alternate: bool,
 }
 
+fn open_terminal() -> io::Result<File> {
+    let mut options = OpenOptions::new();
+    options
+        .read(true)
+        .write(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY);
+    // Darwin's /dev/tty proxy does not provide the underlying TTY's kqueue
+    // filters. Reopen the device so O_NONBLOCK stays private to this client.
+    #[cfg(target_os = "macos")]
+    for fd in [libc::STDIN_FILENO, libc::STDOUT_FILENO, libc::STDERR_FILENO] {
+        use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+
+        // SAFETY: tcgetpgrp only queries the descriptor and rejects redirected streams.
+        if unsafe { libc::tcgetpgrp(fd) } == -1 {
+            continue;
+        }
+        let mut path = [0u8; libc::PATH_MAX as usize];
+        // SAFETY: ttyname_r writes at most path.len() bytes, including the NUL.
+        if unsafe { libc::ttyname_r(fd, path.as_mut_ptr().cast(), path.len()) } != 0 {
+            continue;
+        }
+        let Ok(name) = std::ffi::CStr::from_bytes_until_nul(&path) else {
+            continue;
+        };
+        let Ok(file) = options.open(OsStr::from_bytes(name.to_bytes())) else {
+            continue;
+        };
+        // SAFETY: The descriptor is live. Darwin rejects TIOCGPGRP for a
+        // terminal other than this process's controlling terminal.
+        if unsafe { libc::tcgetpgrp(file.as_raw_fd()) } != -1 {
+            return Ok(file);
+        }
+    }
+    options.open("/dev/tty")
+}
+
 impl Tty {
     pub fn open() -> io::Result<Self> {
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY)
-            .open("/dev/tty")?;
         Ok(Self {
-            file: PollFile::new(file)?,
+            file: PollFile::new(open_terminal()?)?,
             saved: None,
             alternate: false,
         })
