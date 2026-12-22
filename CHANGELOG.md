@@ -5,6 +5,33 @@ All notable changes to Teatime are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.7] - 2026-12-22
+
+### Changed
+
+- **Terminal selection colors** now swap the foreground and background of
+  selected cells by default, including cells with ANSI colors. Turn off
+  **Reverse selection colors** in **Settings → Themes** to use the theme's
+  selection color.
+
+### Fixed
+
+- **Pane contents survive resizing.** When a pane shrinks, the daemon keeps
+  clipped cells on both the primary and alternate screens and reveals them
+  when the pane grows again. Wide characters stay intact, and
+  `teatime capture` can read rows and columns retained outside the viewport.
+  Existing line breaks are preserved.
+- **Website installer commands** now select the advertised pre-release
+  explicitly. Running the installer without a tag still selects the latest
+  stable release.
+
+### Documentation
+
+- Added a desktop screenshot to the README and website and updated the
+  roadmap with the Linux release validation criteria.
+- Documented terminal resize retention and capture behavior in ADR 0024
+  and the protocol reference.
+
 ## [0.1.6] - 2026-12-20
 
 ### Added
@@ -192,6 +219,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   multi-client attach with backpressure, and Linux release packaging (tarballs
   and `.deb`).
 
+[0.1.7]: https://github.com/nkoster/teatime/compare/v0.1.6...v0.1.7
 [0.1.6]: https://github.com/nkoster/teatime/compare/v0.1.5...v0.1.6
 [0.1.5]: https://github.com/nkoster/teatime/compare/v0.1.4...v0.1.5
 [0.1.4]: https://github.com/nkoster/teatime/compare/v0.1.3...v0.1.4

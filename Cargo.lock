@@ -2541,7 +2541,7 @@ dependencies = [
 
 [[package]]
 name = "teatime"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "eframe",
  "fontique",
@@ -2564,7 +2564,7 @@ dependencies = [
 
 [[package]]
 name = "teatime-config"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "libc",
  "mlua",
@@ -2578,7 +2578,7 @@ dependencies = [
 
 [[package]]
 name = "teatime-protocol"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "proptest",
  "tokio",
@@ -2586,7 +2586,7 @@ dependencies = [
 
 [[package]]
 name = "teatime-unix"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "libc",
  "teatime-protocol",
@@ -2604,7 +2604,7 @@ dependencies = [
 
 [[package]]
 name = "teatimed"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "libc",
  "regex",

@@ -262,14 +262,14 @@ dependencies = [
 
 [[package]]
 name = "teatime-protocol"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "tokio",
 ]
 
 [[package]]
 name = "teatime-unix"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "libc",
  "teatime-protocol",
@@ -287,7 +287,7 @@ dependencies = [
 
 [[package]]
 name = "teatimed"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "libc",
  "regex",
