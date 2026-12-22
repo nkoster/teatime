@@ -703,6 +703,17 @@ impl Settings {
     fn themes(&mut self, ui: &mut Ui, config: &mut Config, chrome: Chrome) {
         chrome.card_frame().show(ui, |ui| {
             theme_selectors(ui, config, chrome);
+            ui.add_space(12.0);
+            setting_row(
+                ui,
+                chrome,
+                "Reverse selection colors",
+                "Swap text and background colors in the selection. Turn off to use the theme's selection color.",
+                CHECKBOX_WIDTH,
+                |ui| {
+                    ui.checkbox(&mut config.terminal.reverse_selection_colors, "");
+                },
+            );
         });
         ui.add_space(12.0);
         let current = selected_theme(ui.ctx(), config).clone();
@@ -2116,6 +2127,7 @@ mod tests {
                     &[
                         "Light theme",
                         "Dark theme",
+                        "Reverse selection colors",
                         "Remove theme",
                         "Background",
                         "Selection",

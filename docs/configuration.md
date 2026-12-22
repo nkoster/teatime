@@ -42,6 +42,12 @@ saved in each theme. Changes apply immediately. Select **Text color** to
 restore the default. In JSON and Lua, set `terminal.cursor_color` to
 `"foreground"`, `"theme"`, or a `"#RRGGBB"` color.
 
+## Terminal selection
+
+Selected terminal cells swap their foreground and background colors by default.
+Set `terminal.reverse_selection_colors` to `false` in JSON or Lua to use the
+theme's selection color.
+
 ## init.lua
 
 ```lua

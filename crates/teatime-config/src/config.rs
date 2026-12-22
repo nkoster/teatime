@@ -134,6 +134,7 @@ pub struct Terminal {
     pub cursor_blink: bool,
     pub confirm_multiline_paste: bool,
     pub copy_on_select: bool,
+    pub reverse_selection_colors: bool,
     pub notify_on_exit: bool,
     pub scrollback_lines: u32,
 }
@@ -152,6 +153,7 @@ impl Default for Terminal {
             cursor_blink: true,
             confirm_multiline_paste: true,
             copy_on_select: false,
+            reverse_selection_colors: true,
             notify_on_exit: true,
             scrollback_lines: teatime_protocol::DEFAULT_SCROLLBACK_LINES,
         }

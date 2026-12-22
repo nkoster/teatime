@@ -78,6 +78,9 @@ press Escape to return to the terminal.
 ## Selection, paste and links
 
 Double-click a word or drag with the left mouse button to select terminal text.
+Selected cells swap their foreground and background colors, including ANSI
+colors. Turn off **Reverse selection colors** in **Settings → Themes** to use
+the theme's selection color.
 Drag selection skips trailing whitespace on each line and preserves indentation
 and spaces within the text. Dragging past the top or bottom edge of a pane
 auto-scrolls through scrollback, and scrolling with the mouse wheel or keyboard

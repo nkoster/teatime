@@ -1087,6 +1087,8 @@ impl Terminal {
                 let line = self.selection.as_ref()?.visible_line(scroll_top, vrow)?;
                 source.selected_columns(line, cols.get(), range)
             }),
+            selection_background: (!style.config.terminal.reverse_selection_colors)
+                .then_some(theme.selection),
             search: style.search.and_then(|(attachment, hits, idx)| {
                 (Some(attachment) == display.attachment()).then_some((hits, idx))
             }),
@@ -2398,6 +2400,7 @@ struct RowRenderContext<'a> {
     global_line: u32,
     theme: &'a Theme,
     selection: Option<Range<u16>>,
+    selection_background: Option<config::Rgb>,
     search: Option<(&'a [SearchMatch], usize)>,
     row_links: &'a [HyperlinkSpan],
     hover_link: Option<&'a HyperlinkSpan>,
@@ -2413,6 +2416,7 @@ fn resolve_cell<'a>(
         global_line,
         theme,
         ref selection,
+        selection_background,
         search,
         row_links,
         hover_link,
@@ -2477,11 +2481,15 @@ fn resolve_cell<'a>(
             fg = rgb(theme.background);
         }
     }
-    if selected {
-        bg_color = rgb(theme.selection);
-    }
     if dim {
         fg = fg.gamma_multiply(0.65);
+    }
+    if selected {
+        if let Some(background) = selection_background {
+            bg_color = rgb(background);
+        } else {
+            std::mem::swap(&mut fg, &mut bg_color);
+        }
     }
     if hover_link
         .is_some_and(|link| link.row == vrow && col >= link.start_col && col < link.end_col)
@@ -2599,6 +2607,27 @@ fn render_block_cursor(
     let scale = painter.pixels_per_point();
     let bounds = rect.round_to_pixels(scale);
     let cursor = painter.with_clip_rect(bounds);
+    if ctx.selection_background.is_none()
+        && ctx
+            .selection
+            .as_ref()
+            .is_some_and(|span| span.contains(&col))
+        && let Some(cell) = cell
+    {
+        // Keep both selected colors visible under the cursor.
+        let outline = if cell.bg == Some(color) {
+            cell.fg
+        } else {
+            color
+        };
+        cursor.rect_stroke(
+            bounds,
+            0,
+            Stroke::new(1.0, outline),
+            egui::StrokeKind::Inside,
+        );
+        return;
+    }
     cursor.rect_filled(bounds, 0, color);
     if let Some(mut cell) = cell.filter(ResolvedCell::has_foreground) {
         // Keep the original rectangle for layout. Only the overlay's color and clip change.
@@ -3743,6 +3772,7 @@ mod tests {
             global_line: 0,
             theme,
             selection: None,
+            selection_background: None,
             search: None,
             row_links: &[],
             hover_link: None,
@@ -3756,6 +3786,66 @@ mod tests {
         assert_eq!(bg_runs.len(), 1);
         assert_eq!(bg_runs[0].start_col, 0);
         assert_eq!(bg_runs[0].end_col, 9);
+    }
+
+    #[test]
+    fn selection_swaps_resolved_colors_in_live_rows_and_scrollback() {
+        let size = Size::new(1, 8).unwrap();
+        let mut parser = vt100::Parser::new(size.rows(), size.cols(), 0);
+        parser.process(
+            "A\x1b[31;44mB\x1b[7m界\x1b[27;2mD\x1b[0;38;2;12;34;56;48;2;78;90;123mX\x1b[0mE"
+                .as_bytes(),
+        );
+        let screen = parser.screen();
+        let cols = size.cols().get();
+        let history = RenderedRow::from_screen_row(screen, 0, cols);
+        let theme = config::fallback_theme(true);
+        let red = rgb(theme.palette[1]);
+        let blue = rgb(theme.palette[4]);
+        let mut ctx = RowRenderContext {
+            vrow: 0,
+            global_line: 0,
+            theme,
+            selection: None,
+            selection_background: None,
+            search: None,
+            row_links: &[],
+            hover_link: None,
+        };
+        for source in [
+            RowSource::Live(screen, 0),
+            RowSource::Scrollback(Some(&history)),
+        ] {
+            // Start the drag on the second half of the wide character.
+            ctx.selection = source.selected_columns(0, cols, &((0, 3)..=(0, 5)));
+            assert_eq!(ctx.selection, Some(2..6));
+            let wide = resolve_cell(&source, 2, &ctx).unwrap();
+            assert!(wide.wide);
+            assert_eq!((wide.fg, wide.bg), (red, Some(blue)));
+
+            ctx.selection = source.selected_columns(0, cols, &((0, 0)..=(0, 5)));
+            for (col, expected) in [
+                (0, (rgb(theme.background), Some(rgb(theme.foreground)))),
+                (1, (blue, Some(red))),
+                (4, (blue, Some(red.gamma_multiply(0.65)))),
+                (
+                    5,
+                    (
+                        Color32::from_rgb(78, 90, 123),
+                        Some(Color32::from_rgb(12, 34, 56)),
+                    ),
+                ),
+                (6, (rgb(theme.foreground), None)),
+            ] {
+                let cell = resolve_cell(&source, col, &ctx).unwrap();
+                assert_eq!((cell.fg, cell.bg), expected, "column {col}");
+            }
+
+            ctx.selection_background = Some(theme.selection);
+            let themed = resolve_cell(&source, 1, &ctx).unwrap();
+            assert_eq!((themed.fg, themed.bg), (red, Some(rgb(theme.selection))));
+            ctx.selection_background = None;
+        }
     }
 
     #[test]
@@ -3785,6 +3875,7 @@ mod tests {
             global_line: 0,
             theme,
             selection: None,
+            selection_background: None,
             search: None,
             row_links: &[],
             hover_link: None,
@@ -3901,6 +3992,7 @@ mod tests {
                             global_line: 0,
                             theme,
                             selection: None,
+                            selection_background: None,
                             search: None,
                             row_links: &[],
                             hover_link: None,
@@ -3965,6 +4057,7 @@ mod tests {
             global_line: 0,
             theme,
             selection: None,
+            selection_background: None,
             search: None,
             row_links: &[],
             hover_link: None,
@@ -4073,6 +4166,7 @@ mod tests {
                     global_line: 0,
                     theme,
                     selection: None,
+                    selection_background: None,
                     search: None,
                     row_links: &[],
                     hover_link: None,
@@ -4128,6 +4222,7 @@ mod tests {
                         global_line: u32::from(vrow),
                         theme,
                         selection: None,
+                        selection_background: None,
                         search: None,
                         row_links: &[],
                         hover_link: None,
@@ -4228,6 +4323,7 @@ mod tests {
                             global_line: u32::from(vrow),
                             theme,
                             selection: None,
+                            selection_background: None,
                             search: None,
                             row_links: &[],
                             hover_link: None,
@@ -4336,6 +4432,7 @@ mod tests {
                     global_line: 0,
                     theme,
                     selection: None,
+                    selection_background: None,
                     search: None,
                     row_links: &[],
                     hover_link: None,
@@ -4577,7 +4674,7 @@ fn middle_click_pastes_scrollback_selection_without_highlighting_live_text() {
     );
     let size = Size::new(4, 40).unwrap();
     let mut parser = vt100::Parser::new(size.rows(), size.cols(), 0);
-    parser.process(b"another-line\r\n\x1b[?2004h");
+    parser.process(b"another-line\r\n\x1b[?2004h\x1b[?25l");
     let screen = Arc::new(parser.screen().clone());
     let (_display_tx, display) = watch::channel(Display {
         status: Status::Attached,
@@ -4669,6 +4766,9 @@ fn middle_click_pastes_scrollback_selection_without_highlighting_live_text() {
         selected.platform_output.commands,
         vec![egui::OutputCommand::TextSelectionSettled(path.into())]
     );
+    assert!(selected.shapes.iter().any(|shape| matches!(
+        &shape.shape, egui::Shape::Rect(rect) if rect.fill == rgb(theme.foreground)
+    )));
 
     let pasted = frame(
         &mut terminal,
@@ -4688,7 +4788,7 @@ fn middle_click_pastes_scrollback_selection_without_highlighting_live_text() {
     assert!(pasted.platform_output.commands.is_empty());
     assert_eq!(terminal.selected_text(&screen), None);
     assert!(!pasted.shapes.iter().any(|shape| matches!(
-        &shape.shape, egui::Shape::Rect(rect) if rect.fill == rgb(theme.selection)
+        &shape.shape, egui::Shape::Rect(rect) if rect.fill == rgb(theme.foreground)
     )));
 }
 
@@ -5261,7 +5361,7 @@ fn drag_selection_persists_across_mouse_wheel_scrolling_and_pages() {
     let size = Size::new(4, 30).unwrap();
     let cols = size.cols().get();
     let mut parser = vt100::Parser::new(size.rows(), size.cols(), 0);
-    parser.process(b"live-0\r\nlive-1\r\nlive-2\r\nlive-3");
+    parser.process(b"live-0\r\nlive-1\r\nlive-2\r\nlive-3\x1b[?25l");
     let screen = Arc::new(parser.screen().clone());
     let (_display_tx, display) = watch::channel(Display {
         status: Status::Attached,
@@ -5419,6 +5519,6 @@ fn drag_selection_persists_across_mouse_wheel_scrolling_and_pages() {
     let live_frame = run(&mut terminal, vec![]);
     assert!(!live_frame.shapes.iter().any(|shape| matches!(
         &shape.shape,
-        egui::Shape::Rect(rect) if rect.fill == rgb(theme.selection)
+        egui::Shape::Rect(rect) if rect.fill == rgb(theme.foreground)
     )));
 }
