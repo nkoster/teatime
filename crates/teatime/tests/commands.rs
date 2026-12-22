@@ -992,9 +992,9 @@ printf 'capture-ready-%s\n' "$(stty size)"
         r#"
 stty -icanon -echo min 1 time 0
 printf '\033[?2004h\033[?1h\r\nraw-input-%s\r\n' ready
-dd bs=1 count=16 2>/dev/null | od -A n -t x1
+dd bs=1 count=16 of=raw-input.bin 2>/dev/null
 stty sane
-printf '\033[?2004l\033[?1l\n'
+printf '\033[?2004l\033[?1l\r\nraw-input-done\r\n'
 "#,
     )
     .unwrap();
@@ -1014,15 +1014,26 @@ printf '\033[?2004l\033[?1l\n'
     .unwrap();
     fixture.json(&["pane", "send-text", &pane, "--", "x"]);
     fixture.json(&["pane", "send-key", &pane, "Up"]);
+    let input = fixture.0.join("raw-input.bin");
     timeout(WAIT, async {
-        while !read()["rows"].as_array().unwrap().iter().any(|row| {
-            row.as_str().unwrap().trim() == "1b 5b 32 30 30 7e 78 1b 5b 32 30 31 7e 1b 4f 41"
-        }) {
+        while !read()["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row == "raw-input-done")
+        {
             sleep(Duration::from_millis(10)).await;
         }
     })
     .await
-    .unwrap();
+    .unwrap_or_else(|_| {
+        panic!(
+            "raw input timed out: {:?}, capture: {}",
+            fs::read(&input),
+            read()
+        )
+    });
+    assert_eq!(fs::read(input).unwrap(), b"\x1b[200~x\x1b[201~\x1bOA");
     fixture.json(&["kill", "agent"]);
     assert!(
         !fixture
