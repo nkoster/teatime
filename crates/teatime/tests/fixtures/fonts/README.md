@@ -1,0 +1,60 @@
+# Terminator reference row
+
+![Original Terminator row](terminator.png)
+
+[terminator.png](terminator.png) contains the original 36 cells from the
+Linux capture on 2026-12-22. Preserve the spelling of `termeniator` in the
+sample. The [measurement record](terminator.json) identifies the source PNG,
+font file, library versions and display settings. Only the opaque row is
+included. Keep this reference independent of Teatime and of any experimental
+renderer.
+
+## Check the fixture
+
+Run the [reference tests](../../font_reference.rs) from the repository root
+on Linux with the default GUI feature. They need no display, installed font
+or original screenshot.
+
+```sh
+cargo test -p teatime --test font_reference
+```
+
+The digest covers 27,324 RGB bytes in row-major order, starting at the top
+left, without alpha or padding. If the original screenshot is available,
+check its SHA-256 against the record and verify the crop independently with
+ImageMagick. The final hash must equal `rgb8_sha256`.
+
+```sh
+sha256sum "$SCREENSHOT"
+convert "$SCREENSHOT" -crop 396x23+56+72 +repage -depth 8 RGB:- | sha256sum
+```
+
+## Compare a capture
+
+Use the recorded font file and face at 14 pt and 96 dpi. The FreeType
+experiment used 1195/64 pixels per em, light hinting, horizontal RGB and the
+default LCD filter. The subpixel order records the Cinnamon preference.
+The physical panel order was not measured.
+
+Draw the following row with no cursor, selection or prompt. Start each glyph
+at column × 11 physical pixels, with the baseline 18 pixels below the top.
+Use `#AAAAAA` on opaque black.
+
+```text
+## Dit is termeniator font rendering
+```
+
+Extract exactly 396 × 23 physical pixels as an opaque 8-bit RGB or RGBA PNG.
+Keep the original scale and channel values. Pass absolute paths to the
+opt-in test because Cargo runs it in the crate directory.
+
+```sh
+TEATIME_REFERENCE_FONT="/path/to/FuraMono-Regular Powerline.otf" \
+TEATIME_CAPTURE_PNG="/path/to/captured-row.png" \
+cargo test -p teatime --test font_reference -- --ignored --exact compare_capture
+```
+
+The test checks the supplied font's SHA-256 and requires zero differing RGB
+channels. The caller must verify which font the renderer actually loaded.
+The regular workspace tests check fixture integrity and comparison sensitivity.
+Testing the final Teatime framebuffer remains a [P14 milestone](../../../../../ROADMAP.md#p14-terminal-font-rendering).
