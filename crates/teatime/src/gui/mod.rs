@@ -3184,7 +3184,11 @@ impl App {
         {
             return handle.id();
         }
-        let data = integration::icon_for_pixels(bucket).unwrap_or_else(|_| (*self.icon).clone());
+        let data = integration::toolbar_icon_for_pixels(bucket).unwrap_or_else(|_| {
+            let mut fallback = (*self.icon).clone();
+            integration::recolor_toolbar_background(&mut fallback);
+            fallback
+        });
         let image = egui::ColorImage::from_rgba_unmultiplied(
             [data.width as usize, data.height as usize],
             &data.rgba,
@@ -4787,7 +4791,7 @@ mod tests {
     #[test]
     fn chrome_bar_uses_single_app_icon_button_regardless_of_decorations() {
         let ctx = egui::Context::default();
-        let data = integration::icon_for_pixels(22).expect("22px icon should decode");
+        let data = integration::toolbar_icon_for_pixels(22).expect("22px icon should decode");
         let image = egui::ColorImage::from_rgba_unmultiplied(
             [data.width as usize, data.height as usize],
             &data.rgba,
