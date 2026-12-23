@@ -35,6 +35,26 @@ selected font and bundled fonts, Teatime loads installed system fonts on
 demand. The selected monospace font determines the terminal grid. If no font
 provides a Braille pattern, Teatime draws it within the cell.
 
+### Experimental Linux terminal renderer
+
+The default renderer is egui. Start a fresh GUI process with
+`TEATIME_TEXT_RENDERER=freetype` for grayscale or
+`TEATIME_TEXT_RENDERER=freetype-rgb` for horizontal RGB. Use RGB only
+with a known RGB panel and 1:1 pixel presentation. Translucent panes use
+grayscale automatically. Set `TEATIME_TEXT_GAMMA` from `0.5` to `2.0`
+to adjust FreeType coverage independently of the interface. The default
+`1.0` preserves coverage. Smaller values make thin strokes heavier.
+
+For example, run `TEATIME_TEXT_RENDERER=freetype-rgb target/release/teatime`.
+An existing GUI process keeps its startup settings when it opens another
+window. Close its windows before switching modes. Server sessions persist.
+
+The [prototype](adr/0025-linux-terminal-text.md) uses desktop OpenGL 3.3
+and the selected terminal font. Regular printable ASCII uses FreeType.
+Styled and complex text keeps the egui fallback. The integer grid may
+change the number of columns or rows. See the [reference test](../crates/teatime/tests/fixtures/fonts/README.md)
+for exact font size and spacing.
+
 ## Terminal cursor
 
 The cursor follows the active terminal theme's default text color. Open

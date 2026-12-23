@@ -6,7 +6,7 @@ license.workspace = true
 
 [features]
 default = ["gui"]
-gui = ["dep:eframe", "dep:fontique", "dep:image", "dep:read-fonts", "dep:vt100", "dep:x11rb"]
+gui = ["dep:eframe", "dep:fontique", "dep:cc", "dep:pkg-config", "dep:image", "dep:read-fonts", "dep:vt100", "dep:x11rb"]
 
 [dependencies]
 eframe = { version = "0.38.0", default-features = false, features = ["clipboard", "default_fonts", "glow", "system_fonts", "wayland", "x11"], optional = true }
@@ -24,6 +24,10 @@ tokio = { workspace = true, features = ["fs", "io-std", "macros", "net", "proces
 tracing.workspace = true
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt"] }
 vt100 = { version = "0.18.1", default-features = false, optional = true }
+
+[build-dependencies]
+cc = { version = "1", optional = true }
+pkg-config = { version = "0.3", optional = true }
 
 [target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dependencies]
 x11rb = { version = "0.13", default-features = false, optional = true }

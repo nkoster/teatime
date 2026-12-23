@@ -37,7 +37,9 @@ Before updating, review [how to preserve running sessions and roll back](docs/pa
 
 ## Run locally
 
-Build with stable Rust and launch the desktop app:
+Use stable Rust. On Linux the GUI build needs a C compiler, `pkg-config`
+and FreeType development headers (`libfreetype-dev` on Ubuntu). See
+[Linux build dependencies](.github/workflows/platforms.yml) for the full list.
 
 ```sh
 cargo build --workspace

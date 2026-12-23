@@ -961,25 +961,20 @@ impl Terminal {
         };
 
         let font = FontId::monospace(style.config.terminal.font_size);
-        let width = painter
-            .layout_no_wrap("M".into(), font.clone(), Color32::WHITE)
-            .size()
-            .x
-            .max(1.0);
-        let height =
-            (style.config.terminal.font_size * style.config.terminal.line_height).max(font.size);
-        let cell = vec2(width, height);
         let pad = f32::from(style.config.appearance.padding);
-        let grid = region.shrink(pad);
-        let desired = Size::new(
-            (grid.height() / height)
-                .floor()
-                .clamp(1.0, f32::from(MAX_ROWS)) as u16,
-            (grid.width() / width)
-                .floor()
-                .clamp(1.0, f32::from(MAX_COLS)) as u16,
-        )
-        .unwrap_or(Size::DEFAULT);
+        let mut text = CellText::new(&font);
+        #[cfg(target_os = "linux")]
+        {
+            text.batch = style.batch.clone();
+        }
+        let layout = text.grid(
+            &painter,
+            region.shrink(pad),
+            style.config.terminal.line_height,
+        );
+        let grid = layout.bounds / layout.scale;
+        let cell = layout.step / layout.scale;
+        let desired = layout.size();
         self.size.send_if_modified(|previous| {
             if *previous == desired {
                 false
@@ -1005,8 +1000,7 @@ impl Terminal {
             None
         };
         let hover_link = pointer.filter(|&pos| grid.contains(pos)).and_then(|pos| {
-            let row = ((pos.y - grid.top()) / cell.y) as u16;
-            let col = ((pos.x - grid.left()) / cell.x) as u16;
+            let (row, col) = layout.position(pos);
             if row >= rows.get() || col >= cols.get() {
                 return None;
             }
@@ -1035,7 +1029,7 @@ impl Terminal {
         }
 
         if matches!(display.status, Status::Attached) {
-            self.interact(ui, &response, screen, &cache, grid, cell, style);
+            self.interact(ui, &response, screen, &cache, layout, style);
         }
         let request = self
             .scroll
@@ -1049,14 +1043,7 @@ impl Terminal {
                 .interact_pointer_pos()
                 .or_else(|| ui.input(|i| i.pointer.latest_pos()));
             if let Some(pointer) = pointer {
-                let point = (
-                    ((pointer.y - grid.top()) / cell.y)
-                        .floor()
-                        .clamp(0.0, f32::from(rows.get() - 1)) as u16,
-                    ((pointer.x - grid.left()) / cell.x)
-                        .floor()
-                        .clamp(0.0, f32::from(cols.get() - 1)) as u16,
-                );
+                let point = layout.clamped_position(pointer, screen);
                 self.update_selection_end(screen, point, cols.get());
             }
         }
@@ -1095,8 +1082,6 @@ impl Terminal {
             row_links,
             hover_link: hover_link.as_ref(),
         };
-        let mut text = CellText::new(&font);
-
         for vrow in 0..rows.get() {
             let row_rect = Rect::from_min_size(
                 grid.min + vec2(0.0, f32::from(vrow) * cell.y),
@@ -1392,29 +1377,20 @@ impl Terminal {
         (response, hover_link.map(|link| link.uri))
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn interact(
         &mut self,
         ui: &mut Ui,
         response: &Response,
         screen: &Screen,
         cache: &ScrollbackCache,
-        grid: Rect,
-        cell: Vec2,
+        layout: CellGrid,
         style: &Presentation<'_>,
     ) {
         let config = style.config;
         let (rows, cols) = screen.size();
-        let position = |pointer: Pos2| {
-            (
-                ((pointer.y - grid.top()) / cell.y)
-                    .floor()
-                    .clamp(0.0, f32::from(rows.get() - 1)) as u16,
-                ((pointer.x - grid.left()) / cell.x)
-                    .floor()
-                    .clamp(0.0, f32::from(cols.get() - 1)) as u16,
-            )
-        };
+        let grid = layout.bounds / layout.scale;
+        let cell = layout.step / layout.scale;
+        let position = |pointer| layout.clamped_position(pointer, screen);
         let events = ui.input(|input| input.events.clone());
         let tracking = config.terminal.mouse_reporting
             && screen.mouse_protocol_mode() != MouseProtocolMode::None;
@@ -2087,6 +2063,8 @@ impl Drop for Terminal {
 }
 
 pub struct Presentation<'a> {
+    #[cfg(target_os = "linux")]
+    pub(super) batch: Option<super::freetype::Batch>,
     pub config: &'a Config,
     pub theme: &'a Theme,
     pub chrome: Chrome,
@@ -2329,7 +2307,40 @@ struct BgRun {
     color: Color32,
 }
 
+// Keep sizes and hit tests in the same units as the renderer. FreeType uses
+// integral physical pixels, egui keeps its existing fractional point metrics.
+#[derive(Clone, Copy)]
+struct CellGrid {
+    bounds: Rect,
+    step: Vec2,
+    scale: f32,
+}
+
+impl CellGrid {
+    fn size(self) -> Size {
+        let cells = self.bounds.size() / self.step;
+        Size::new(
+            cells.y.floor().clamp(1.0, f32::from(MAX_ROWS)) as u16,
+            cells.x.floor().clamp(1.0, f32::from(MAX_COLS)) as u16,
+        )
+        .unwrap_or(Size::DEFAULT)
+    }
+
+    fn position(self, pointer: Pos2) -> (u16, u16) {
+        let offset = (pointer * self.scale - self.bounds.min) / self.step;
+        (offset.y as u16, offset.x as u16)
+    }
+
+    fn clamped_position(self, pointer: Pos2, screen: &Screen) -> (u16, u16) {
+        let (row, col) = self.position(pointer);
+        let (rows, cols) = screen.size();
+        (row.min(rows.get() - 1), col.min(cols.get() - 1))
+    }
+}
+
 struct CellText<'a> {
+    #[cfg(target_os = "linux")]
+    batch: Option<super::freetype::Batch>,
     font: &'a FontId,
     bold_font: FontId,
     ascii: [Option<CellGalley>; 4 * PRINTABLE_ASCII],
@@ -2340,9 +2351,33 @@ impl<'a> CellText<'a> {
     fn new(font: &'a FontId) -> Self {
         Self {
             font,
+            #[cfg(target_os = "linux")]
+            batch: None,
             bold_font: super::fonts::bold_id(font.size),
             ascii: [const { None }; 4 * PRINTABLE_ASCII],
             shapes: Vec::new(),
+        }
+    }
+
+    fn grid(&self, painter: &egui::Painter, bounds: Rect, line_height: f32) -> CellGrid {
+        #[cfg(target_os = "linux")]
+        if let Some(batch) = &self.batch {
+            let scale = painter.pixels_per_point();
+            return CellGrid {
+                bounds: (bounds * scale).round(),
+                step: batch.cell_pixels(),
+                scale,
+            };
+        }
+        let width = painter
+            .layout_no_wrap("M".into(), self.font.clone(), Color32::WHITE)
+            .size()
+            .x
+            .max(1.0);
+        CellGrid {
+            bounds,
+            step: vec2(width, (self.font.size * line_height).max(self.font.size)),
+            scale: 1.0,
         }
     }
 
@@ -2367,6 +2402,10 @@ impl<'a> CellText<'a> {
     }
 
     fn flush_shapes(&mut self, painter: &egui::Painter) {
+        #[cfg(target_os = "linux")]
+        if let Some(batch) = &mut self.batch {
+            batch.flush(painter);
+        }
         if !self.shapes.is_empty() {
             painter.extend(self.shapes.drain(..));
         }
@@ -2645,6 +2684,20 @@ fn paint_cell_foreground(
     cell: &ResolvedCell<'_>,
     text: &mut CellText<'_>,
 ) {
+    #[cfg(target_os = "linux")]
+    if let Some(batch) = &mut text.batch {
+        if !cell.bold && !cell.italic && batch.push(cell.contents, rect.min, cell.fg) {
+            if cell.underline {
+                text.shapes.push(Shape::hline(
+                    rect.round_to_pixels(scale).x_range(),
+                    rect.bottom() - 1.0,
+                    Stroke::new(1.0, cell.fg),
+                ));
+            }
+            return;
+        }
+        batch.flush(painter);
+    }
     if !cell.contents.is_ascii() {
         // Graphics can draw immediately using a different clip rectangle.
         text.flush_shapes(painter);
@@ -3450,6 +3503,8 @@ mod tests {
         let padding = f32::from(config.appearance.padding);
         let region = Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0));
         let mut view = PaneView {
+            #[cfg(target_os = "linux")]
+            renderer: None,
             config: &config,
             theme: palette,
             opacity: 1.0,
@@ -3860,6 +3915,27 @@ mod tests {
         assert!(row.cells[0].bold);
         assert!(row.cells[0].italic);
         assert_eq!(row.cells[0].fg, Color::Idx(1));
+    }
+
+    #[test]
+    fn physical_grid_matches_cell_edges_and_pointer_positions() {
+        for scale in [1.0, 1.25, 1.5, 2.0] {
+            let step = vec2(11., 23.);
+            let bounds = Rect::from_min_size(pos2(7., 13.), vec2(80. * step.x, 24. * step.y));
+            let grid = CellGrid {
+                bounds,
+                step,
+                scale,
+            };
+            assert_eq!(grid.size(), Size::new(24, 80).unwrap());
+            for col in 0..80 {
+                let rect = cell_span_rect(bounds.min / scale, step / scale, 17, col, col + 1);
+                let px = (rect * scale).round();
+                assert_eq!(px.size(), step);
+                assert_eq!(grid.position(px.min / scale), (17, col));
+                assert_eq!(grid.position((px.max - Vec2::splat(1.)) / scale), (17, col));
+            }
+        }
     }
 
     #[test]
@@ -4691,6 +4767,8 @@ fn middle_click_pastes_scrollback_selection_without_highlighting_live_text() {
     let config = Config::default();
     let theme = config::fallback_theme(true);
     let style = Presentation {
+        #[cfg(target_os = "linux")]
+        batch: None,
         config: &config,
         theme,
         chrome: Chrome::new(true),
@@ -4856,6 +4934,8 @@ fn terminal_views_route_input_and_tint_unfocused_panes() {
                 let rect = pane_rects[i];
                 let mut child = ui.new_child(egui::UiBuilder::new().id_salt(i).max_rect(rect));
                 let style = Presentation {
+                    #[cfg(target_os = "linux")]
+                    batch: None,
                     config: &config,
                     theme,
                     chrome: Chrome::new(true),
@@ -5056,6 +5136,8 @@ fn terminal_file_drop_routes_to_active_pane_even_when_unfocused() {
                 let rect = pane_rects[i];
                 let mut child = ui.new_child(egui::UiBuilder::new().id_salt(i).max_rect(rect));
                 let style = Presentation {
+                    #[cfg(target_os = "linux")]
+                    batch: None,
                     config: &config,
                     theme,
                     chrome,
@@ -5201,6 +5283,8 @@ fn drag_selection_auto_scrolls_and_extends_until_mouse_release() {
     let config = Config::default();
     let theme = config::fallback_theme(true);
     let style = Presentation {
+        #[cfg(target_os = "linux")]
+        batch: None,
         config: &config,
         theme,
         chrome: Chrome::new(true),
@@ -5395,6 +5479,8 @@ fn drag_selection_persists_across_mouse_wheel_scrolling_and_pages() {
     let config = Config::default();
     let theme = config::fallback_theme(true);
     let style = Presentation {
+        #[cfg(target_os = "linux")]
+        batch: None,
         config: &config,
         theme,
         chrome: Chrome::new(true),

@@ -1,6 +1,8 @@
 mod ascii_logo;
 mod box_drawing;
 mod fonts;
+#[cfg(target_os = "linux")]
+mod freetype;
 mod instance;
 mod integration;
 mod layout;
@@ -192,6 +194,8 @@ pub fn run(
         styled_appearance: None,
         font_choice: (None, None),
         fonts: None,
+        #[cfg(target_os = "linux")]
+        renderer: None,
         transparency,
         last_glass: None,
         last_decorations: None,
@@ -218,6 +222,10 @@ pub fn run(
         app_name,
         options,
         Box::new(move |creation| {
+            #[cfg(target_os = "linux")]
+            if let Some(gl) = creation.gl.as_deref() {
+                app.renderer = freetype::Renderer::from_env(gl);
+            }
             creation.egui_ctx.set_embed_viewports(false);
             creation.egui_ctx.set_fonts(fonts::definitions(None));
             app.apply_style(&creation.egui_ctx);
@@ -559,6 +567,8 @@ struct SettingsView {
 }
 
 struct App {
+    #[cfg(target_os = "linux")]
+    renderer: Option<freetype::Renderer>,
     paths: Paths,
     socket: PathBuf,
     desktop_file: PathBuf,
@@ -670,8 +680,13 @@ impl eframe::App for DesktopApp {
         lock_app(&self.0).clear_color()
     }
 
-    fn on_exit(&mut self, _: Option<&eframe::glow::Context>) {
-        lock_app(&self.0).shutdown();
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        let mut app = lock_app(&self.0);
+        #[cfg(target_os = "linux")]
+        if let (Some(renderer), Some(gl)) = (app.renderer.take(), _gl) {
+            renderer.destroy(gl);
+        }
+        app.shutdown();
     }
 }
 
@@ -1583,6 +1598,8 @@ impl App {
                     let is_split = zoomed.is_none() && leaves.len() > 1;
                     let find_open = self.find.as_ref().is_some_and(|f| f.window_id == window_id);
                     let mut view = PaneView {
+                        #[cfg(target_os = "linux")]
+                        renderer: self.renderer.as_mut(),
                         config: &self.config,
                         theme,
                         opacity,
@@ -3816,6 +3833,8 @@ fn sidebar_entry(
 }
 
 struct PaneView<'a> {
+    #[cfg(target_os = "linux")]
+    renderer: Option<&'a mut freetype::Renderer>,
     config: &'a Config,
     theme: &'a crate::config::Theme,
     opacity: f32,
@@ -3842,6 +3861,16 @@ impl PaneView<'_> {
                 if let Some(terminal) = self.terminals.get_mut(session) {
                     let is_active = self.active == Some(session);
                     let style = Presentation {
+                        #[cfg(target_os = "linux")]
+                        batch: self.renderer.as_mut().and_then(|renderer| {
+                            let terminal = &self.config.terminal;
+                            renderer.batch(
+                                ui.ctx(),
+                                terminal.font_size,
+                                terminal.line_height,
+                                self.opacity,
+                            )
+                        }),
                         config: self.config,
                         theme: self.theme,
                         chrome: self.chrome,

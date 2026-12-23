@@ -35,7 +35,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y binutils pkg-config libegl1-mesa-dev libgl1-mesa-dev libfontconfig1-dev libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev libx11-dev libxcursor-dev libxi-dev libxrandr-dev
+          sudo apt-get install -y binutils pkg-config libegl1-mesa-dev libgl1-mesa-dev libfontconfig1-dev libfreetype-dev libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev libx11-dev libxcursor-dev libxi-dev libxrandr-dev
       - run: sh .github/workflows/verify.sh
         env:
           RUSTUP_TOOLCHAIN: stable

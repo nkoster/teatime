@@ -2543,10 +2543,12 @@ dependencies = [
 name = "teatime"
 version = "0.1.7"
 dependencies = [
+ "cc",
  "eframe",
  "fontique",
  "image",
  "libc",
+ "pkg-config",
  "read-fonts",
  "serde",
  "serde_json",
