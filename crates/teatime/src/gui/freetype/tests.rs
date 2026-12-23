@@ -131,14 +131,16 @@ fn atlas_reuse_tracks_font_hinting_and_display_with_bounded_eviction() {
     assert_eq!(cache.cache.len(), 2);
 }
 
-fn check_ink(bytes: &[u8], rect: Rect) {
-    assert!(!bytes.is_empty());
-    assert_eq!(bytes.len() % 28, 0);
-    for instance in bytes.chunks_exact(28) {
+fn check_ink(bytes: &[u8], rect: Rect) -> &[[u8; 28]] {
+    let (instances, remainder) = bytes.as_chunks();
+    assert!(remainder.is_empty());
+    assert!(!instances.is_empty());
+    for instance in instances {
         let at = |i: usize| f32::from_ne_bytes(instance[i..i + 4].try_into().unwrap());
         let ink = Rect::from_min_size(pos2(at(0), at(4)), vec2(at(16), at(20)));
         assert!(rect.contains_rect(ink), "{ink:?} in {rect:?}");
     }
+    instances
 }
 
 #[test]
@@ -180,9 +182,8 @@ fn harfbuzz_preserves_cell_spans_through_scale_and_palette_changes() {
                             ),
                             "{text} at {scale} {mask:?}"
                         );
-                        check_ink(&bytes, rect);
-                        let coords = bytes
-                            .chunks_exact(28)
+                        let coords = check_ink(&bytes, rect)
+                            .iter()
                             .flat_map(|b| &b[..24])
                             .copied()
                             .collect::<Vec<_>>();
