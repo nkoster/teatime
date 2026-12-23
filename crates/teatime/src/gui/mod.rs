@@ -151,7 +151,7 @@ pub fn run(
     };
     let (events, inbox) = mpsc::channel(8);
     let (control_tx, control_rx) = mpsc::channel(16);
-    let settings = Settings::new(&preferences);
+    let settings = Settings::new(&preferences, icon.clone());
     let dispatcher = build_dispatcher(&config);
     let shortcut_hints = build_shortcut_hints(&config);
     let label = client_label.or_else(|| std::env::var("TEATIME_CLIENT_LABEL").ok());
@@ -1142,7 +1142,7 @@ impl App {
         }
         if outcome.reload {
             self.reload_config_now(ui.ctx());
-            self.settings = Settings::new(&self.preferences);
+            self.settings = Settings::new(&self.preferences, self.icon.clone());
         }
         if self.preferences != before {
             self.preview_preferences(ui.ctx());

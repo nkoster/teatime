@@ -1,4 +1,7 @@
-use std::path::{Path, PathBuf};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 use eframe::egui::{
     self, Align, Align2, Color32, CornerRadius, FontId, Frame, Layout, Margin, RichText, Sense,
@@ -12,7 +15,7 @@ use super::{
     terminal::rgb,
     theme::{
         Chrome, RADIUS_LG, RADIUS_MD, RADIUS_SM, UI_TEXT_SIZE, destructive_button,
-        draw_hairline_bottom, draw_hairline_right, mark, primary_button, responsive_row,
+        draw_hairline_bottom, draw_hairline_right, primary_button, responsive_row,
         secondary_button, section_heading, setting_row,
     },
 };
@@ -127,11 +130,13 @@ pub struct Settings {
     bind_keys: String,
     bind_action: usize,
     feedback: Option<(String, bool)>,
+    icon: Arc<egui::IconData>,
+    icon_texture: Option<egui::TextureHandle>,
     ascii_logo: AsciiLogo,
 }
 
 impl Settings {
-    pub fn new(config: &Config) -> Self {
+    pub fn new(config: &Config, icon: Arc<egui::IconData>) -> Self {
         Self {
             page: Page::General,
             theme_path: String::new(),
@@ -150,8 +155,22 @@ impl Settings {
             bind_keys: String::new(),
             bind_action: 0,
             feedback: None,
+            icon,
+            icon_texture: None,
             ascii_logo: AsciiLogo::new(),
         }
+    }
+
+    fn icon_id(&mut self, ui: &Ui) -> egui::TextureId {
+        let texture = self.icon_texture.get_or_insert_with(|| {
+            let image = egui::ColorImage::from_rgba_unmultiplied(
+                [self.icon.width as usize, self.icon.height as usize],
+                &self.icon.rgba,
+            );
+            ui.ctx()
+                .load_texture("Teatime", image, egui::TextureOptions::LINEAR)
+        });
+        texture.id()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -179,7 +198,7 @@ impl Settings {
             )
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    mark(ui, chrome, 24.0);
+                    ui.image((self.icon_id(ui), vec2(24.0, 24.0)));
                     ui.add_space(4.0);
                     ui.label(
                         RichText::new("Settings")
@@ -1132,6 +1151,7 @@ impl Settings {
         let mut open_url = None;
         let theme = selected_theme(ui.ctx(), effective);
         self.ascii_logo.show(ui, chrome, theme);
+        let icon = self.icon_id(ui);
 
         ui.add_space(12.0);
         chrome.card_frame().show(ui, |ui| {
@@ -1140,7 +1160,7 @@ impl Settings {
                 [180.0, 104.0],
                 |ui| {
                     ui.horizontal(|ui| {
-                        mark(ui, chrome, 28.0);
+                        ui.image((icon, vec2(28.0, 28.0)));
                         ui.vertical(|ui| {
                             ui.horizontal_wrapped(|ui| {
                                 ui.label(
@@ -2004,7 +2024,7 @@ mod tests {
         };
         let effective = Config::default();
         let mut config = effective.clone();
-        let mut settings = Settings::new(&config);
+        let mut settings = Settings::new(&config, integration::icon().unwrap());
         settings.page = Page::Layout;
 
         let chrome = Chrome::new(true);
@@ -2160,7 +2180,7 @@ mod tests {
                 chrome.apply(&ctx, super::super::theme::terminal_text_transfer(&theme));
                 let mut config = effective.clone();
                 let mut fonts = Some(SystemFonts::default());
-                let mut settings = Settings::new(&config);
+                let mut settings = Settings::new(&config, integration::icon().unwrap());
                 settings.page = page;
                 settings.theme_edit = Some(theme.clone());
 
@@ -2244,7 +2264,7 @@ mod tests {
             super::super::theme::terminal_text_transfer(selected_theme(&ctx, &effective)),
         );
         let mut config = effective.clone();
-        let mut settings = Settings::new(&config);
+        let mut settings = Settings::new(&config, integration::icon().unwrap());
         settings.page = Page::Typography;
         let mut fonts = Some(SystemFonts::default());
 
@@ -2346,7 +2366,7 @@ mod tests {
             super::super::theme::terminal_text_transfer(selected_theme(&ctx, &effective)),
         );
         let mut config = effective.clone();
-        let mut settings = Settings::new(&config);
+        let mut settings = Settings::new(&config, integration::icon().unwrap());
         settings.page = Page::About;
         let mut fonts = Some(SystemFonts::default());
 
