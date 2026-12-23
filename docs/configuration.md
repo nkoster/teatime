@@ -14,6 +14,11 @@ The interface defaults to the dark color scheme. Use **Settings → General →
 Color scheme** to choose Light or Automatic. The terminal uses its own
 `appearance.terminal_scheme` setting.
 
+Menus, tab titles and dialogs use the bundled Cantarell font. Light
+hinting aligns horizontal strokes to pixel rows while preserving the
+spacing between letters. This applies automatically at each display
+scale, independently of the selected terminal font and renderer.
+
 ## Terminal font
 
 Open **Settings → Typography & Cursor** to choose an installed monospace
