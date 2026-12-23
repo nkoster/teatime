@@ -18,7 +18,7 @@ REFERENCE = json.loads((HERE / "terminator.json").read_text())
 BIN = Path(os.environ.get("CARGO_TARGET_DIR", "target")) / "debug"
 
 
-def capture(client, size):
+def capture(client, size, padding):
     connection = display.Display()
     root = connection.screen().root
     clients = connection.intern_atom("_NET_CLIENT_LIST")
@@ -48,7 +48,7 @@ def capture(client, size):
                 continue
             # Wait for the shell's black background and two identical frames.
             # The expected pixels are only consulted after capture.
-            frame = window.get_image(8, 8, *size, X.ZPixmap, 0xffffffff)
+            frame = window.get_image(padding, padding, *size, X.ZPixmap, 0xffffffff)
             actual = Image.frombytes("RGB", size, frame.data, "raw", "BGRX")
             if actual.getpixel((0, 0)) == (0, 0, 0) and actual.getbbox():
                 if frame.data == previous:
@@ -68,21 +68,23 @@ def stop(process):
         process.wait()
 
 
-def run(work, font, size):
+def run(work, font, size, *, scale=1, mode="freetype-rgb", opacity=1, theme="dark",
+        text=REFERENCE["text"]):
     shell = work / "row"
     shell.write_text(
         "#!/bin/sh\nprintf '\\033[?25l\\033[38;2;170;170;170;48;2;0;0;0m%s  ' "
-        + shlex.quote(REFERENCE["text"]) + "\nexec sleep 30\n"
+        + shlex.quote(text) + "\nexec sleep 30\n"
     )
     shell.chmod(0o700)
     env = dict(os.environ, SHELL=str(shell), XDG_CONFIG_HOME=str(work),
                XDG_STATE_HOME=str(work), XDG_RUNTIME_DIR=str(work), XDG_CACHE_HOME=str(work),
-               WINIT_X11_SCALE_FACTOR="1", TEATIME_TEXT_RENDERER="freetype-rgb",
+               WINIT_X11_SCALE_FACTOR=str(scale), TEATIME_TEXT_RENDERER=mode,
                TEATIME_TEXT_GAMMA="1")
     env.pop("WAYLAND_DISPLAY", None)
     (work / "teatime").mkdir()
     (work / "teatime/config.json").write_text(json.dumps({
-        "appearance": {"toolbar": "below", "padding": 8, "interface": "classic"},
+        "appearance": {"toolbar": "below", "padding": 8, "interface": "glass" if opacity < 1 else "classic",
+                       "terminal_scheme": theme, "opacity": opacity},
         "terminal": {"font_file": str(font), "font_size": 14 * 96 / 72, "line_height": 1.23}
     }))
     socket = work / "server.sock"
@@ -95,7 +97,7 @@ def run(work, font, size):
             time.sleep(0.01)
         client = subprocess.Popen([BIN / "teatime", "--socket", socket, "gui"], env=env)
         try:
-            return capture(client, size)
+            return capture(client, size, round(8 * scale))
         finally:
             stop(client)
     finally:

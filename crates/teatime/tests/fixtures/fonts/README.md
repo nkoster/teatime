@@ -82,3 +82,44 @@ The test checks the supplied font's SHA-256 and requires zero differing RGB
 channels. The caller must verify which font the renderer actually loaded.
 The regular workspace tests check fixture integrity and comparison sensitivity.
 The live window test is opt-in and needs the recorded font.
+
+## Display and text matrix
+
+On the reference X11 setup, enable desktop compositing, use Xft RGB and
+slight hinting, install Droid Sans Fallback and Noto Color Emoji and keep
+the test window fully on one untransformed output. With the debug binaries
+and reference font from the capture procedure, run
+
+```sh
+python3 -B crates/teatime/tests/fixtures/fonts/matrix.py
+TEATIME_CJK_FONT=/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf \
+    cargo test -p teatime --bin teatime gui::freetype -- --include-ignored
+```
+
+The [matrix](matrix.py) starts a separate foreground daemon and window for
+each case. The first row uses neutral text on black to detect LCD coverage.
+The second uses the active theme and separates bold, italic, a combining
+accent, a wide CJK character, a joined emoji and a final X with empty
+columns. The test checks for visible ink in each span, empty gaps, light
+and dark backgrounds and distinct opacity results. It cannot distinguish
+a missing-glyph symbol from the intended glyph. The separate Rust test
+checks actual CJK fallback through a supplied outline font.
+
+On 2026-12-23 all 16 combinations of Paper and Obsidian, 88% and 100%
+opacity and the four X11 scale overrides passed on one Linux Mint display.
+
+| Window scale | Cell pixels | Opaque coverage | 88% coverage |
+| --- | --- | --- | --- |
+| 100% | 11 × 23 | RGB | Gray |
+| 125% | 14 × 29 | Gray | Gray |
+| 150% | 17 × 34 | Gray | Gray |
+| 200% | 22 × 46 | RGB | Gray |
+
+The original X11 comparison still matched all 27,324 channels.
+The scale override changes window metrics on the same display. Unit tests
+simulate different output orders, straddling a boundary and atlas rebuilds.
+A physical mixed-DPI move remains to be tested. Move a window with selected
+text across the boundary in both directions. Check the same word under the
+pointer after each resize, cursor and selection edges, box lines and
+Powerline triangles. Confirm gray coverage during the crossing and the
+correct order after settling on each known panel.
