@@ -7,6 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.9] - 2026-12-23
+
+### Added
+
+- **Multi-size and scalable application icons.** Added a scalable SVG and
+  optically tuned PNG icon sizes from 16×16 to 512×512. Teatime publishes
+  multi-size X11 window icons and installs the full hicolor icon set in
+  packages and the Linux installer.
+
+### Changed
+
+- **Default dark theme renamed to Teatime.** The default dark theme is now
+  **Teatime** with a `#000000` terminal background. Existing JSON and Lua
+  configurations referencing `Obsidian` migrate automatically unless a
+  custom `Obsidian` theme is defined.
+- **Unified Classic application icon.** Removed the icon picker and runtime
+  recoloring, using the Classic icon across windows, launchers, the toolbar
+  sidebar button, Settings and About. Legacy `appearance.icon` entries are
+  ignored on load.
+
 ### Fixed
 
 - **History during continuous output.** The CLI and desktop now read one
@@ -16,6 +36,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Unicode search.** Find and `teatime search` match composed and decomposed
   accents in case-insensitive literal searches. Highlights and excerpts
   preserve the original terminal cells and text.
+- **Settings layout and typography.** Settings text now matches menu
+  typography and wraps long navigation labels.
 
 ## [0.1.8] - 2026-12-23
 
@@ -260,7 +282,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   multi-client attach with backpressure, and Linux release packaging (tarballs
   and `.deb`).
 
-[Unreleased]: https://github.com/nkoster/teatime/compare/v0.1.8...HEAD
+[Unreleased]: https://github.com/nkoster/teatime/compare/v0.1.9...HEAD
+[0.1.9]: https://github.com/nkoster/teatime/compare/v0.1.8...v0.1.9
 [0.1.8]: https://github.com/nkoster/teatime/compare/v0.1.7...v0.1.8
 [0.1.7]: https://github.com/nkoster/teatime/compare/v0.1.6...v0.1.7
 [0.1.6]: https://github.com/nkoster/teatime/compare/v0.1.5...v0.1.6

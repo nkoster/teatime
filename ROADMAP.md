@@ -1,6 +1,6 @@
 # Teatime roadmap
 
-**Pre-release · v0.1.8 · Roadmap updated 2026-12-23**
+**Pre-release · v0.1.9 · Roadmap updated 2026-12-23**
 
 The next milestone is to validate one Linux release candidate on **x86_64
 and aarch64**. The desktop, headless CLI and daemon are available for
@@ -12,7 +12,7 @@ what has been verified for each platform and transport.
 | [P0–P8](#product-milestones) | Core features implemented, follow-ups open | Core features, native desktop, remote access and automation |
 | [P9](#p9-reliability-and-release-preparation) | Implemented in v0.1.6 | Correctness fixes, installer, documentation and candidate workflow |
 | [P10](#p10-linux-release-validation) | Open | Validate the candidate packages and record the joint release decision |
-| [P11](#p11-history-and-unicode-search) | Implemented, unreleased | Stable History results during output and equivalent Unicode spellings |
+| [P11](#p11-history-and-unicode-search) | Implemented in v0.1.9 | Stable History results during output and equivalent Unicode spellings |
 | [P12](#p12-maintenance-and-performance) | Proposed | Protocol examples, GUI maintenance and latency measurements |
 | [P13](#p13-additional-platforms) | Proposed | Native macOS and FreeBSD validation |
 | [P14](#p14-terminal-font-rendering) | Linux display matrix verified | Match Terminator on Linux and evaluate readability and rendering performance |
