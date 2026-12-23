@@ -26,7 +26,7 @@ tracing-subscriber = { version = "0.3", default-features = false, features = ["f
 vt100 = { version = "0.18.1", default-features = false, optional = true }
 
 [build-dependencies]
-cc = { version = "1", optional = true }
+cc = { version = "1.6", optional = true }
 pkg-config = { version = "0.3", optional = true }
 
 [target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dependencies]
