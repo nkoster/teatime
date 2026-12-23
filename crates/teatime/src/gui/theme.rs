@@ -458,7 +458,6 @@ pub fn modal_shell(
 pub fn section_heading(ui: &mut Ui, chrome: Chrome, title: &str) {
     ui.label(
         RichText::new(title.to_uppercase())
-            .size(10.5)
             .strong()
             .color(chrome.text_faint),
     );
@@ -498,13 +497,9 @@ pub(super) fn setting_row(
     control: impl FnOnce(&mut Ui),
 ) {
     let label = |ui: &mut Ui| {
-        ui.label(RichText::new(title).size(13.5).color(chrome.text));
+        ui.label(RichText::new(title).color(chrome.text));
         if !description.is_empty() {
-            ui.label(
-                RichText::new(description)
-                    .size(12.0)
-                    .color(chrome.text_muted),
-            );
+            ui.label(RichText::new(description).color(chrome.text_muted));
         }
     };
     responsive_row(ui, [160.0, control_width], label, control);

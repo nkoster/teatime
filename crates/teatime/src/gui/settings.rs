@@ -11,9 +11,9 @@ use super::{
     integration,
     terminal::rgb,
     theme::{
-        Chrome, RADIUS_LG, RADIUS_MD, RADIUS_SM, destructive_button, draw_hairline_bottom,
-        draw_hairline_right, mark, primary_button, responsive_row, secondary_button,
-        section_heading, setting_row,
+        Chrome, RADIUS_LG, RADIUS_MD, RADIUS_SM, UI_TEXT_SIZE, destructive_button,
+        draw_hairline_bottom, draw_hairline_right, mark, primary_button, responsive_row,
+        secondary_button, section_heading, setting_row,
     },
 };
 use crate::{
@@ -251,7 +251,6 @@ impl Settings {
                         ui.add_space(2.0);
                         ui.label(
                             RichText::new(self.page.subtitle())
-                                .size(13.0)
                                 .color(chrome.text_muted),
                         );
                         if has_lua && self.page != Page::About {
@@ -266,7 +265,6 @@ impl Settings {
                                         RichText::new(
                                             "Changes save to config.json. Settings declared in init.lua take precedence.",
                                         )
-                                        .size(12.0)
                                         .color(chrome.text),
                                     );
                                 });
@@ -302,7 +300,7 @@ impl Settings {
 
                         if let Some((message, is_error)) = &self.feedback {
                             ui.add_space(14.0);
-                            ui.label(RichText::new(message).size(12.5).color(if *is_error {
+                            ui.label(RichText::new(message).color(if *is_error {
                                 chrome.status_danger
                             } else {
                                 chrome.status_ok
@@ -322,7 +320,6 @@ impl Settings {
                                         |ui| {
                                             ui.label(
                                                 RichText::new(error)
-                                                    .size(12.5)
                                                     .color(chrome.status_danger),
                                             );
                                         },
@@ -579,9 +576,7 @@ impl Settings {
                                         .color(chrome.text),
                                 );
                                 ui.label(
-                                    RichText::new(binding.action.name())
-                                        .size(12.5)
-                                        .color(chrome.text_muted),
+                                    RichText::new(binding.action.name()).color(chrome.text_muted),
                                 );
                             });
                         },
@@ -611,11 +606,7 @@ impl Settings {
                     active_bindings(ui, chrome, &active);
                 }
                 Err(error) => {
-                    ui.label(
-                        RichText::new(error.to_string())
-                            .size(12.5)
-                            .color(chrome.status_danger),
-                    );
+                    ui.label(RichText::new(error.to_string()).color(chrome.status_danger));
                 }
             }
         });
@@ -779,7 +770,7 @@ impl Settings {
                             fonts
                                 .layout_no_wrap(
                                     title.into(),
-                                    FontId::proportional(12.5),
+                                    FontId::proportional(UI_TEXT_SIZE),
                                     chrome.text_muted,
                                 )
                                 .size()
@@ -793,17 +784,13 @@ impl Settings {
                             Layout::left_to_right(Align::Center),
                             |ui| {
                                 ui.color_edit_button_srgb(&mut color.0).on_hover_text(title);
-                                ui.label(RichText::new(title).size(12.5).color(chrome.text_muted));
+                                ui.label(RichText::new(title).color(chrome.text_muted));
                             },
                         );
                     }
                 });
                 ui.add_space(8.0);
-                ui.label(
-                    RichText::new("ANSI palette (0–15)")
-                        .size(12.0)
-                        .color(chrome.text_muted),
-                );
+                ui.label(RichText::new("ANSI palette (0–15)").color(chrome.text_muted));
                 ui.horizontal_wrapped(|ui| {
                     for (index, color) in draft.palette.iter_mut().enumerate() {
                         ui.color_edit_button_srgb(&mut color.0)
@@ -907,7 +894,6 @@ impl Settings {
                 RichText::new(
                     "Use an OpenSSH alias, user@host, ssh://host, or tailscale://node. The remote host needs Teatime on PATH.",
                 )
-                .size(12.5)
                 .color(chrome.text_muted),
             );
             ui.add_space(10.0);
@@ -915,7 +901,6 @@ impl Settings {
             if config.remote_hosts.is_empty() {
                 ui.label(
                     RichText::new("No remote hosts configured yet.")
-                        .size(12.5)
                         .color(chrome.text_faint),
                 );
             } else {
@@ -933,7 +918,6 @@ impl Settings {
                                     ui.horizontal_wrapped(|ui| {
                                         ui.label(
                                             RichText::new(&remote.label)
-                                                .size(13.0)
                                                 .strong()
                                                 .color(chrome.text),
                                         );
@@ -1019,14 +1003,9 @@ impl Settings {
                 },
             );
             ui.add_space(12.0);
-            ui.label(
-                RichText::new("Custom Unix socket path")
-                    .size(13.0)
-                    .color(chrome.text),
-            );
+            ui.label(RichText::new("Custom Unix socket path").color(chrome.text));
             ui.label(
                 RichText::new("Leave empty to use the default XDG runtime socket.")
-                    .size(12.0)
                     .color(chrome.text_muted),
             );
             ui.add_space(6.0);
@@ -1082,7 +1061,7 @@ impl Settings {
                     ui,
                     [180.0, 56.0],
                     |ui| {
-                        ui.label(RichText::new(label).size(12.5).color(chrome.text_muted));
+                        ui.label(RichText::new(label).color(chrome.text_muted));
                         ui.label(
                             RichText::new(&text)
                                 .monospace()
@@ -1185,9 +1164,7 @@ impl Settings {
                                     });
                             });
                             ui.label(
-                                RichText::new("It's terminal o'clock!")
-                                    .size(12.0)
-                                    .color(chrome.text_muted),
+                                RichText::new("It's terminal o'clock!").color(chrome.text_muted),
                             );
                         });
                     });
@@ -1225,7 +1202,7 @@ impl Settings {
                     ui,
                     [88.0, 60.0],
                     |ui| {
-                        ui.label(RichText::new(label).size(12.5).color(chrome.text_muted));
+                        ui.label(RichText::new(label).color(chrome.text_muted));
                     },
                     |ui| {
                         ui.label(
@@ -1280,7 +1257,19 @@ fn nav_item_with_badge(
     label: &str,
     badge: Option<&str>,
 ) -> bool {
-    let desired = vec2(ui.available_width(), 28.0);
+    const PADDING: f32 = 10.0;
+    let color = if selected {
+        chrome.text
+    } else {
+        chrome.text_muted
+    };
+    let label = ui.painter().layout(
+        label.into(),
+        FontId::proportional(UI_TEXT_SIZE),
+        color,
+        ui.available_width() - 2.0 * PADDING,
+    );
+    let desired = vec2(ui.available_width(), 28.0_f32.max(label.size().y + 8.0));
     let (rect, response) = ui.allocate_exact_size(desired, Sense::click());
     if selected {
         ui.painter()
@@ -1294,20 +1283,17 @@ fn nav_item_with_badge(
         ui.painter()
             .rect_filled(rect, CornerRadius::same(RADIUS_SM), chrome.surface_hover);
     }
-    ui.painter().text(
-        pos2(rect.left() + 10.0, rect.center().y),
-        Align2::LEFT_CENTER,
+    ui.painter().galley(
+        pos2(
+            rect.left() + PADDING,
+            rect.center().y - label.size().y * 0.5,
+        ),
         label,
-        FontId::proportional(13.0),
-        if selected {
-            chrome.text
-        } else {
-            chrome.text_muted
-        },
+        color,
     );
     if let Some(badge) = badge {
         ui.painter().text(
-            pos2(rect.right() - 10.0, rect.center().y),
+            pos2(rect.right() - PADDING, rect.center().y),
             Align2::RIGHT_CENTER,
             badge,
             FontId::monospace(11.0),
@@ -1326,14 +1312,9 @@ fn nav_item_with_badge(
 fn layout_page(ui: &mut Ui, config: &mut Config, chrome: Chrome) {
     chrome.card_frame().show(ui, |ui| {
         section_heading(ui, chrome, "Tab bar & canvas");
-        ui.label(
-            RichText::new("Chrome bar placement")
-                .size(13.5)
-                .color(chrome.text),
-        );
+        ui.label(RichText::new("Chrome bar placement").color(chrome.text));
         ui.label(
             RichText::new("Move the tab strip without disturbing open split panes.")
-                .size(12.0)
                 .color(chrome.text_muted),
         );
         ui.add_space(8.0);
@@ -1424,7 +1405,6 @@ fn behavior_page(ui: &mut Ui, config: &mut Config, chrome: Chrome) {
             RichText::new(
                 "Scroll inline with the mouse wheel or Shift+PageUp/PageDown, or search history with Find.",
             )
-            .size(12.0)
             .color(chrome.text_faint),
         );
     });
@@ -1543,11 +1523,7 @@ fn active_bindings(ui: &mut Ui, chrome: Chrome, bindings: &[ActiveBinding]) {
                     .color(chrome.text_faint),
             );
         }
-        ui.label(
-            RichText::new(binding.source.to_string())
-                .size(11.5)
-                .color(chrome.text_faint),
-        );
+        ui.label(RichText::new(binding.source.to_string()).color(chrome.text_faint));
     };
 
     const GAP: f32 = 12.0;
@@ -1559,12 +1535,7 @@ fn active_bindings(ui: &mut Ui, chrome: Chrome, bindings: &[ActiveBinding]) {
             .spacing([GAP, 6.0])
             .show(ui, |ui| {
                 for col in ["Keys", "Action", "Args", "Source"] {
-                    ui.label(
-                        RichText::new(col)
-                            .size(11.5)
-                            .strong()
-                            .color(chrome.text_muted),
-                    );
+                    ui.label(RichText::new(col).strong().color(chrome.text_muted));
                 }
                 ui.end_row();
                 for binding in bindings {
@@ -1635,7 +1606,7 @@ fn segmented_choices<T: Copy + PartialEq>(
                 for (candidate, label) in choices {
                     let active = *value == *candidate;
                     let response = ui.add(
-                        egui::Button::new(RichText::new(*label).size(12.5).color(if active {
+                        egui::Button::new(RichText::new(*label).color(if active {
                             chrome.text
                         } else {
                             chrome.text_muted
@@ -1719,7 +1690,7 @@ fn toolbar_picker(ui: &mut Ui, chrome: Chrome, value: &mut Toolbar) {
                 {
                     *value = position;
                 }
-                ui.label(RichText::new(label).size(11.5).color(if selected {
+                ui.label(RichText::new(label).color(if selected {
                     chrome.text
                 } else {
                     chrome.text_muted
@@ -1747,7 +1718,7 @@ fn theme_selectors(ui: &mut Ui, config: &mut Config, chrome: Chrome) {
         .map(|theme| theme.name.clone())
         .collect::<Vec<_>>();
     let show_selector = |ui: &mut Ui, label: &str, selected: &mut String| {
-        ui.label(RichText::new(label).size(12.0).color(chrome.text_muted));
+        ui.label(RichText::new(label).color(chrome.text_muted));
         if let Some(name) = settings_combo(ui, label, selected, ui.available_width(), |ui| {
             names
                 .iter()
@@ -1813,7 +1784,6 @@ fn theme_preview(ui: &mut Ui, theme: &Theme, cursor_color: Rgb, chrome: Chrome, 
                         ui.add(
                             egui::Label::new(
                                 RichText::new(&theme.name)
-                                    .size(12.5)
                                     .color(rgb(theme.foreground))
                                     .strong(),
                             )
@@ -1992,6 +1962,40 @@ mod tests {
     use super::*;
 
     #[test]
+    fn settings_labels_use_the_context_menu_font() {
+        let ctx = egui::Context::default();
+        ctx.set_fonts(super::super::fonts::definitions(None));
+        let chrome = Chrome::new(true);
+        let mut config = Config::default();
+        config.appearance.interface = Interface::Glass;
+        chrome.apply(
+            &ctx,
+            super::super::theme::terminal_text_transfer(selected_theme(&ctx, &config)),
+        );
+        let mut output = ctx.run_ui(Default::default(), |ui| {
+            super::super::theme::menu_item(ui, chrome, "Copy", None);
+            nav_item(ui, chrome, true, "General");
+            appearance(ui, &mut config, chrome);
+        });
+        output.textures_delta.clear();
+        let font = |label: &str| {
+            output
+                .shapes
+                .iter()
+                .find_map(|clipped| match &clipped.shape {
+                    egui::Shape::Text(text) if text.galley.text() == label => {
+                        Some(&text.galley.job.sections[0].format.font_id)
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("missing {label}"))
+        };
+        for label in ["General", "COLOR SCHEME", "Automatic", "Opacity"] {
+            assert_eq!(font(label), font("Copy"), "{label}");
+        }
+    }
+
+    #[test]
     fn settings_scrollbars_leave_space_beside_content() {
         let paths = Paths {
             config: PathBuf::new(),
@@ -2005,6 +2009,7 @@ mod tests {
 
         let chrome = Chrome::new(true);
         let ctx = egui::Context::default();
+        ctx.set_fonts(super::super::fonts::definitions(None));
         chrome.apply(
             &ctx,
             super::super::theme::terminal_text_transfer(selected_theme(&ctx, &effective)),
@@ -2058,6 +2063,24 @@ mod tests {
         let selected_item = rectangles()
             .find(|rect| rect.fill == chrome.surface_raised)
             .expect("selected navigation item");
+        for label in [Page::Behavior.title(), Page::Typography.title()] {
+            let bounds = output
+                .shapes
+                .iter()
+                .find_map(|clipped| match &clipped.shape {
+                    egui::Shape::Text(text) if text.galley.text() == label => {
+                        Some(text.visual_bounding_rect())
+                    }
+                    _ => None,
+                })
+                .unwrap();
+            assert!(
+                bounds.right() <= selected_item.rect.right(),
+                "{label} extends to {} beyond {}",
+                bounds.right(),
+                selected_item.rect.right()
+            );
+        }
         let card = rectangles()
             .find(|rect| rect.fill == chrome.surface && rect.stroke.color == chrome.edge)
             .expect("settings card");
@@ -2133,6 +2156,7 @@ mod tests {
                 (Page::About, &["Pulse", "Copy version", "GitHub"][..]),
             ] {
                 let ctx = egui::Context::default();
+                ctx.set_fonts(super::super::fonts::definitions(None));
                 chrome.apply(&ctx, super::super::theme::terminal_text_transfer(&theme));
                 let mut config = effective.clone();
                 let mut fonts = Some(SystemFonts::default());
@@ -2175,7 +2199,11 @@ mod tests {
                             _ => None,
                         })
                 };
-                for label in labels.iter().copied() {
+                for label in labels
+                    .iter()
+                    .copied()
+                    .chain([Page::Behavior.title(), Page::Typography.title()])
+                {
                     let (bounds, clip) = label_bounds(label).unwrap_or_else(|| {
                         panic!("missing {label} on {} at {width}", page.title())
                     });
