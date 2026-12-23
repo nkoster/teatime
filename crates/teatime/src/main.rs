@@ -22,9 +22,9 @@ use std::{
 
 use serde_json::json;
 use teatime_protocol::{
-    AGENT_IO, ANSI_DISPLAY, ErrorCode, HISTORY, LayoutNode, MAX_HISTORY, MAX_INPUT, MULTI_ATTACH,
-    MULTIPLEX, Message, Name, PaneTarget, SCROLLBACK, SEARCH_CASE_SENSITIVE, SEARCH_REGEX,
-    SessionLayout, SplitAxis, VERSION, invalid,
+    AGENT_IO, ANSI_DISPLAY, ErrorCode, HISTORY, HISTORY_STREAM, LayoutNode, MAX_HISTORY, MAX_INPUT,
+    MULTI_ATTACH, MULTIPLEX, Message, Name, PaneTarget, SCROLLBACK, SEARCH_CASE_SENSITIVE,
+    SEARCH_REGEX, SessionLayout, SplitAxis, VERSION, invalid,
 };
 use teatime_unix::default_socket;
 use tokio::{
@@ -579,7 +579,7 @@ async fn run_session_command(
             let mut client = Client::connect_auto_negotiated(
                 &target,
                 ANSI_DISPLAY,
-                SCROLLBACK | HISTORY,
+                SCROLLBACK | HISTORY | HISTORY_STREAM,
                 options.timeout,
                 state_dir,
                 auto_start,

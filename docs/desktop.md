@@ -45,6 +45,11 @@ dialog to the configured row count and the negotiated
 zero disables the dialog. The daemon reads its retention setting at startup.
 Use the mouse wheel or **Shift+PageUp** to browse earlier retained rows.
 
+With `HISTORY_STREAM`, the dialog and `teatime history` keep the same pane
+and rows while output continues. If the pane closes or an unread row
+expires, reopen History to request a fresh range. Older daemons can skip
+or repeat rows when output changes between replies.
+
 ## Launch and layout
 
 When the desktop confirms that every saved session is missing on startup,

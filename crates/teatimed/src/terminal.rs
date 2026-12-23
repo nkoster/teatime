@@ -2,16 +2,16 @@ use std::{collections::VecDeque, fmt::Write as _, num::NonZeroU16, time::Instant
 
 use regex::RegexBuilder;
 use teatime_protocol::{
-    DEFAULT_SCROLLBACK_LINES, HyperlinkSpan, MAX_CAPTURE_BYTES, MAX_HYPERLINKS, MAX_RESPONSE,
-    MAX_SCROLLBACK_LINES, MAX_SCROLLBACK_SLICE, MAX_SEARCH_PREVIEW, MAX_TITLE, RESET_ANSI_MODES,
-    SCROLLBACK_ROW_PREFIX_BYTES, SCROLLBACK_SLICE_HEADER_BYTES, SEARCH_CASE_SENSITIVE,
-    SEARCH_REGEX, ScrollbackPage, ScrollbackPosition, SearchHit, Size, validate_hyperlink_uri,
+    DEFAULT_SCROLLBACK_LINES, HyperlinkSpan, MAX_CAPTURE_BYTES, MAX_HISTORY_ROW_BYTES,
+    MAX_HYPERLINKS, MAX_RESPONSE, MAX_SCROLLBACK_LINES, MAX_SCROLLBACK_SLICE, MAX_SEARCH_PREVIEW,
+    MAX_TITLE, RESET_ANSI_MODES, SCROLLBACK_ROW_PREFIX_BYTES, SCROLLBACK_SLICE_HEADER_BYTES,
+    SEARCH_CASE_SENSITIVE, SEARCH_REGEX, ScrollbackPage, ScrollbackPosition, SearchHit, Size,
+    validate_hyperlink_uri,
 };
 use unicode_width::{UnicodeWidthChar as _, UnicodeWidthStr as _};
 use vt100::{MouseProtocolEncoding, MouseProtocolMode, capture};
 
 pub const DEFAULT_SCROLLBACK_BYTES: usize = 16 * 1024 * 1024;
-const MAX_ROW_BYTES: usize = 16 * 1024;
 const MAX_REPLY_BYTES: usize = 4096;
 const MAX_SNAPSHOT_ANSI: usize = MAX_RESPONSE - 64;
 const REGEX_SIZE_LIMIT: usize = 256 * 1024;
@@ -210,6 +210,10 @@ impl Terminal {
 
     pub fn scrollback_slice(&self, offset: u32, limit: u16) -> (u32, u32, Vec<String>) {
         self.0.callbacks().scrollback.slice(offset, limit)
+    }
+
+    pub(crate) fn read_history(&self, request: HistoryRequest) -> Option<HistoryChunk> {
+        self.0.callbacks().scrollback.read(request)
     }
 
     pub fn scrollback_page(
@@ -578,6 +582,28 @@ fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
     &s[..end]
 }
 
+pub(crate) enum HistoryRequest {
+    Recent {
+        offset: u32,
+        limit: u16,
+    },
+    // The unread interval uses pane-local line numbers. Wire offsets stay
+    // relative to the live edge at the time of the first read.
+    Remaining {
+        start: u64,
+        end: u64,
+        live: u64,
+        total: u32,
+    },
+}
+
+pub(crate) struct HistoryChunk {
+    pub total: u32,
+    pub offset: u32,
+    pub rows: Vec<String>,
+    pub next: Option<HistoryRequest>,
+}
+
 struct ScrollbackBuffer {
     rows: VecDeque<String>,
     next_line: u64,
@@ -605,15 +631,15 @@ impl ScrollbackBuffer {
         if self.max_lines == 0 || self.max_bytes == 0 {
             return;
         }
-        if formatted.len() > MAX_ROW_BYTES {
+        if formatted.len() > MAX_HISTORY_ROW_BYTES {
             let mut plain = String::new();
             for piece in capture::basic_formatted_to_plain(&formatted) {
                 plain.push_str(piece);
-                if plain.len() >= MAX_ROW_BYTES {
+                if plain.len() >= MAX_HISTORY_ROW_BYTES {
                     break;
                 }
             }
-            formatted = truncate_utf8(&plain, MAX_ROW_BYTES).to_owned();
+            formatted = truncate_utf8(&plain, MAX_HISTORY_ROW_BYTES).to_owned();
         }
         if formatted.len() > self.max_bytes {
             formatted = truncate_utf8(&formatted, self.max_bytes).to_owned();
@@ -635,6 +661,46 @@ impl ScrollbackBuffer {
         self.total_bytes = self.total_bytes.saturating_add(add_len);
         self.rows.push_back(formatted);
         self.next_line = self.next_line.saturating_add(1);
+    }
+
+    fn read(&self, request: HistoryRequest) -> Option<HistoryChunk> {
+        let first = self.next_line - self.len() as u64;
+        let (start, end, live, total) = match request {
+            HistoryRequest::Recent { offset, limit } => {
+                let end = self.next_line.saturating_sub(u64::from(offset)).max(first);
+                let start = end.saturating_sub(u64::from(limit)).max(first);
+                (start, end, self.next_line, self.len() as u32)
+            }
+            HistoryRequest::Remaining {
+                start,
+                end,
+                live,
+                total,
+            } => (start, end, live, total),
+        };
+        // Clamping here would silently substitute newer rows after eviction.
+        if start < first || end > self.next_line {
+            return None;
+        }
+        let current_offset = u32::try_from(self.next_line - end).ok()?;
+        let limit = u16::try_from(end.checked_sub(start)?).ok()?;
+        let (_, _, rows) = self.slice(current_offset, limit);
+        if limit > 0 && rows.is_empty() {
+            return None;
+        }
+        let unread_end = end - rows.len() as u64;
+        let next = (start < unread_end).then_some(HistoryRequest::Remaining {
+            start,
+            end: unread_end,
+            live,
+            total,
+        });
+        Some(HistoryChunk {
+            total,
+            offset: u32::try_from(live.checked_sub(end)?).ok()?,
+            rows,
+            next,
+        })
     }
 
     fn slice(&self, offset: u32, limit: u16) -> (u32, u32, Vec<String>) {
@@ -1366,6 +1432,77 @@ mod tests {
         let alternate = terminal.scrollback_page(ScrollbackPosition::Line(anchor), 0, 7);
         assert_eq!(alternate.first, alternate.live);
         assert!(alternate.rows.is_empty());
+    }
+
+    #[test]
+    fn history_stream_stays_on_the_first_range_during_growth_and_eviction() {
+        for capacity in [600, 520, 512] {
+            let mut history = ScrollbackBuffer::new(capacity, DEFAULT_SCROLLBACK_BYTES);
+            let mut expected = Vec::new();
+            for id in 0..capacity.min(520) {
+                let row = format!(
+                    "\x1b[32m{id:04}{}\x1b[0m",
+                    "x".repeat(MAX_HISTORY_ROW_BYTES - 13)
+                );
+                expected.push(row.clone());
+                history.push(row);
+            }
+            let total = history.len();
+            let first = history
+                .read(HistoryRequest::Recent {
+                    offset: 2,
+                    limit: 512,
+                })
+                .unwrap();
+            assert_eq!(first.total as usize, total);
+            assert_eq!(first.offset, 2);
+            assert_eq!(first.rows.len(), 255);
+            for _ in 0..3 {
+                history.push("new output".into());
+            }
+            let second = history.read(first.next.unwrap());
+            if capacity == 512 {
+                assert!(second.is_none(), "oldest requested row was evicted");
+                continue;
+            }
+            let second = second.unwrap();
+            assert_eq!((second.total, second.offset), (520, 257));
+            history.push("more output".into());
+            let last = history.read(second.next.unwrap()).unwrap();
+            assert_eq!((last.total, last.offset), (520, 512));
+            assert!(last.next.is_none());
+            assert!(
+                last.rows
+                    .iter()
+                    .chain(&second.rows)
+                    .chain(&first.rows)
+                    .eq(&expected[6..518])
+            );
+        }
+    }
+
+    #[test]
+    fn history_stream_clamps_the_initial_offset_and_rejects_byte_eviction() {
+        let mut history = ScrollbackBuffer::new(1000, 256 * MAX_HISTORY_ROW_BYTES);
+        for _ in 0..256 {
+            history.push("x".repeat(MAX_HISTORY_ROW_BYTES));
+        }
+        let empty = history
+            .read(HistoryRequest::Recent {
+                offset: u32::MAX,
+                limit: 512,
+            })
+            .unwrap();
+        assert_eq!((empty.total, empty.offset), (256, 256));
+        assert!(empty.rows.is_empty() && empty.next.is_none());
+        let first = history
+            .read(HistoryRequest::Recent {
+                offset: 0,
+                limit: 512,
+            })
+            .unwrap();
+        history.push("new".into());
+        assert!(history.read(first.next.unwrap()).is_none());
     }
 
     #[test]

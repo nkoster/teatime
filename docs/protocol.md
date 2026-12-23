@@ -67,7 +67,8 @@ bit 0, the ANSI display format. The following bits are optional.
 - bit 6 (`TERMINAL_META`) for out-of-band sanitized OSC 2 titles and OSC 8 hyperlinks (tag 35),
 - bit 7 (`AGENT_IO`) for attached or detached pane capture and one-shot input (tags 36–37),
 - bit 8 (`SCROLLBACK_PAGE`) for anchored scrollback pages (tags 38–39),
-- bit 9 (`WORKING_DIRECTORY`) for session creation from a source pane and attachment pane IDs (tags 40–41).
+- bit 9 (`WORKING_DIRECTORY`) for session creation from a source pane and attachment pane IDs (tags 40–41),
+- bit 10 (`HISTORY_STREAM`) with bit 5 for one anchored history range across multiple responses (tags 31–32).
 
 Welcome advertises supported requested bits. Unknown bits are
 ignored. Error codes are 1 invalid request, 2 incompatible version or
@@ -181,14 +182,26 @@ the daemon falls back to plain text for formatted rows over 16 KiB, cutting
 the plain text at a UTF-8 boundary if it still exceeds 16 KiB. Pagination
 preserves each stored row, including its formatting and any empty rows.
 
-The daemon returns the newest contiguous rows that fit, oldest first. A
-count below `min(limit, total_lines - actual_offset)` means the byte budget
-was reached. To continue, open a new connection and request the same target
-at `actual_offset + row_count` with the remaining limit. Prepend that older
-page to the previous result. Stop at the requested count or the oldest
-retained row. An empty slice is valid only at the end of history. Offsets
-are relative to each read, so pages join exactly while the pane and its
-history remain unchanged. See [ADR 0019](adr/0019-scrollback-slice-budget.md).
+Each slice contains the newest contiguous rows that fit, oldest first.
+A count below `min(limit, total_lines - actual_offset)` means the byte budget
+was reached. An empty slice is valid only at the end of history.
+
+With `HISTORY_STREAM` and `SCROLLBACK`, the daemon resolves the pane once
+and fixes the absolute interval on the first read. It sends the remaining
+slices on the same connection without further requests. Every slice uses
+the initial `total_lines` and the initial live edge. Each subsequent offset
+equals the previous actual offset plus its row count. The client prepends
+each older slice until it has `min(limit, total_lines - initial_actual_offset)`
+rows. There is no separate end marker. The daemon returns `Missing` if
+the pane closes or an unread row has been evicted. Discard all slices on
+error, early disconnect, changed total, unexpected offset, stalled progress
+or a row or count over its limit. The extension leaves `Capture` unchanged.
+
+With `SCROLLBACK` alone, the daemon sends one slice. To continue, open a
+new connection and request the same target at `actual_offset + row_count`
+with the remaining limit. Offsets are relative to each read. A changed
+total invalidates the result. A constant total cannot rule out eviction
+or a different active pane. See [ADR 0019](adr/0019-scrollback-slice-budget.md).
 
 `SearchQuery` searches retained scrollback rows first, then the live viewport.
 Case-sensitive substring searches match literal text. Case-insensitive

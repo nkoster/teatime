@@ -8,9 +8,9 @@ use std::{
 };
 
 use teatime_protocol::{
-    ANSI_DISPLAY, ErrorCode, FrameReader, Incoming, MULTI_ATTACH, Message, Name, PaneTarget,
-    SCROLLBACK, SERVER_CONTROL, ServerStatus, Size, VERSION, WORKING_DIRECTORY, invalid,
-    write_frame,
+    ANSI_DISPLAY, ErrorCode, FrameReader, HISTORY_STREAM, Incoming, MAX_HISTORY_ROW_BYTES,
+    MAX_SCROLLBACK_LINES, MULTI_ATTACH, Message, Name, PaneTarget, SCROLLBACK, SERVER_CONTROL,
+    ServerStatus, Size, VERSION, WORKING_DIRECTORY, invalid, write_frame,
 };
 use teatime_unix::{default_socket, verify_peer};
 use tokio::{
@@ -214,7 +214,8 @@ impl Client {
         self.negotiated & capability == capability
     }
 
-    /// Fetch one logical history range across single-request connections.
+    /// Assemble the full range before exposing any rows. Only legacy daemons
+    /// need another connection and a fresh relative query for each slice.
     pub async fn read_scrollback(
         mut self,
         server: &Target,
@@ -222,16 +223,19 @@ impl Client {
         offset: u32,
         mut limit: u16,
     ) -> io::Result<(u32, u32, Vec<String>)> {
+        let streaming = self.supports(HISTORY_STREAM);
         let mut next = offset;
         let mut total = None;
         let mut rows = Vec::new();
         loop {
-            self.send(Message::ScrollbackQuery {
-                target: target.clone(),
-                offset: next,
-                limit,
-            })
-            .await?;
+            if total.is_none() || !streaming {
+                self.send(Message::ScrollbackQuery {
+                    target: target.clone(),
+                    offset: next,
+                    limit,
+                })
+                .await?;
+            }
             let Message::ScrollbackSlice {
                 total_lines,
                 offset: actual,
@@ -245,8 +249,10 @@ impl Client {
             }
             let count =
                 u16::try_from(page.len()).map_err(|_| invalid("too many scrollback rows"))?;
-            if actual != next.min(total_lines)
+            if total_lines > MAX_SCROLLBACK_LINES
+                || actual != next.min(total_lines)
                 || count > limit
+                || (streaming && page.iter().any(|row| row.len() > MAX_HISTORY_ROW_BYTES))
                 || u32::from(count) > total_lines - actual
                 || (count == 0 && actual < total_lines)
             {
@@ -261,9 +267,12 @@ impl Client {
                 return Ok((total_lines, offset.min(total_lines), rows));
             }
             total = Some(total_lines);
-            let timeout = self.timeout;
-            drop(self);
-            self = Self::connect_with_timeout(server, ANSI_DISPLAY | SCROLLBACK, timeout).await?;
+            if !streaming {
+                let timeout = self.timeout;
+                drop(self);
+                self =
+                    Self::connect_with_timeout(server, ANSI_DISPLAY | SCROLLBACK, timeout).await?;
+            }
         }
     }
 

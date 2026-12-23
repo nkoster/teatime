@@ -14,11 +14,11 @@ use std::{
 };
 
 use teatime_protocol::{
-    AGENT_IO, ANSI_DISPLAY, DEFAULT_SCROLLBACK_LINES, ErrorCode, FrameReader, HISTORY, Incoming,
-    MAX_PANES, MAX_SCROLLBACK_LINES, MAX_SESSIONS, MULTI_ATTACH, MULTIPLEX, Message, Name,
-    PaneInput, PaneTarget, SCROLLBACK, SCROLLBACK_PAGE, SERVER_CONTROL, ScrollbackPosition,
-    ServerStatus, SessionInfo, SessionLayout, Size, SplitAxis, TERMINAL_META, VERSION,
-    WORKING_DIRECTORY, invalid, write_frame,
+    AGENT_IO, ANSI_DISPLAY, DEFAULT_SCROLLBACK_LINES, ErrorCode, FrameReader, HISTORY,
+    HISTORY_STREAM, Incoming, MAX_PANES, MAX_SCROLLBACK_LINES, MAX_SESSIONS, MULTI_ATTACH,
+    MULTIPLEX, Message, Name, PaneInput, PaneTarget, SCROLLBACK, SCROLLBACK_PAGE, SERVER_CONTROL,
+    ScrollbackPosition, ServerStatus, SessionInfo, SessionLayout, Size, SplitAxis, TERMINAL_META,
+    VERSION, WORKING_DIRECTORY, invalid, write_frame,
 };
 use teatime_unix::verify_peer;
 use tokio::{
@@ -34,9 +34,9 @@ use crate::{
     Fault,
     layout::ServerSession,
     pty::Pty,
-    session::{self, Command, RowSource},
+    session::{self, Command},
     socket::Socket,
-    terminal::SearchOutcome,
+    terminal::{HistoryChunk, HistoryRequest, SearchOutcome},
 };
 
 const MAX_CONNECTIONS: usize = 64;
@@ -727,6 +727,7 @@ async fn connection(
         | TERMINAL_META
         | AGENT_IO
         | SCROLLBACK_PAGE
+        | HISTORY_STREAM
         | WORKING_DIRECTORY;
     let capabilities = match hello {
         Message::Hello {
@@ -804,11 +805,15 @@ async fn connection(
             target,
             offset,
             limit,
-        } if scrollback_cap => tokio::select! {
-            biased;
-            _ = shutdown.changed() => return Ok(()),
-            result = read_rows(&registry, &target, RowSource::Scrollback, offset, limit) => result,
-        },
+        } if scrollback_cap => {
+            let request = HistoryRequest::Recent { offset, limit };
+            let stream = capabilities & HISTORY_STREAM != 0;
+            return tokio::select! {
+                biased;
+                _ = shutdown.changed() => Ok(()),
+                result = send_history(&mut writer, &registry, &target, request, stream) => result,
+            };
+        }
         Message::ScrollbackPageQuery {
             target,
             position,
@@ -827,7 +832,7 @@ async fn connection(
         } if capabilities & AGENT_IO != 0 => tokio::select! {
             biased;
             _ = shutdown.changed() => return Ok(()),
-            result = read_rows(&registry, &target, RowSource::Capture { history }, offset, limit) => result,
+            result = capture(&registry, &target, history, offset, limit) => result,
         },
         Message::SendPaneInput { pane_id, input } if capabilities & AGENT_IO != 0 => {
             tokio::select! {
@@ -961,10 +966,61 @@ async fn history(registry: &Registry, name: &Name, lines: u16) -> Result<String,
         .map_err(|_| Fault::gone())
 }
 
-async fn read_rows(
+async fn read_history(entry: &PaneEntry, request: HistoryRequest) -> Result<HistoryChunk, Fault> {
+    let (reply, rx) = oneshot::channel();
+    send_command(entry, Command::ReadHistory { request, reply }).await?;
+    timeout(IO_TIMEOUT, rx)
+        .await
+        .map_err(|_| Fault::new(ErrorCode::Capacity, "scrollback request timed out"))?
+        .map_err(|_| Fault::gone())?
+        .ok_or_else(Fault::gone)
+}
+
+async fn send_history(
+    writer: &mut (impl AsyncWrite + Unpin),
     registry: &Registry,
     target: &PaneTarget,
-    source: RowSource,
+    mut request: HistoryRequest,
+    stream: bool,
+) -> io::Result<()> {
+    // Keep this pane's mailbox across writes, even if the session changes
+    // active panes. The PTY task never waits on the client or pins old rows.
+    let entry = match lookup_target(registry, target) {
+        Ok(entry) => entry,
+        Err(fault) => return send(writer, fault.message()).await,
+    };
+    loop {
+        let chunk = match read_history(&entry, request).await {
+            Ok(chunk) => chunk,
+            Err(fault) if fault.code == ErrorCode::Missing => {
+                let missing = Fault::new(
+                    ErrorCode::Missing,
+                    "requested scrollback range is no longer available",
+                );
+                return send(writer, missing.message()).await;
+            }
+            Err(fault) => return send(writer, fault.message()).await,
+        };
+        send(
+            writer,
+            Message::ScrollbackSlice {
+                total_lines: chunk.total,
+                offset: chunk.offset,
+                rows: chunk.rows,
+            },
+        )
+        .await?;
+        match chunk.next {
+            Some(next) if stream => request = next,
+            _ => return Ok(()),
+        }
+    }
+}
+
+async fn capture(
+    registry: &Registry,
+    target: &PaneTarget,
+    history: bool,
     offset: u32,
     limit: u16,
 ) -> Result<Message, Fault> {
@@ -972,8 +1028,8 @@ async fn read_rows(
     let (reply, rx) = oneshot::channel();
     send_command(
         &entry,
-        Command::ReadRows {
-            source,
+        Command::Capture {
+            history,
             offset,
             limit,
             reply,
@@ -1175,6 +1231,104 @@ mod tests {
             biased;
             _ = future => panic!("operation completed prematurely"),
             () = std::future::ready(()) => {}
+        }
+    }
+
+    #[tokio::test]
+    async fn history_continues_on_the_original_mailbox_or_fails_when_it_closes() {
+        for closed in [false, true] {
+            let registry = Registry::new(watch::channel(false).0, 512);
+            let name = "history".parse::<Name>().unwrap();
+            let (commands, mut mailbox) = mpsc::channel(1);
+            {
+                let mut state = registry.lock();
+                let task = state.tasks.spawn(pending()).id();
+                state.panes.insert(
+                    1,
+                    PaneEntry {
+                        session: name.clone(),
+                        pane_id: 1,
+                        pid: 1,
+                        task,
+                        commands,
+                        stop: watch::channel(()).0,
+                        finished: watch::channel(None).0,
+                        attachments: Arc::new(AtomicU16::new(0)),
+                    },
+                );
+                state.sessions.insert(name.clone(), SessionEntry::new(1, 1));
+            }
+            let target = PaneTarget::Session(name.clone());
+            let mut writer = Vec::new();
+            let request = HistoryRequest::Recent {
+                offset: 0,
+                limit: 2,
+            };
+            let stream = send_history(&mut writer, &registry, &target, request, true);
+            let pane = async {
+                let Some(Command::ReadHistory { reply, .. }) = mailbox.recv().await else {
+                    panic!("expected first history read");
+                };
+                // A fresh lookup can no longer resolve this session name.
+                registry.lock().sessions.remove(&name);
+                if closed {
+                    mailbox.close();
+                }
+                assert!(
+                    reply
+                        .send(Some(HistoryChunk {
+                            total: 2,
+                            offset: 0,
+                            rows: vec!["newer".into()],
+                            next: Some(HistoryRequest::Remaining {
+                                start: 5,
+                                end: 6,
+                                live: 7,
+                                total: 2
+                            }),
+                        }))
+                        .is_ok()
+                );
+                if !closed {
+                    let Some(Command::ReadHistory { reply, .. }) = mailbox.recv().await else {
+                        panic!("expected continuation on original pane");
+                    };
+                    assert!(
+                        reply
+                            .send(Some(HistoryChunk {
+                                total: 2,
+                                offset: 1,
+                                rows: vec!["older".into()],
+                                next: None,
+                            }))
+                            .is_ok()
+                    );
+                }
+            };
+            let (result, ()) = timeout(IO_TIMEOUT, async { tokio::join!(stream, pane) })
+                .await
+                .unwrap();
+            result.unwrap();
+            let mut reader = FrameReader::new(&writer[..], Incoming::Responses);
+            assert!(matches!(
+                reader.read().await.unwrap(),
+                Some(Message::ScrollbackSlice { offset: 0, .. })
+            ));
+            let last = reader.read().await.unwrap().unwrap();
+            if closed {
+                assert!(matches!(
+                    last,
+                    Message::Error {
+                        code: ErrorCode::Missing,
+                        ..
+                    }
+                ));
+            } else {
+                assert!(
+                    matches!(last, Message::ScrollbackSlice { offset: 1, rows, .. } if rows == ["older"])
+                );
+            }
+            assert!(reader.read().await.unwrap().is_none());
         }
     }
 

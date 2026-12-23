@@ -18,12 +18,16 @@ pub const TERMINAL_META: u32 = 64;
 pub const AGENT_IO: u32 = 128;
 pub const SCROLLBACK_PAGE: u32 = 256;
 pub const WORKING_DIRECTORY: u32 = 512;
+/// With SCROLLBACK, one query delivers the complete anchored range on one connection.
+pub const HISTORY_STREAM: u32 = 1024;
 pub const MAX_ROWS: u16 = 500;
 pub const MAX_COLS: u16 = 1000;
 pub const MAX_HISTORY: u16 = 128;
 pub const DEFAULT_SCROLLBACK_LINES: u32 = 10_000;
 pub const MAX_SCROLLBACK_LINES: u32 = 50_000;
 pub const MAX_SCROLLBACK_SLICE: u16 = 512;
+/// Stored history row, including SGR formatting. Live screen rows have separate limits.
+pub const MAX_HISTORY_ROW_BYTES: usize = 16 * 1024;
 /// Tag, total lines, offset and row count, excluding the frame length prefix.
 pub const SCROLLBACK_SLICE_HEADER_BYTES: usize = 1 + 2 * size_of::<u32>() + size_of::<u16>();
 pub const SCROLLBACK_ROW_PREFIX_BYTES: usize = size_of::<u16>();

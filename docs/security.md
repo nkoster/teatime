@@ -39,6 +39,12 @@ plain history, search previews and tool diagnostics reject or remove terminal
 controls. The layout parser verifies active IDs and rejects duplicates and
 oversized trees.
 
+A [streamed History read](protocol.md#scrollback-and-search) retains a
+pane command sender and a fixed range. The daemon writes one bounded
+slice at a time and keeps normal eviction active. The client accepts up
+to 512 rows of at most 16 KiB each, checks progress and discards incomplete
+results. A failed read cannot switch to another pane by retrying the name.
+
 Capture and one-shot pane input use the existing UID and SSH trust boundary.
 Capture returns plain terminal rows. Treat the captured text as content
 from the application running in the pane. One-shot text input rejects

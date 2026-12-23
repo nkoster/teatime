@@ -16,10 +16,10 @@ use eframe::egui::{
     vec2,
 };
 use teatime_protocol::{
-    ANSI_DISPLAY, ErrorCode, HISTORY, HyperlinkSpan, MAX_COLS, MAX_HISTORY, MAX_INPUT, MAX_ROWS,
-    MAX_SCROLLBACK_SLICE, MULTI_ATTACH, Message, Name, PaneTarget, SCROLLBACK, SCROLLBACK_PAGE,
-    SEARCH_CASE_SENSITIVE, SEARCH_REGEX, ScrollbackPage, ScrollbackPosition, SearchHit, Size,
-    TERMINAL_META, WORKING_DIRECTORY, invalid, validate_hyperlink_uri,
+    ANSI_DISPLAY, ErrorCode, HISTORY, HISTORY_STREAM, HyperlinkSpan, MAX_COLS, MAX_HISTORY,
+    MAX_INPUT, MAX_ROWS, MAX_SCROLLBACK_SLICE, MULTI_ATTACH, Message, Name, PaneTarget, SCROLLBACK,
+    SCROLLBACK_PAGE, SEARCH_CASE_SENSITIVE, SEARCH_REGEX, ScrollbackPage, ScrollbackPosition,
+    SearchHit, Size, TERMINAL_META, WORKING_DIRECTORY, invalid, validate_hyperlink_uri,
 };
 use tokio::{
     runtime::Handle,
@@ -166,7 +166,7 @@ impl Connection {
         let mut client = Client::connect_negotiated(
             &self.target,
             ANSI_DISPLAY,
-            SCROLLBACK | HISTORY,
+            SCROLLBACK | HISTORY | HISTORY_STREAM,
             IO_TIMEOUT,
         )
         .await?;

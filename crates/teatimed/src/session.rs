@@ -23,7 +23,7 @@ use tokio::{
 use crate::{
     Fault,
     pty::{Pty, status_code},
-    terminal::{SearchOutcome, Terminal},
+    terminal::{HistoryChunk, HistoryRequest, SearchOutcome, Terminal},
 };
 
 const MAX_PENDING_INPUT: usize = 32 * 1024;
@@ -31,11 +31,6 @@ const MAX_ATTACHMENTS: usize = 8;
 const PTY_CHUNK: usize = 8192;
 const PTY_CLOSE_GRACE: Duration = Duration::from_millis(250);
 const SYNCHRONIZED_OUTPUT_TIMEOUT: Duration = Duration::from_millis(250);
-
-pub enum RowSource {
-    Scrollback,
-    Capture { history: bool },
-}
 
 pub enum Command {
     Attach {
@@ -53,8 +48,12 @@ pub enum Command {
     Disconnected,
     WorkingDirectory(oneshot::Sender<Option<File>>),
     History(u16, oneshot::Sender<String>),
-    ReadRows {
-        source: RowSource,
+    ReadHistory {
+        request: HistoryRequest,
+        reply: oneshot::Sender<Option<HistoryChunk>>,
+    },
+    Capture {
+        history: bool,
         offset: u32,
         limit: u16,
         reply: oneshot::Sender<(u32, u32, Vec<String>)>,
@@ -472,13 +471,14 @@ pub async fn run(
                         let _ = reply.send(session.terminal.history(lines));
                     }
                 }
-                Some(Command::ReadRows { source, offset, limit, reply }) => {
+                Some(Command::ReadHistory { request, reply }) => {
                     if !reply.is_closed() {
-                        let rows = match source {
-                            RowSource::Scrollback => session.terminal.scrollback_slice(offset, limit),
-                            RowSource::Capture { history } => session.terminal.capture(offset, limit, history),
-                        };
-                        let _ = reply.send(rows);
+                        let _ = reply.send(session.terminal.read_history(request));
+                    }
+                }
+                Some(Command::Capture { history, offset, limit, reply }) => {
+                    if !reply.is_closed() {
+                        let _ = reply.send(session.terminal.capture(offset, limit, history));
                     }
                 }
                 Some(Command::ReadScrollbackPage { position, before, limit, reply }) => {
