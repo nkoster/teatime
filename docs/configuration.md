@@ -37,22 +37,33 @@ provides a Braille pattern, Teatime draws it within the cell.
 
 ### Experimental Linux terminal renderer
 
-The default renderer is egui. Start a fresh GUI process with
-`TEATIME_TEXT_RENDERER=freetype` for grayscale or
-`TEATIME_TEXT_RENDERER=freetype-rgb` for horizontal RGB. Use RGB only
-with a known RGB panel and 1:1 pixel presentation. Translucent panes use
-grayscale automatically. Set `TEATIME_TEXT_GAMMA` from `0.5` to `2.0`
-to adjust FreeType coverage independently of the interface. The default
-`1.0` preserves coverage. Smaller values make thin strokes heavier.
+The default renderer is egui. To try the Linux renderer with system
+preferences, start a fresh GUI process with
+`TEATIME_TEXT_RENDERER=freetype-auto target/release/teatime`.
 
-For example, run `TEATIME_TEXT_RENDERER=freetype-rgb target/release/teatime`.
-An existing GUI process keeps its startup settings when it opens another
-window. Close its windows before switching modes. Server sessions persist.
+| Value | Terminal coverage |
+| --- | --- |
+| `freetype-auto` | Read Fontconfig and Xft preferences and check the current X11 output |
+| `freetype` | Always use grayscale |
+| `freetype-rgb` | Request horizontal RGB |
+| `freetype-bgr` | Request horizontal BGR |
 
-The [prototype](adr/0025-linux-terminal-text.md) uses desktop OpenGL 3.3
-and the selected terminal font. Regular printable ASCII uses FreeType.
-Styled and complex text keeps the egui fallback. The integer grid may
-change the number of columns or rows. See the [reference test](../crates/teatime/tests/fixtures/fonts/README.md)
+Use an explicit order only for a known panel. All modes use grayscale for
+translucency, fractional scaling, transformed outputs, conflicting panel
+orders, windows spanning displays and unknown geometry, including Wayland.
+A direct 200% X11 framebuffer can use LCD. The renderer reads system
+hinting and subpixel preferences at startup. Close existing GUI windows
+before switching settings. Server sessions persist.
+
+Set `TEATIME_TEXT_GAMMA` from `0.5` to `2.0` to adjust FreeType coverage
+independently of the interface. The default `1.0` preserves coverage.
+Smaller values make thin strokes heavier.
+
+The [prototype](adr/0026-linux-display-and-shaping.md) requires desktop
+OpenGL 3.3. It uses FreeType for regular ASCII and HarfBuzz for styled
+and complex outline text within the assigned cells. Color emoji, variable
+bold and unsupported clusters use egui. The integer grid may change the
+number of columns or rows. See the [reference test](../crates/teatime/tests/fixtures/fonts/README.md)
 for exact font size and spacing.
 
 ## Terminal cursor

@@ -15,7 +15,7 @@ what has been verified for each platform and transport.
 | [P11](#p11-history-and-unicode-search) | Proposed | Stable History results during output and equivalent Unicode spellings |
 | [P12](#p12-maintenance-and-performance) | Proposed | Protocol examples, GUI maintenance and latency measurements |
 | [P13](#p13-additional-platforms) | Proposed | Native macOS and FreeBSD validation |
-| [P14](#p14-terminal-font-rendering) | Linux prototype verified | Match Terminator on Linux and evaluate readability and rendering performance |
+| [P14](#p14-terminal-font-rendering) | Linux display matrix verified | Match Terminator on Linux and evaluate readability and rendering performance |
 
 [PROJECT.md](PROJECT.md) describes the design goals and the
 [development phases](docs/roadmap.md) give the high-level sequence.
@@ -519,18 +519,20 @@ wire protocol remain unchanged.
 
 ### Display and text coverage
 
-- [ ] Respect Linux hinting and subpixel preferences. Use filtered LCD
-  rendering on opaque backgrounds with known RGB or BGR order and 1:1
-  pixel mapping. Fall back to grayscale for transparency, resampling or
-  unknown display geometry.
-- [ ] Test light and dark themes at 88% and 100% opacity and display scales
-  of 100%, 125%, 150% and 200%. Move windows between displays and verify
-  that rebuilding the atlas keeps text, selections and hit targets aligned.
-- [ ] Prototype HarfBuzz shaping on Linux while preserving server-defined
-  cell positions. Check bold, italic, combining marks, wide CJK characters,
-  emoji sequences with zero-width joiners and fallback fonts for clipping
-  and overlap. Evaluate CoreText behind the same rendering interface on
-  native macOS hardware as part of [P13](#p13-additional-platforms).
+- [x] Read Fontconfig and Xft preferences. Use filtered LCD on opaque,
+  untransformed X11 outputs with known RGB or BGR order. Fall back to
+  grayscale for transparency, resampling or unknown display geometry.
+- [x] Verify the [X11 matrix](crates/teatime/tests/fixtures/fonts/README.md#display-and-text-matrix)
+  for light and dark themes at 88% and 100% opacity and window scales of
+  100%, 125%, 150% and 200%. Simulate output changes and atlas rebuilds.
+- [x] Prototype HarfBuzz shaping within server-defined cells on Linux.
+  Exercise bold, italic, combining marks, wide CJK, joined emoji and fallback
+  fonts. [ADR 0026](docs/adr/0026-linux-display-and-shaping.md) describes
+  glyph fitting, fallback and the proposed CoreText interface.
+- [ ] Move a window between physical displays with different scales and
+  verify text, selections and hit targets after each transition.
+- [ ] Evaluate CoreText on native Apple hardware as part of
+  [P13](#p13-additional-platforms).
 
 ### Choosing the default
 

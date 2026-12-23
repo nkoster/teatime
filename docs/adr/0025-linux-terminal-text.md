@@ -50,3 +50,6 @@ readability nor performance. RGB mode assumes the user has verified the
 panel order and 1:1 presentation. Automatic display preferences, BGR,
 shaping and cross-display validation remain open. Bold, italic,
 non-ASCII, missing and oversized glyphs still use the existing paths.
+
+[ADR 0026](0026-linux-display-and-shaping.md) extends this prototype with
+display preferences, BGR, a larger bounded atlas and cell-local shaping.
