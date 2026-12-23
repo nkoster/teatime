@@ -29,6 +29,30 @@ sha256sum "$SCREENSHOT"
 convert "$SCREENSHOT" -crop 396x23+56+72 +repage -depth 8 RGB:- | sha256sum
 ```
 
+## Capture a Teatime window on Linux
+
+The [X11 test](capture.py) needs Python 3, Pillow, python-xlib and a
+visible 24-bit or 32-bit X11 desktop with BGRX byte order and desktop
+OpenGL 3.3. Keep the test window unobscured. From the repository root run
+
+```sh
+cargo build --workspace
+export TEATIME_REFERENCE_FONT="$HOME/.local/share/fonts/FuraMono-Regular Powerline.otf"
+export TEATIME_CAPTURE_PNG="$PWD/target/p14-row.png"
+python3 crates/teatime/tests/fixtures/fonts/capture.py
+cargo test -p teatime --test font_reference -- --ignored --exact compare_capture
+```
+
+The script verifies the font checksum and starts a private foreground
+daemon with a temporary shell and GUI configuration. At scale 1, use
+`terminal.font_size = 14 × 96 / 72` in logical pixels and
+`terminal.line_height = 1.23`. FreeType rounds the em to 1195/64 px.
+The toolbar is below the terminal, so 8 px of padding place the row at
+(8, 8). The script reads two stable frames from that client window and
+compares the unscaled crop to the fixture. The Rust test checks the
+saved file independently. The 2026-12-23 Linux Mint run had zero differing
+channels. This test covers the window framebuffer before display scaling.
+
 ## Compare a capture
 
 Use the recorded font file and face at 14 pt and 96 dpi. The FreeType
@@ -57,4 +81,4 @@ cargo test -p teatime --test font_reference -- --ignored --exact compare_capture
 The test checks the supplied font's SHA-256 and requires zero differing RGB
 channels. The caller must verify which font the renderer actually loaded.
 The regular workspace tests check fixture integrity and comparison sensitivity.
-Testing the final Teatime framebuffer remains a [P14 milestone](../../../../../ROADMAP.md#p14-terminal-font-rendering).
+The live window test is opt-in and needs the recorded font.

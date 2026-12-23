@@ -15,7 +15,7 @@ what has been verified for each platform and transport.
 | [P11](#p11-history-and-unicode-search) | Proposed | Stable History results during output and equivalent Unicode spellings |
 | [P12](#p12-maintenance-and-performance) | Proposed | Protocol examples, GUI maintenance and latency measurements |
 | [P13](#p13-additional-platforms) | Proposed | Native macOS and FreeBSD validation |
-| [P14](#p14-terminal-font-rendering) | Reference recorded | Match Terminator on Linux and evaluate readability and rendering performance |
+| [P14](#p14-terminal-font-rendering) | Linux prototype verified | Match Terminator on Linux and evaluate readability and rendering performance |
 
 [PROJECT.md](PROJECT.md) describes the design goals and the
 [development phases](docs/roadmap.md) give the high-level sequence.
@@ -503,16 +503,19 @@ wire protocol remain unchanged.
   independent of the renderer.
   Use Fira Mono for Powerline Regular at 14 pt and 96 dpi, 11 × 23 pixel
   cells, an 18 pixel baseline and `#AAAAAA` text on opaque black.
-- [ ] Extend [font selection](docs/adr/0023-gui-font-selection.md) to check
+- [x] Extend [font selection](docs/adr/0023-gui-font-selection.md) to check
   glyph advances when the fixed-pitch flag is unset. Accept the reference
   font while retaining file validation and rejecting proportional faces.
-- [ ] Rasterize with FreeType into a bounded GPU glyph atlas. Support
+- [x] Rasterize with FreeType into a bounded GPU glyph atlas. Support
   grayscale and per-channel LCD masks with contrast settings independent
   of the interface. Use one physical pixel grid for glyphs, the cursor,
   selections, mouse hit testing, box drawing and Powerline separators.
-- [ ] Compare the final Teatime framebuffer against the fixture with light
+- [x] Compare the final Teatime framebuffer against the fixture with light
   hinting, horizontal RGB subpixels and FreeType's default LCD filter.
-  Require zero differing RGB values on the reference setup.
+  The [X11 capture](crates/teatime/tests/fixtures/fonts/README.md)
+  matched all 27,324 RGB channel values on the reference setup.
+  [ADR 0025](docs/adr/0025-linux-terminal-text.md) records the opt-in
+  renderer and its limits.
 
 ### Display and text coverage
 
