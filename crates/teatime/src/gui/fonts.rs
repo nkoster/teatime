@@ -179,6 +179,8 @@ fn is_monospaced(bytes: &[u8], index: u32) -> Result<bool, ReadError> {
     }
     let head = face.head()?;
     let maxp = face.maxp()?;
+    let metrics = face.hmtx()?;
+    let cmap = face.cmap()?;
     if !(16..=16384).contains(&head.units_per_em())
         || !matches!(head.index_to_loc_format(), 0 | 1)
         || !matches!(
@@ -186,14 +188,30 @@ fn is_monospaced(bytes: &[u8], index: u32) -> Result<bool, ReadError> {
             Version16Dot16::VERSION_0_5 | Version16Dot16::VERSION_1_0
         )
         || maxp.num_glyphs() == 0
-        || face.hmtx()?.h_metrics().is_empty()
-        || face.cmap()?.encoding_records().is_empty()
+        || metrics.h_metrics().is_empty()
+        || cmap.encoding_records().is_empty()
     {
         return Err(ReadError::MalformedData(
             "invalid font metrics or character map",
         ));
     }
-    Ok(face.post()?.is_fixed_pitch() != 0)
+    if face.post()?.is_fixed_pitch() != 0 {
+        return Ok(true);
+    }
+    // Some Powerline fonts include wider symbols and leave isFixedPitch unset.
+    // Require a complete printable ASCII grid, including a real space glyph.
+    let Some((_, _, map)) = cmap.best_subtable() else {
+        return Ok(false);
+    };
+    let advance = |ch: char| {
+        let id = map.map_codepoint(ch)?;
+        if id.to_u32() == 0 || id.to_u32() >= u32::from(maxp.num_glyphs()) {
+            return None;
+        }
+        metrics.advance(id).filter(|width| *width != 0)
+    };
+    let space = advance(' ');
+    Ok(space.is_some() && ('!'..='~').all(|ch| advance(ch) == space))
 }
 
 pub(super) fn read_font(path: &Path, index: u32) -> io::Result<egui::FontData> {
@@ -281,6 +299,27 @@ mod tests {
             bundled.font_data["Hack"].bytes()
         );
         assert!(fonts.read("Ubuntu").is_err());
+    }
+
+    #[test]
+    fn unflagged_monospace_is_discovered_and_rechecked_on_selection() {
+        let temp = crate::storage::tests::Temp::new();
+        let mut bytes = HACK_BOLD.to_vec();
+        let post = FontRef::new(&bytes)
+            .unwrap()
+            .table_directory()
+            .table_records()
+            .iter()
+            .find(|table| table.tag() == read_fonts::types::Tag::new(b"post"))
+            .unwrap()
+            .offset() as usize;
+        bytes[post + 12..post + 16].fill(0);
+        let path = temp.0.join("unflagged.ttf");
+        std::fs::write(&path, &bytes).unwrap();
+        let fonts = installed(&temp.0);
+        assert_eq!(fonts.read("Hack").unwrap().bytes(), bytes);
+        std::fs::write(&path, CANTARELL_REGULAR).unwrap();
+        assert!(fonts.read("Hack").is_err());
     }
 
     #[test]

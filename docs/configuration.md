@@ -21,7 +21,9 @@ family or the built-in font. The selection applies to open panes and saves to
 `config.json`. To load a font from an absolute path, expand **Custom font file**.
 Font settings in `init.lua` take precedence.
 
-Choose a regular file of at most 16 MiB marked as monospaced. For a font
+Choose a regular file of at most 16 MiB. Teatime accepts a face marked
+as monospaced or one with an unset flag and the same positive advance
+for all 95 printable ASCII characters, including space. For a font
 collection, a custom path selects the first face. Use the installed family
 picker to select the preferred face by family. If the configured font
 cannot be loaded, the GUI reports the problem and uses the built-in font.
