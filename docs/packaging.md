@@ -173,8 +173,12 @@ each candidate and test package installation on clean target hosts.
 
 ### Build a candidate
 
-Prepare the intended numeric version, changelog, website and notes as described
-in [AGENTS.md](../AGENTS.md). For a candidate, stop at the release commit.
+Update the numeric workspace version, both Cargo lockfiles, website and
+installer. Add a dated changelog entry and prepare matching release notes
+with a comparison link. Run the [project checks](../PROJECT.md#testing-and-quality-assurance)
+and [build the host packages](#build-packages). Verify both binary versions
+and the download filenames before committing the release files.
+For a candidate, stop at the release commit.
 Keep any locally prepared tag private. In GitHub Actions, select
 [Platform validation](../.github/workflows/platforms.yml), choose **Run
 workflow** on the reviewed branch and check the full commit ID in the run.
