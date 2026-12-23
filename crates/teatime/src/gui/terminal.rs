@@ -77,6 +77,18 @@ pub struct SearchMatch {
     pub len: u16,
 }
 
+fn visible_matches(screen: &Screen, first_line: u32, query: &str) -> Vec<SearchMatch> {
+    let rows = screen.rows(0, screen.size().1.get());
+    teatimed::terminal::search_visible_rows(rows, first_line, query, 512)
+        .into_iter()
+        .map(|hit| SearchMatch {
+            line: hit.line,
+            col: hit.col,
+            len: hit.len,
+        })
+        .collect()
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ServerSearchResults {
     pub total_scrollback: u32,
@@ -846,52 +858,7 @@ impl Terminal {
             return Vec::new();
         };
         let total_scrollback = self.cache_for(&guard).retained();
-        let (rows, cols) = screen.size();
-        let needle: Vec<char> = query.to_lowercase().chars().collect();
-        if needle.is_empty() {
-            return Vec::new();
-        }
-        let mut matches = Vec::new();
-        const MAX_MATCHES: usize = 512;
-        for row in 0..rows.get() {
-            let mut row_chars: Vec<(u16, char)> = Vec::new();
-            for col in 0..cols.get() {
-                if let Some(cell) = screen.cell(row, col)
-                    && !cell.is_wide_continuation()
-                {
-                    let ch = cell.contents().chars().next().unwrap_or(' ');
-                    for lower in ch.to_lowercase() {
-                        row_chars.push((col, lower));
-                    }
-                }
-            }
-            if row_chars.len() < needle.len() {
-                continue;
-            }
-            let mut idx = 0usize;
-            while idx + needle.len() <= row_chars.len() {
-                if row_chars[idx..idx + needle.len()]
-                    .iter()
-                    .zip(&needle)
-                    .all(|((_, a), b)| a == b)
-                {
-                    let start_col = row_chars[idx].0;
-                    let end_col = row_chars[idx + needle.len() - 1].0;
-                    matches.push(SearchMatch {
-                        line: total_scrollback.saturating_add(u32::from(row)),
-                        col: start_col,
-                        len: end_col.saturating_sub(start_col) + 1,
-                    });
-                    if matches.len() >= MAX_MATCHES {
-                        return matches;
-                    }
-                    idx += needle.len();
-                } else {
-                    idx += 1;
-                }
-            }
-        }
-        matches
+        visible_matches(screen, total_scrollback, query)
     }
 
     pub fn mouse_tracking_active(&self) -> bool {
@@ -3506,6 +3473,30 @@ mod attachment_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn find_preview_matches_both_accent_spellings_after_wide_characters() {
+        let size = Size::new(1, 40).unwrap();
+        let mut parser = vt100::Parser::new(size.rows(), size.cols(), 0);
+        parser.process("界É 界e\u{301}".as_bytes());
+        for query in ["é", "E\u{301}"] {
+            assert_eq!(
+                visible_matches(parser.screen(), 42, query),
+                [
+                    SearchMatch {
+                        line: 42,
+                        col: 2,
+                        len: 1
+                    },
+                    SearchMatch {
+                        line: 42,
+                        col: 6,
+                        len: 1
+                    },
+                ]
+            );
+        }
+    }
 
     #[test]
     fn detects_web_addresses_at_the_pointer_without_surrounding_punctuation() {

@@ -52,17 +52,29 @@ fn main() {
         ("search plain cs", "ERROR request_id", SEARCH_CASE_SENSITIVE),
         ("search regex", r"req-0[0-9]{4}", SEARCH_REGEX),
     ] {
-        let start = Instant::now();
-        let rounds = 50;
-        let mut count = 0usize;
-        for _ in 0..rounds {
-            let outcome = populated.search(black_box(query), flags, 1000).unwrap();
-            count = outcome.hits.len();
-        }
-        let ms = start.elapsed().as_secs_f64() * 1000.0 / f64::from(rounds);
-        println!(
-            "{label} ({} lines): {ms:.2} ms/query ({count} hits)",
-            populated.scrollback_len()
-        );
+        bench_search(&populated, label, query, flags);
     }
+
+    let mut mixed = Terminal::new(Size::DEFAULT);
+    for i in 0..10_000 {
+        let status = if i % 1_000 == 42 { "timed out" } else { "ok" };
+        let line = format!("INFO 界 café cafe\u{301} ΟΣ seq={i:05} processed {status}\r\n");
+        mixed.advance(line.as_bytes(), false);
+    }
+    bench_search(&mixed, "search mixed ci", "timed out", 0);
+}
+
+fn bench_search(populated: &Terminal, label: &str, query: &str, flags: u8) {
+    let start = Instant::now();
+    let rounds = 50;
+    let mut count = 0usize;
+    for _ in 0..rounds {
+        let outcome = populated.search(black_box(query), flags, 1000).unwrap();
+        count = outcome.hits.len();
+    }
+    let ms = start.elapsed().as_secs_f64() * 1000.0 / f64::from(rounds);
+    println!(
+        "{label} ({} lines): {ms:.2} ms/query ({count} hits)",
+        populated.scrollback_len()
+    );
 }

@@ -8,6 +8,7 @@ use teatime_protocol::{
     SEARCH_CASE_SENSITIVE, SEARCH_REGEX, ScrollbackPage, ScrollbackPosition, SearchHit, Size,
     validate_hyperlink_uri,
 };
+use unicode_normalization::{UnicodeNormalization, char::canonical_combining_class};
 use unicode_width::{UnicodeWidthChar as _, UnicodeWidthStr as _};
 use vt100::{MouseProtocolEncoding, MouseProtocolMode, capture};
 
@@ -338,7 +339,7 @@ impl Terminal {
         } else if case_sensitive {
             Matcher::Exact(query.to_owned())
         } else {
-            Matcher::CaseInsensitive(query.chars().flat_map(search_lowercase).collect())
+            Matcher::case_insensitive(query)
         };
 
         let scrollback = &self.0.callbacks().scrollback;
@@ -369,17 +370,12 @@ impl Terminal {
         }
 
         if !truncated {
-            for (row_idx, line) in screen
-                .rows(0, cols.get())
-                .take(usize::from(screen_rows))
-                .enumerate()
-            {
-                let global_line = total_scrollback.saturating_add(row_idx as u32);
-                if collect_line_matches(&matcher, &line, global_line, limit, &mut hits) {
-                    truncated = true;
-                    break;
-                }
-            }
+            truncated = matcher.collect_rows(
+                screen.rows(0, cols.get()),
+                total_scrollback,
+                limit,
+                &mut hits,
+            );
         }
 
         Ok(SearchOutcome {
@@ -393,8 +389,45 @@ impl Terminal {
 
 enum Matcher {
     Exact(String),
-    CaseInsensitive(String),
+    CaseInsensitive { needle: String, marks_only: bool },
     Regex(regex::Regex),
+}
+
+impl Matcher {
+    fn case_insensitive(query: &str) -> Self {
+        // A standalone combining mark would disappear into its base in NFC.
+        let marks_only = query.chars().all(|ch| canonical_combining_class(ch) != 0);
+        Self::CaseInsensitive {
+            needle: search_key(query, marks_only),
+            marks_only,
+        }
+    }
+
+    fn collect_rows(
+        &self,
+        rows: impl Iterator<Item = String>,
+        first_line: u32,
+        limit: usize,
+        hits: &mut Vec<SearchHit>,
+    ) -> bool {
+        rows.enumerate().any(|(index, line)| {
+            let line_num = first_line.saturating_add(index as u32);
+            collect_line_matches(self, &line, line_num, limit, hits)
+        })
+    }
+}
+
+/// Preview case-insensitive literal hits on the client's visible rows while
+/// the daemon is searching the complete history and screen.
+pub fn search_visible_rows(
+    rows: impl Iterator<Item = String>,
+    first_line: u32,
+    query: &str,
+    limit: u16,
+) -> Vec<SearchHit> {
+    let mut hits = Vec::new();
+    Matcher::case_insensitive(query).collect_rows(rows, first_line, usize::from(limit), &mut hits);
+    hits
 }
 
 // Lowercase both sides per character so a substring never depends on the
@@ -405,6 +438,30 @@ fn search_lowercase(ch: char) -> std::char::ToLowercase {
         other => other,
     }
     .to_lowercase()
+}
+
+fn search_key(text: &str, marks_only: bool) -> String {
+    if text.is_ascii() {
+        return text.to_ascii_lowercase();
+    }
+    if marks_only {
+        return text.chars().flat_map(search_lowercase).nfd().collect();
+    }
+    // An ASCII starter always begins a new normalization segment. Include
+    // the last such starter before each Unicode run (e + acute, for example).
+    let mut key = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(index) = rest.find(|ch: char| !ch.is_ascii()) {
+        let start = index.saturating_sub(1);
+        let end = rest[index..]
+            .find(|ch: char| ch.is_ascii())
+            .map_or(rest.len(), |n| index + n);
+        key.extend(rest[..start].chars().map(|ch| ch.to_ascii_lowercase()));
+        key.extend(rest[start..end].chars().flat_map(search_lowercase).nfc());
+        rest = &rest[end..];
+    }
+    key.extend(rest.chars().map(|ch| ch.to_ascii_lowercase()));
+    key
 }
 
 /// Returns `true` if `limit` was reached and at least one additional match was skipped.
@@ -431,44 +488,37 @@ fn collect_line_matches(
             }
             false
         }
-        Matcher::CaseInsensitive(lower_needle) => {
-            if lower_needle.is_empty() {
+        Matcher::CaseInsensitive { needle, marks_only } => {
+            if needle.is_empty() {
                 return false;
             }
-            // Fast path when line is pure ASCII.
-            if plain.is_ascii() && lower_needle.is_ascii() {
-                let haystack = plain.to_ascii_lowercase();
-                for (start, matched) in haystack.match_indices(lower_needle.as_str()) {
-                    if hits.len() >= limit {
-                        return true;
-                    }
-                    push_hit(plain, line_num, start, start + matched.len(), hits);
-                }
-                return false;
-            }
-            // General Unicode path preserving original byte offsets per char.
-            let mut folded = String::with_capacity(plain.len());
-            let mut map: Vec<(usize, usize)> = Vec::with_capacity(plain.len());
-            for (orig_start, ch) in plain.char_indices() {
-                let orig_end = orig_start + ch.len_utf8();
-                for lower in search_lowercase(ch) {
-                    let f_start = folded.len();
-                    folded.push(lower);
-                    for _ in f_start..folded.len() {
-                        map.push((orig_start, orig_end));
-                    }
-                }
-            }
-            for (f_start, matched) in folded.match_indices(lower_needle.as_str()) {
+            let folded = search_key(plain, *marks_only);
+            // Align through canonical decomposition only on rows with hits.
+            // Each decomposed character keeps the byte span of its source,
+            // including expansions such as İ. Reordered accents share a cell.
+            let mut origins = plain.char_indices().flat_map(|(start, ch)| {
+                search_lowercase(ch)
+                    .nfd()
+                    .map(move |_| (start, start + ch.len_utf8()))
+            });
+            let ascii = plain.is_ascii();
+            let mut previous_end = 0;
+            for (start, matched) in folded.match_indices(needle.as_str()) {
                 if hits.len() >= limit {
                     return true;
                 }
-                let f_end = f_start + matched.len();
-                if f_start < map.len() && f_end > 0 && f_end <= map.len() {
-                    let orig_start = map[f_start].0;
-                    let orig_end = map[f_end - 1].1;
-                    push_hit(plain, line_num, orig_start, orig_end, hits);
+                let end = start + matched.len();
+                if ascii {
+                    push_hit(plain, line_num, start, end, hits);
+                    continue;
                 }
+                let skip = folded[previous_end..start].nfd().count();
+                let mut span = origins.by_ref().skip(skip).take(matched.nfd().count());
+                if let Some((first, last)) = span.next() {
+                    let last = span.last().map_or(last, |(_, end)| end);
+                    push_hit(plain, line_num, first, last, hits);
+                }
+                previous_end = end;
             }
             false
         }
@@ -1618,6 +1668,79 @@ mod tests {
                     .collect::<Vec<_>>(),
                 [(0, 1), (2, 1), (4, 1)],
                 "query={query}"
+            );
+        }
+    }
+
+    #[test]
+    fn search_normalizes_accents_on_screen_and_in_history_only_for_insensitive_literals() {
+        let mut terminal = Terminal::new(Size::new(2, 60).unwrap());
+        let text = "界café 界cafe\u{301} Z";
+        terminal.advance(format!("{text}\r\n\r\n{text}").as_bytes(), false);
+        for query in ["CAFÉ", "CAFE\u{301}", "café", "cafe\u{301}"] {
+            let result = terminal.search(query, 0, 4).unwrap();
+            assert!(!result.truncated);
+            assert_eq!(result.total_scrollback, 1);
+            assert_eq!(
+                result
+                    .hits
+                    .iter()
+                    .map(|h| (h.line, h.col, h.len))
+                    .collect::<Vec<_>>(),
+                [(0, 2, 4), (0, 9, 4), (2, 2, 4), (2, 9, 4)]
+            );
+            assert!(result.hits.iter().all(|h| h.preview == text));
+            assert!(terminal.search(query, 0, 3).unwrap().truncated);
+        }
+        for flags in [
+            SEARCH_CASE_SENSITIVE,
+            SEARCH_REGEX,
+            SEARCH_REGEX | SEARCH_CASE_SENSITIVE,
+        ] {
+            for (query, col) in [("café", 2), ("cafe\u{301}", 9)] {
+                let result = terminal.search(query, flags, 4).unwrap();
+                assert_eq!(result.hits.len(), 2);
+                assert!(result.hits.iter().all(|h| (h.col, h.len) == (col, 4)));
+            }
+        }
+        for (query, col, len) in [("é z", 12, 3), ("z", 14, 1)] {
+            let result = terminal.search(query, 0, 4).unwrap();
+            assert_eq!(result.hits.len(), 2);
+            assert!(result.hits.iter().all(|h| (h.col, h.len) == (col, len)));
+        }
+        assert!(terminal.search("cafe", 0, 4).unwrap().hits.is_empty());
+    }
+
+    #[test]
+    fn search_preserves_cells_across_reordered_marks_and_lowercase_expansions() {
+        let mut terminal = Terminal::new(Size::new(2, 60).unwrap());
+        let text = "İ界A\u{315}\u{300} İ界À\u{315}!";
+        terminal.advance(text.as_bytes(), false);
+        for query in ["à\u{315}", "A\u{300}\u{315}", "A\u{315}\u{300}"] {
+            let result = terminal.search(query, 0, 3).unwrap();
+            assert_eq!(
+                result
+                    .hits
+                    .iter()
+                    .map(|h| (h.col, h.len))
+                    .collect::<Vec<_>>(),
+                [(3, 1), (8, 1)]
+            );
+            assert!(result.hits.iter().all(|h| h.preview == text));
+        }
+        for text in [
+            "A\u{30a}ÉABC界",
+            "İΣς",
+            "각",
+            "\u{301}a\u{300}x",
+            "J\u{30c}",
+        ] {
+            assert_eq!(
+                search_key(text, false),
+                text.chars()
+                    .flat_map(search_lowercase)
+                    .nfc()
+                    .collect::<String>()
             );
         }
     }

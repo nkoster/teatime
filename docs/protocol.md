@@ -196,6 +196,7 @@ rows. There is no separate end marker. The daemon returns `Missing` if
 the pane closes or an unread row has been evicted. Discard all slices on
 error, early disconnect, changed total, unexpected offset, stalled progress
 or a row or count over its limit. The extension leaves `Capture` unchanged.
+See [ADR 0027](adr/0027-stable-history-and-unicode-search.md).
 
 With `SCROLLBACK` alone, the daemon sends one slice. To continue, open a
 new connection and request the same target at `actual_offset + row_count`
@@ -204,12 +205,14 @@ total invalidates the result. A constant total cannot rule out eviction
 or a different active pane. See [ADR 0019](adr/0019-scrollback-slice-budget.md).
 
 `SearchQuery` searches retained scrollback rows first, then the live viewport.
-Case-sensitive substring searches match literal text. Case-insensitive
-substring searches lowercase each Unicode character in both the query and
-the row, treating `Σ`, `σ` and `ς` as equivalent. Neither mode normalizes
-composed and decomposed accents. Regex searches use the bounded linear-time
-regex engine's own case rules. Invalid or overly complex patterns return
-`ErrorCode::Invalid`.
+Case-sensitive substrings match literal text. Case-insensitive substring
+searches lowercase each Unicode character in the query and row, treating
+`Σ`, `σ` and `ς` as equivalent, then compare NFC text. Both `é` and
+`e` followed by U+0301 match either spelling. Queries consisting entirely
+of non-starters (nonzero canonical combining class) compare in NFD so an
+accent can still be found on its own. Regex searches use the bounded
+linear-time regex engine's own case rules. Invalid or overly complex
+patterns return `ErrorCode::Invalid`.
 
 Each `SearchHit` reports a global 0-based line coordinate (`0..total_scrollback`
 for scrollback, `total_scrollback..total_scrollback + screen_rows` for the live

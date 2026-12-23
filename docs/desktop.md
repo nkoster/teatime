@@ -50,6 +50,11 @@ and rows while output continues. If the pane closes or an unread row
 expires, reopen History to request a fresh range. Older daemons can skip
 or repeat rows when output changes between replies.
 
+**Find** matches both spellings of accented text such as `café` during
+case-insensitive literal search. Highlights and excerpts use the original
+text. Case-sensitive search and regular expressions distinguish the two
+spellings.
+
 ## Launch and layout
 
 When the desktop confirms that every saved session is missing on startup,
