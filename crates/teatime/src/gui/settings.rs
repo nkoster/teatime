@@ -1,4 +1,5 @@
 use std::{
+    collections::BTreeMap,
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -33,6 +34,8 @@ const CHECKBOX_WIDTH: f32 = 26.0;
 const SLIDER_WIDTH: f32 = 180.0;
 const SEGMENT_WIDTH: f32 = 72.0;
 const SCROLLBAR_GAP: f32 = 8.0;
+const NAV_ICON_SIZE: f32 = 32.0;
+const ABOUT_ICON_SIZE: f32 = 48.0;
 const VERSION_TAG: &str = concat!("v", env!("CARGO_PKG_VERSION"));
 const WEBSITE_URL: &str = "https://teatime.w3b.net";
 const GITHUB_URL: &str = "https://github.com/nkoster/teatime";
@@ -131,7 +134,7 @@ pub struct Settings {
     bind_action: usize,
     feedback: Option<(String, bool)>,
     icon: Arc<egui::IconData>,
-    icon_texture: Option<egui::TextureHandle>,
+    icon_textures: BTreeMap<u32, egui::TextureHandle>,
     ascii_logo: AsciiLogo,
 }
 
@@ -156,21 +159,32 @@ impl Settings {
             bind_action: 0,
             feedback: None,
             icon,
-            icon_texture: None,
+            icon_textures: BTreeMap::new(),
             ascii_logo: AsciiLogo::new(),
         }
     }
 
-    fn icon_id(&mut self, ui: &Ui) -> egui::TextureId {
-        let texture = self.icon_texture.get_or_insert_with(|| {
-            let image = egui::ColorImage::from_rgba_unmultiplied(
-                [self.icon.width as usize, self.icon.height as usize],
-                &self.icon.rgba,
-            );
-            ui.ctx()
-                .load_texture("Teatime", image, egui::TextureOptions::LINEAR)
-        });
-        texture.id()
+    fn icon_id(&mut self, ui: &Ui, logical_size: f32) -> egui::TextureId {
+        let physical = (logical_size * ui.ctx().pixels_per_point())
+            .round()
+            .max(1.0) as u32;
+        let bucket = integration::icon_bucket_for_pixels(physical);
+        self.icon_textures
+            .entry(bucket)
+            .or_insert_with(|| {
+                let data =
+                    integration::icon_for_pixels(bucket).unwrap_or_else(|_| (*self.icon).clone());
+                let image = egui::ColorImage::from_rgba_unmultiplied(
+                    [data.width as usize, data.height as usize],
+                    &data.rgba,
+                );
+                ui.ctx().load_texture(
+                    format!("Teatime-settings-{bucket}"),
+                    image,
+                    egui::TextureOptions::LINEAR,
+                )
+            })
+            .id()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -197,16 +211,23 @@ impl Settings {
                     .inner_margin(Margin::symmetric(12, 16)),
             )
             .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.image((self.icon_id(ui), vec2(24.0, 24.0)));
-                    ui.add_space(4.0);
-                    ui.label(
-                        RichText::new("Settings")
-                            .size(16.0)
-                            .strong()
-                            .color(chrome.text),
-                    );
-                });
+                ui.allocate_ui_with_layout(
+                    vec2(ui.available_width(), NAV_ICON_SIZE),
+                    Layout::left_to_right(Align::Center),
+                    |ui| {
+                        ui.image((
+                            self.icon_id(ui, NAV_ICON_SIZE),
+                            vec2(NAV_ICON_SIZE, NAV_ICON_SIZE),
+                        ));
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new("Settings")
+                                .size(16.0)
+                                .strong()
+                                .color(chrome.text),
+                        );
+                    },
+                );
                 ui.add_space(16.0);
                 let footer_height = 46.0;
                 let scroll_height = (ui.available_height() - footer_height).max(0.0);
@@ -1151,16 +1172,17 @@ impl Settings {
         let mut open_url = None;
         let theme = selected_theme(ui.ctx(), effective);
         self.ascii_logo.show(ui, chrome, theme);
-        let icon = self.icon_id(ui);
+        let icon = self.icon_id(ui, ABOUT_ICON_SIZE);
 
         ui.add_space(12.0);
         chrome.card_frame().show(ui, |ui| {
             responsive_row(
                 ui,
-                [180.0, 104.0],
+                [204.0, 104.0],
                 |ui| {
                     ui.horizontal(|ui| {
-                        ui.image((icon, vec2(28.0, 28.0)));
+                        ui.image((icon, vec2(ABOUT_ICON_SIZE, ABOUT_ICON_SIZE)));
+                        ui.add_space(4.0);
                         ui.vertical(|ui| {
                             ui.horizontal_wrapped(|ui| {
                                 ui.label(
@@ -2474,5 +2496,98 @@ mod tests {
                 .unwrap_or_else(|| panic!("missing About control {label}"));
             assert!(clip.contains_rect(bounds), "{label} is clipped on About");
         }
+    }
+
+    #[test]
+    fn settings_and_about_app_icons_use_expected_sizes_and_buckets() {
+        let paths = Paths {
+            config: PathBuf::new(),
+            state: PathBuf::new(),
+            cache: PathBuf::new(),
+        };
+        let effective = Config::default();
+        let chrome = Chrome::new(true);
+        let ctx = egui::Context::default();
+        ctx.set_fonts(super::super::fonts::definitions(None));
+        chrome.apply(
+            &ctx,
+            super::super::theme::terminal_text_transfer(selected_theme(&ctx, &effective)),
+        );
+        let mut config = effective.clone();
+        let mut settings = Settings::new(&config, integration::icon().unwrap());
+        settings.page = Page::About;
+        let mut fonts = Some(SystemFonts::default());
+
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                vec2(WINDOW_SIZE[0], 820.0),
+            )),
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(input, |ui| {
+            settings.show(
+                ui,
+                &mut config,
+                &effective,
+                chrome,
+                false,
+                &mut fonts,
+                &paths,
+                &paths.desktop_file(),
+                None,
+            );
+        });
+        output.textures_delta.clear();
+
+        let nav_tex = settings
+            .icon_textures
+            .get(&32)
+            .expect("32px sidebar icon bucket should be loaded")
+            .id();
+        let about_tex = settings
+            .icon_textures
+            .get(&48)
+            .expect("48px About icon bucket should be loaded")
+            .id();
+        assert_ne!(nav_tex, about_tex);
+
+        let icon_rect = |tex_id| {
+            output
+                .shapes
+                .iter()
+                .find_map(|clipped| match &clipped.shape {
+                    egui::Shape::Mesh(mesh) if mesh.texture_id == tex_id => {
+                        Some((mesh.calc_bounds(), clipped.clip_rect))
+                    }
+                    egui::Shape::Rect(rect) if rect.fill_texture_id() == tex_id => {
+                        Some((rect.rect, clipped.clip_rect))
+                    }
+                    _ => None,
+                })
+        };
+
+        let (nav_rect, nav_clip) = icon_rect(nav_tex).expect("missing sidebar icon mesh");
+        assert_eq!(nav_rect.size(), vec2(NAV_ICON_SIZE, NAV_ICON_SIZE));
+        assert!(nav_clip.contains_rect(nav_rect));
+
+        let settings_label = output
+            .shapes
+            .iter()
+            .find_map(|clipped| match &clipped.shape {
+                egui::Shape::Text(text) if text.galley.text() == "Settings" => {
+                    Some(text.galley.rect.translate(text.pos.to_vec2()))
+                }
+                _ => None,
+            })
+            .expect("missing Settings header label");
+        assert!(
+            (nav_rect.center().y - settings_label.center().y).abs() <= 1.0,
+            "Settings title should be vertically centered beside the sidebar icon: icon={nav_rect:?}, label={settings_label:?}"
+        );
+
+        let (about_rect, about_clip) = icon_rect(about_tex).expect("missing About icon mesh");
+        assert_eq!(about_rect.size(), vec2(ABOUT_ICON_SIZE, ABOUT_ICON_SIZE));
+        assert!(about_clip.contains_rect(about_rect));
     }
 }
