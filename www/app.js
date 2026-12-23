@@ -2,7 +2,7 @@
   "use strict";
 
   const RELEASE_VERSION = (
-    document.documentElement.dataset.releaseVersion || "0.1.7"
+    document.documentElement.dataset.releaseVersion || "0.1.8"
   )
     .trim()
     .replace(/^v/, "");

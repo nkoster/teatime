@@ -5,6 +5,35 @@ All notable changes to Teatime are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.8] - 2026-12-23
+
+### Added
+
+- **Experimental Linux terminal rendering.** Close all Teatime windows
+  and run `TEATIME_TEXT_RENDERER=freetype-auto teatime` to try FreeType
+  and HarfBuzz with your desktop font settings. Running sessions persist.
+  The renderer requires desktop OpenGL 3.3. The default remains egui.
+- **Display-aware text rendering.** On compatible X11 displays, the new
+  renderer can use RGB or BGR subpixel smoothing. It uses grayscale on
+  Wayland, at fractional scales, with translucent panes or when the display
+  layout is uncertain. Set `TEATIME_TEXT_GAMMA` between `0.5` and `2.0`
+  to adjust stroke weight. Values below `1.0` make thin strokes heavier.
+
+### Changed
+
+- **Menus, tabs and dialogs** use light hinting to sharpen the bundled
+  Cantarell font at each display scale.
+- **Linux GUI packages** now require FreeType and HarfBuzz at runtime.
+  The Debian package declares both dependencies. The headless daemon
+  remains independent of the font libraries.
+
+### Fixed
+
+- **Monospace font detection** now accepts fonts that lack a fixed-pitch
+  flag when all 95 printable ASCII characters have the same positive width.
+- **Linux builds** now link the rasterizer before its font libraries so
+  GNU ld can resolve their symbols with `--as-needed` enabled.
+
 ## [0.1.7] - 2026-12-22
 
 ### Changed
@@ -219,6 +248,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   multi-client attach with backpressure, and Linux release packaging (tarballs
   and `.deb`).
 
+[0.1.8]: https://github.com/nkoster/teatime/compare/v0.1.7...v0.1.8
 [0.1.7]: https://github.com/nkoster/teatime/compare/v0.1.6...v0.1.7
 [0.1.6]: https://github.com/nkoster/teatime/compare/v0.1.5...v0.1.6
 [0.1.5]: https://github.com/nkoster/teatime/compare/v0.1.4...v0.1.5
