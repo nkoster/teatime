@@ -37,8 +37,9 @@ Before updating, review [how to preserve running sessions and roll back](docs/pa
 
 ## Run locally
 
-Use stable Rust. On Linux the GUI build needs a C compiler, `pkg-config`
-and FreeType development headers (`libfreetype-dev` on Ubuntu). See
+Use stable Rust. On Linux the GUI build needs a C compiler, `pkg-config`,
+FreeType, Fontconfig and HarfBuzz. On Ubuntu install `libfreetype-dev`,
+`libfontconfig1-dev` and `libharfbuzz-dev`. See
 [Linux build dependencies](.github/workflows/platforms.yml) for the full list.
 
 ```sh

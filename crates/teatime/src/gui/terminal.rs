@@ -2584,6 +2584,45 @@ fn build_background_runs(cells: &[Option<ResolvedCell<'_>>]) -> Vec<BgRun> {
     bg_runs
 }
 
+// vt100 stores a ZWJ with the preceding wide cell. Present adjacent
+// components together only when their original paint spans are compatible.
+#[cfg(target_os = "linux")]
+fn joined_emoji(
+    cells: &[Option<ResolvedCell<'_>>],
+    col: u16,
+    cursor: Option<u16>,
+) -> Option<(String, u16)> {
+    let first = cells.get(usize::from(col))?.as_ref()?;
+    if !first.wide || !first.contents.ends_with('\u{200d}') {
+        return None;
+    }
+    let mut joined = first.contents.to_owned();
+    let mut end = col.checked_add(2)?;
+    while joined.ends_with('\u{200d}') {
+        let next = cells.get(usize::from(end))?.as_ref()?;
+        if !next.wide
+            || next.wide_continuation
+            || next.contents.is_empty()
+            || joined.len() + next.contents.len() > super::freetype::MAX_TEXT
+            || (
+                first.fg,
+                first.bg,
+                first.bold,
+                first.italic,
+                first.underline,
+            ) != (next.fg, next.bg, next.bold, next.italic, next.underline)
+        {
+            return None;
+        }
+        joined.push_str(next.contents);
+        end = end.checked_add(2)?;
+    }
+    if usize::from(end) > cells.len() || cursor.is_some_and(|c| (col..end).contains(&c)) {
+        return None;
+    }
+    Some((joined, end))
+}
+
 fn render_row(
     painter: &egui::Painter,
     origin: Pos2,
@@ -2604,13 +2643,37 @@ fn render_row(
     let scale = painter.pixels_per_point();
     // Anchor each cell before egui rounds its text position to physical pixels.
     // A color change must never move the text relative to the column.
-    for (col, cell) in (0..cols).zip(cells) {
-        let Some(cell) = cell.filter(ResolvedCell::has_foreground) else {
+    let mut col = 0;
+    while col < cols {
+        let Some(cell) = cells[usize::from(col)].filter(ResolvedCell::has_foreground) else {
+            col += 1;
             continue;
         };
+        #[cfg(target_os = "linux")]
+        if text.batch.is_some() && cell.wide && cell.contents.ends_with('\u{200d}') {
+            let cursor = match source {
+                RowSource::Live(screen, row)
+                    if !screen.hide_cursor() && screen.cursor_position().0 == *row =>
+                {
+                    Some(screen.cursor_position().1)
+                }
+                _ => None,
+            };
+            if let Some((joined, end)) = joined_emoji(&cells, col, cursor) {
+                let rect = cell_span_rect(origin, cell_size, ctx.vrow, col, end);
+                let joined = ResolvedCell {
+                    contents: &joined,
+                    ..cell
+                };
+                paint_cell_foreground(painter, rect, cell_size.y, scale, &joined, text);
+                col = end;
+                continue;
+            }
+        }
         let end_col = col + if cell.wide { 2 } else { 1 };
         let rect = cell_span_rect(origin, cell_size, ctx.vrow, col, end_col);
         paint_cell_foreground(painter, rect, cell_size.y, scale, &cell, text);
+        col += 1;
     }
     text.flush_shapes(painter);
 }
@@ -2684,20 +2747,6 @@ fn paint_cell_foreground(
     cell: &ResolvedCell<'_>,
     text: &mut CellText<'_>,
 ) {
-    #[cfg(target_os = "linux")]
-    if let Some(batch) = &mut text.batch {
-        if !cell.bold && !cell.italic && batch.push(cell.contents, rect.min, cell.fg) {
-            if cell.underline {
-                text.shapes.push(Shape::hline(
-                    rect.round_to_pixels(scale).x_range(),
-                    rect.bottom() - 1.0,
-                    Stroke::new(1.0, cell.fg),
-                ));
-            }
-            return;
-        }
-        batch.flush(painter);
-    }
     if !cell.contents.is_ascii() {
         // Graphics can draw immediately using a different clip rectangle.
         text.flush_shapes(painter);
@@ -2720,7 +2769,60 @@ fn paint_cell_foreground(
             return;
         }
     }
+    #[cfg(target_os = "linux")]
+    if let Some(batch) = &mut text.batch {
+        let style = super::freetype::Style {
+            color: cell.fg,
+            bold: cell.bold,
+            italic: cell.italic,
+        };
+        if batch.push(painter.ctx(), cell.contents, rect, style) {
+            if cell.underline {
+                text.shapes.push(Shape::hline(
+                    rect.round_to_pixels(scale).x_range(),
+                    rect.bottom() - 1.0,
+                    Stroke::new(1.0, cell.fg),
+                ));
+            }
+            return;
+        }
+        batch.flush(painter);
+    }
     let layout = text.galley(painter, cell);
+    #[cfg(target_os = "linux")]
+    if text.batch.is_some() {
+        // Bitmap emoji, variable weights, missing glyphs and oversized ink
+        // use egui inside the exact same physical cell or wide-cell span.
+        let bounds = rect.round_to_pixels(scale);
+        let painter = painter.with_clip_rect(bounds);
+        let mut layout = layout;
+        let mut ink = layout.galley.mesh_bounds;
+        if ink.is_positive() && (ink.width() > bounds.width() || ink.height() > bounds.height()) {
+            let mut font = text.font.clone();
+            font.size *= (bounds.size() / ink.size()).min_elem();
+            layout = layout_styled_text(
+                &painter,
+                cell.contents,
+                &font,
+                &super::fonts::bold_id(font.size),
+                cell.bold,
+                cell.italic,
+            );
+            ink = layout.galley.mesh_bounds;
+        }
+        if ink.is_positive() {
+            let origin = bounds.center() - ink.center().to_vec2();
+            painter.extend(layout.shapes(origin.round_to_pixels(scale), cell.fg, scale));
+        }
+        if cell.underline {
+            painter.hline(
+                bounds.x_range(),
+                bounds.bottom() - 1.,
+                Stroke::new(1., cell.fg),
+            );
+        }
+        return;
+    }
     let galley = &layout.galley;
     let top = rect.top() + ((cell_height - galley.size().y) / 2.0).max(0.0);
     let pos = pos2(rect.left(), top);
@@ -3915,6 +4017,35 @@ mod tests {
         assert!(row.cells[0].bold);
         assert!(row.cells[0].italic);
         assert_eq!(row.cells[0].fg, Color::Idx(1));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn emoji_join_preserves_model_columns_and_splits_at_cursor_or_selection() {
+        let mut parser = vt100::Parser::new(1.try_into().unwrap(), 10.try_into().unwrap(), 0);
+        parser.process("👩‍💻X".as_bytes());
+        let screen = parser.screen();
+        let mut cells = (0..5)
+            .map(|col| {
+                let c = screen.cell(0, col)?;
+                Some(ResolvedCell {
+                    contents: c.contents(),
+                    wide: c.is_wide(),
+                    wide_continuation: c.is_wide_continuation(),
+                    bold: false,
+                    italic: false,
+                    underline: false,
+                    fg: Color32::WHITE,
+                    bg: None,
+                })
+            })
+            .collect::<Vec<_>>();
+        let (cluster, end) = joined_emoji(&cells, 0, None).unwrap();
+        assert_eq!(cluster, "👩‍💻");
+        assert_eq!(screen.cell(0, end).unwrap().contents(), "X");
+        assert!(joined_emoji(&cells, 0, Some(2)).is_none());
+        cells[2].as_mut().unwrap().bg = Some(Color32::BLUE);
+        assert!(joined_emoji(&cells, 0, None).is_none());
     }
 
     #[test]

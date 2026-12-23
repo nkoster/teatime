@@ -67,7 +67,7 @@ Section: utils
 Priority: optional
 Architecture: $deb_arch
 Maintainer: Teatime contributors <nkoster@users.noreply.github.com>
-Depends: libc6 (>= $glibc_min), libgcc-s1, libegl1, libgl1, libfontconfig1, libfreetype6, libwayland-client0, libx11-6, libxcursor1, libxi6, libxkbcommon0, libxkbcommon-x11-0, libxrandr2
+Depends: libc6 (>= $glibc_min), libgcc-s1, libegl1, libgl1, libfontconfig1, libfreetype6, libharfbuzz0b, libwayland-client0, libx11-6, libxcursor1, libxi6, libxkbcommon0, libxkbcommon-x11-0, libxrandr2
 Recommends: openssh-client
 Homepage: https://github.com/nkoster/teatime
 Description: Native terminal emulator and persistent session multiplexer
