@@ -7,7 +7,10 @@ use std::{
     sync::Arc,
 };
 
-use eframe::egui::{self, FontData, FontDefinitions, FontFamily, FontId};
+use eframe::egui::{
+    self, FontData, FontDefinitions, FontFamily, FontId,
+    epaint::text::{HintingTarget, SmoothHinting},
+};
 use fontique::{Blob, Collection, FontInfo, FontWeight, SourceId, SourceInfo, SourceKind};
 use read_fonts::{
     FontRef, ReadError, TableProvider,
@@ -27,8 +30,14 @@ pub(super) fn definitions(custom: Option<(FontData, Option<FontData>)>) -> FontD
     let mut fonts = FontDefinitions::default();
     let name = "Cantarell".to_owned();
     let mut ui_font = FontData::from_static(CANTARELL_REGULAR);
-    // Keep the outlines and fractional placement of small proportional glyphs.
-    ui_font.tweak.hinting = Some(false);
+    // Align horizontal strokes with pixel rows. Keep fractional horizontal
+    // placement so adjacent letters retain their spacing at small sizes.
+    ui_font.tweak.hinting = Some(true);
+    ui_font.tweak.hinting_target = HintingTarget::Smooth(SmoothHinting {
+        light: true,
+        ..Default::default()
+    });
+    ui_font.tweak.subpixel_binning = Some(true);
     fonts.font_data.insert(name.clone(), Arc::new(ui_font));
     fonts
         .families
@@ -248,6 +257,68 @@ pub(super) fn read_font(path: &Path, index: u32) -> io::Result<egui::FontData> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use egui::epaint::text::{Fonts, TextOptions};
+
+    #[test]
+    fn cantarell_menu_strokes_align_to_pixel_rows() {
+        let options = TextOptions {
+            color_transfer_function: egui::epaint::FontColorTransferFunction::Off,
+            ..Default::default()
+        };
+        let mut fonts = Fonts::new(options, definitions(None));
+        let mut view = fonts.with_pixels_per_point(1.);
+        let letter = view.layout_no_wrap(
+            "E".into(),
+            FontId::proportional(super::super::theme::UI_TEXT_SIZE),
+            egui::Color32::WHITE,
+        );
+        let uv = letter.rows[0].glyphs[0].uv_rect;
+        let atlas = view.image();
+        // Halfway across the E, each bar should occupy a single solid row.
+        // With hinting disabled two bars spread over pairs of gray rows.
+        let x = usize::from(uv.min[0] + (uv.max[0] - uv.min[0]) / 2);
+        let column: Vec<_> = (uv.min[1]..uv.max[1])
+            .map(|y| atlas[(x, usize::from(y))].a())
+            .collect();
+        assert_eq!(
+            column.iter().filter(|&&a| a >= 240).count(),
+            3,
+            "{column:?}"
+        );
+        assert!(column.iter().all(|&a| a <= 16 || a >= 240), "{column:?}");
+    }
+
+    #[test]
+    fn hinting_preserves_interface_layout_across_display_scales() {
+        let current = definitions(None);
+        let mut previous = current.clone();
+        Arc::make_mut(previous.font_data.get_mut("Cantarell").unwrap())
+            .tweak
+            .hinting = Some(false);
+        let mut hinted = Fonts::new(TextOptions::default(), current);
+        let mut unhinted = Fonts::new(TextOptions::default(), previous);
+        for scale in [1., 1.25, 1.5, 2.] {
+            for (size, label) in [
+                (12.5, "Automatic"),
+                (13., "Typography & Cursor"),
+                (14., "Sessions  View"),
+                (18., "Rename tab"),
+            ] {
+                let layout = |fonts: &mut Fonts| {
+                    fonts.with_pixels_per_point(scale).layout_no_wrap(
+                        label.into(),
+                        FontId::proportional(size),
+                        egui::Color32::WHITE,
+                    )
+                };
+                let (a, b) = (layout(&mut hinted), layout(&mut unhinted));
+                assert_eq!(a.size(), b.size());
+                for (a, b) in a.rows[0].glyphs.iter().zip(&b.rows[0].glyphs) {
+                    assert_eq!((a.pos, a.advance_width), (b.pos, b.advance_width));
+                }
+            }
+        }
+    }
 
     fn installed(dir: &Path) -> SystemFonts {
         let mut collection = Collection::new(fontique::CollectionOptions {
