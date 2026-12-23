@@ -69,8 +69,10 @@ The daemon evicts the oldest rows to stay within both retention limits.
 It counts the UTF-8 bytes in stored rows, including formatting. Spare
 allocation capacity, metadata, screen buffers and queues use additional
 memory. A [scrollback response](protocol.md#scrollback-and-search) can
-reach its byte limit before its row limit. The desktop can fetch more than
-one response for the dialog and load older pages as the user scrolls.
+reach its byte limit before its row limit. With `HISTORY_STREAM`, the daemon
+sends the remaining slices on the same connection. It keeps the original
+pane and absolute line range across writes while the pane processes new
+output. See [ADR 0027](adr/0027-stable-history-and-unicode-search.md).
 
 Each pane has a 16-command mailbox and up to 32 KiB of pending PTY input.
 Each attachment can queue sixteen display messages plus one in flight.

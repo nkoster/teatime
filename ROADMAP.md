@@ -12,7 +12,7 @@ what has been verified for each platform and transport.
 | [P0–P8](#product-milestones) | Core features implemented, follow-ups open | Core features, native desktop, remote access and automation |
 | [P9](#p9-reliability-and-release-preparation) | Implemented in v0.1.6 | Correctness fixes, installer, documentation and candidate workflow |
 | [P10](#p10-linux-release-validation) | Open | Validate the candidate packages and record the joint release decision |
-| [P11](#p11-history-and-unicode-search) | Proposed | Stable History results during output and equivalent Unicode spellings |
+| [P11](#p11-history-and-unicode-search) | Implemented, unreleased | Stable History results during output and equivalent Unicode spellings |
 | [P12](#p12-maintenance-and-performance) | Proposed | Protocol examples, GUI maintenance and latency measurements |
 | [P13](#p13-additional-platforms) | Proposed | Native macOS and FreeBSD validation |
 | [P14](#p14-terminal-font-rendering) | Linux display matrix verified | Match Terminator on Linux and evaluate readability and rendering performance |
@@ -227,7 +227,7 @@ from 0 to 50,000, with a 16 MiB limit on stored row data per pane.
   Search retained rows and the live screen with exact, case-insensitive
   and regex queries. Verify bounded matches, forward and reverse navigation,
   highlights and jumps to the correct terminal cells. See [P11](#p11-history-and-unicode-search)
-  for remaining pagination and normalization work.
+  for the pagination and normalization checks.
 - Check alternate screen restoration, mouse reporting, bracketed paste,
   wide and combining characters, dim and italic text, device replies and
   synchronized redraw. At up to 500 rows by 1,000 columns, keep responses
@@ -443,22 +443,19 @@ fixes and release tooling.
 
 ## P11 History and Unicode search
 
-These proposed improvements address two remaining limitations after P9.
+[ADR 0027](docs/adr/0027-stable-history-and-unicode-search.md) records
+the protocol decision, compatibility limits and search benchmarks.
 
-- [ ] **Keep History stable during continuous output.** Inline scrolling
-  already uses anchored pages. Multi-page `teatime history` and the History
-  dialog still use relative offsets. A full buffer can evict rows without
-  changing its length. Pin the pane and absolute line range on the first
-  read. Return each requested row once, in order, or report that the range
-  is unavailable. Test growing and full buffers, pane closure and eviction.
-  Preserve `--ansi` formatting, the frame limit and the documented fallback
-  for older daemons.
-- [ ] **Match equivalent Unicode spellings.** For case-insensitive literal
-  search, normalize the query and text to NFC for comparison. Match both
-  precomposed `é` and `e` with a combining acute accent on screen and in
-  history. Preserve original text and cell coordinates, including after wide
-  characters. Keep case-sensitive and regex behavior unchanged. Compare
-  ASCII and mixed Unicode search times before and after the change.
+- [x] **Keep History stable during continuous output.** The CLI and desktop
+  negotiate `HISTORY_STREAM` for a single pane and absolute line range.
+  They preserve complete rows and ANSI styling across 4 MiB frames or
+  report failure without partial output. Tests cover growth, eviction,
+  pane closure, interruptions and older daemons.
+- [x] **Match equivalent Unicode spellings.** Case-insensitive literal
+  search uses NFC on screen and in history. Tests cover both spellings of
+  `é`, original excerpts, wide cells, reordered accents, and unchanged
+  case-sensitive and regex behavior. The benchmark covers ASCII and mixed
+  Unicode rows.
 
 ## P12 Maintenance and performance
 

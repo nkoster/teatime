@@ -5,6 +5,18 @@ All notable changes to Teatime are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- **History during continuous output.** The CLI and desktop now read one
+  stable range across large replies when the daemon supports `HISTORY_STREAM`.
+  If an unread row expires or the pane closes, the request fails without
+  showing a partial result. Older daemons retain relative pagination.
+- **Unicode search.** Find and `teatime search` match composed and decomposed
+  accents in case-insensitive literal searches. Highlights and excerpts
+  preserve the original terminal cells and text.
+
 ## [0.1.8] - 2026-12-23
 
 ### Added
@@ -248,6 +260,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   multi-client attach with backpressure, and Linux release packaging (tarballs
   and `.deb`).
 
+[Unreleased]: https://github.com/nkoster/teatime/compare/v0.1.8...HEAD
 [0.1.8]: https://github.com/nkoster/teatime/compare/v0.1.7...v0.1.8
 [0.1.7]: https://github.com/nkoster/teatime/compare/v0.1.6...v0.1.7
 [0.1.6]: https://github.com/nkoster/teatime/compare/v0.1.5...v0.1.6
