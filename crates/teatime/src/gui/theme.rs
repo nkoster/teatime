@@ -1,7 +1,6 @@
 use eframe::egui::{
     self, Align, Align2, Color32, CornerRadius, FontId, Frame, Key, Layout, Margin, Order, Rect,
-    Response, RichText, Sense, Stroke, StrokeKind, TextStyle, Ui, Vec2,
-    epaint::FontColorTransferFunction, pos2, vec2,
+    RichText, Sense, Stroke, TextStyle, Ui, Vec2, epaint::FontColorTransferFunction, pos2, vec2,
 };
 
 use crate::config::Theme;
@@ -204,33 +203,6 @@ impl Chrome {
             .corner_radius(CornerRadius::same(RADIUS_MD))
             .inner_margin(Margin::symmetric(8, 5))
     }
-}
-
-/// Crisp neutral Teatime brand mark (`>_`).
-pub fn mark(ui: &mut Ui, chrome: Chrome, size: f32) -> Response {
-    let (rect, response) = ui.allocate_exact_size(vec2(size, size), Sense::drag());
-    let bg = if chrome.dark {
-        Color32::from_rgb(36, 39, 46)
-    } else {
-        Color32::from_rgb(24, 26, 31)
-    };
-    let fg = Color32::from_rgb(236, 239, 244);
-    let corner = (size * 0.24).round().clamp(4.0, 9.0) as u8;
-    ui.painter().rect_filled(rect, corner, bg);
-    ui.painter().rect_stroke(
-        rect,
-        corner,
-        Stroke::new(1.0, chrome.edge_strong),
-        StrokeKind::Inside,
-    );
-    ui.painter().text(
-        pos2(rect.center().x, rect.center().y - 0.5),
-        Align2::CENTER_CENTER,
-        "›_",
-        FontId::monospace(size * 0.56),
-        fg,
-    );
-    response
 }
 
 pub fn draw_hairline_bottom(ui: &Ui, rect: Rect, color: Color32) {

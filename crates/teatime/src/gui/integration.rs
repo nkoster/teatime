@@ -20,22 +20,16 @@ mod x11_icon;
 pub(super) use x11_icon::WindowIcons;
 
 const CLASSIC_ICON: &[u8] = include_bytes!("../../../../packaging/linux/io.teatime.Terminal.png");
-#[cfg(any(target_os = "linux", target_os = "freebsd"))]
 const ICON_16: &[u8] =
     include_bytes!("../../../../packaging/linux/icons/16x16/io.teatime.Terminal.png");
-#[cfg(any(target_os = "linux", target_os = "freebsd"))]
 const ICON_22: &[u8] =
     include_bytes!("../../../../packaging/linux/icons/22x22/io.teatime.Terminal.png");
-#[cfg(any(target_os = "linux", target_os = "freebsd"))]
 const ICON_24: &[u8] =
     include_bytes!("../../../../packaging/linux/icons/24x24/io.teatime.Terminal.png");
-#[cfg(any(target_os = "linux", target_os = "freebsd"))]
 const ICON_32: &[u8] =
     include_bytes!("../../../../packaging/linux/icons/32x32/io.teatime.Terminal.png");
-#[cfg(any(target_os = "linux", target_os = "freebsd"))]
 const ICON_48: &[u8] =
     include_bytes!("../../../../packaging/linux/icons/48x48/io.teatime.Terminal.png");
-#[cfg(any(target_os = "linux", target_os = "freebsd"))]
 const ICON_64: &[u8] =
     include_bytes!("../../../../packaging/linux/icons/64x64/io.teatime.Terminal.png");
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
@@ -185,6 +179,31 @@ pub fn icon() -> io::Result<Arc<egui::IconData>> {
     eframe::icon_data::from_png_bytes(CLASSIC_ICON)
         .map(Arc::new)
         .map_err(io::Error::other)
+}
+
+pub fn icon_bucket_for_pixels(physical_px: u32) -> u32 {
+    match physical_px {
+        0..=18 => 16,
+        19..=23 => 22,
+        24..=28 => 24,
+        29..=40 => 32,
+        41..=56 => 48,
+        57..=96 => 64,
+        _ => 128,
+    }
+}
+
+pub fn icon_for_pixels(physical_px: u32) -> io::Result<egui::IconData> {
+    let bytes = match icon_bucket_for_pixels(physical_px) {
+        16 => ICON_16,
+        22 => ICON_22,
+        24 => ICON_24,
+        32 => ICON_32,
+        48 => ICON_48,
+        64 => ICON_64,
+        _ => CLASSIC_ICON,
+    };
+    eframe::icon_data::from_png_bytes(bytes).map_err(io::Error::other)
 }
 
 pub fn is_wayland() -> bool {
@@ -386,6 +405,22 @@ mod tests {
         assert_eq!(classic.rgba[3], 0, "corners should remain transparent");
         let bg = (15 * 128 + 64) * 4;
         assert_eq!(&classic.rgba[bg..bg + 4], &[147, 51, 234, 255]);
+    }
+
+    #[test]
+    fn icon_for_pixels_selects_matching_optically_tuned_size() {
+        for (requested, expected) in [
+            (16, 16),
+            (22, 22),
+            (24, 24),
+            (32, 32),
+            (44, 48),
+            (64, 64),
+            (128, 128),
+        ] {
+            let decoded = icon_for_pixels(requested).expect("bucket icon should decode");
+            assert_eq!((decoded.width, decoded.height), (expected, expected));
+        }
     }
 
     #[cfg(any(target_os = "linux", target_os = "freebsd"))]

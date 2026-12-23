@@ -53,7 +53,7 @@ use terminal::{
 use theme::{
     CHROME_HEIGHT, Chrome, RADIUS_MD, RADIUS_SM, SIDEBAR_WIDTH, UI_TEXT_SIZE,
     VERTICAL_CHROME_WIDTH, destructive_button, draw_hairline_bottom, draw_hairline_left,
-    draw_hairline_right, draw_hairline_top, mark, menu_divider, menu_item, menu_item_destructive,
+    draw_hairline_right, draw_hairline_top, menu_divider, menu_item, menu_item_destructive,
     modal_shell, primary_button, secondary_button, status_dot,
 };
 
@@ -208,6 +208,7 @@ pub fn run(
         initialized: false,
         restoring_layout: false,
         icon,
+        toolbar_icon: None,
         popup: None,
         job: 0,
         notice: None,
@@ -614,6 +615,7 @@ struct App {
     initialized: bool,
     restoring_layout: bool,
     icon: Arc<egui::IconData>,
+    toolbar_icon: Option<(u32, egui::TextureHandle)>,
     popup: Option<Popup>,
     job: u64,
     notice: Option<(String, Instant)>,
@@ -1418,11 +1420,13 @@ impl App {
         let previous_active = self.active(index);
         let pending_prefix = self.dispatcher.pending_prefix(Instant::now());
 
+        let chrome_visible = should_show_chrome(&self.desktop.windows[index], &self.config);
+        let toolbar_icon =
+            chrome_visible.then(|| self.toolbar_icon_id(&ctx, TOOLBAR_APP_ICON_SIZE));
         let window = &mut self.desktop.windows[index];
-        let chrome_visible = should_show_chrome(window, &self.config);
         let mut toolbar_action = None;
         let mut close_tab_index = None;
-        if chrome_visible {
+        if let Some(app_icon) = toolbar_icon {
             match chrome_bar(
                 ui,
                 window,
@@ -1431,6 +1435,7 @@ impl App {
                 &self.shortcut_hints,
                 self.chrome,
                 opacity,
+                app_icon,
             ) {
                 Some(ChromeIntent::Action(act)) => toolbar_action = Some(act),
                 Some(ChromeIntent::CloseTab(tab_idx)) => close_tab_index = Some(tab_idx),
@@ -3168,6 +3173,76 @@ fn draw_tab_item(
     });
 }
 
+const TOOLBAR_APP_ICON_SIZE: f32 = 22.0;
+
+impl App {
+    fn toolbar_icon_id(&mut self, ctx: &egui::Context, logical_size: f32) -> egui::TextureId {
+        let physical = (logical_size * ctx.pixels_per_point()).round().max(1.0) as u32;
+        let bucket = integration::icon_bucket_for_pixels(physical);
+        if let Some((loaded, handle)) = &self.toolbar_icon
+            && *loaded == bucket
+        {
+            return handle.id();
+        }
+        let data = integration::icon_for_pixels(bucket).unwrap_or_else(|_| (*self.icon).clone());
+        let image = egui::ColorImage::from_rgba_unmultiplied(
+            [data.width as usize, data.height as usize],
+            &data.rgba,
+        );
+        let handle = ctx.load_texture(
+            format!("Teatime-toolbar-{bucket}"),
+            image,
+            egui::TextureOptions::LINEAR,
+        );
+        let id = handle.id();
+        self.toolbar_icon = Some((bucket, handle));
+        id
+    }
+}
+
+fn toolbar_app_button(
+    ui: &mut Ui,
+    chrome: Chrome,
+    icon: egui::TextureId,
+    active: bool,
+    draggable: bool,
+    tip: &str,
+) -> egui::Response {
+    let sense = if draggable {
+        Sense::click_and_drag()
+    } else {
+        Sense::click()
+    };
+    let (rect, response) = ui.allocate_exact_size(vec2(30.0, ui.spacing().interact_size.y), sense);
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), tip));
+
+    if ui.is_rect_visible(rect) {
+        let painter = ui.painter();
+        painter.rect(
+            rect,
+            CornerRadius::same(RADIUS_SM),
+            if active {
+                chrome.accent_subtle
+            } else {
+                Color32::TRANSPARENT
+            },
+            ui.style().interact(&response).bg_stroke,
+            StrokeKind::Inside,
+        );
+
+        let size = TOOLBAR_APP_ICON_SIZE.min(rect.shrink(2.0).size().min_elem());
+        let icon_rect = Rect::from_center_size(rect.center(), vec2(size, size));
+        painter.image(
+            icon,
+            icon_rect,
+            Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+            Color32::WHITE,
+        );
+    }
+
+    response.on_hover_text(tip)
+}
+
 fn toolbar_icon_button(
     ui: &mut Ui,
     chrome: Chrome,
@@ -3225,6 +3300,7 @@ fn chrome_bar(
     hints: &BTreeMap<String, String>,
     chrome: Chrome,
     opacity: f32,
+    app_icon: egui::TextureId,
 ) -> Option<ChromeIntent> {
     let id = egui::Id::unique(("terminal-toolbar", window.id));
     let position = config.appearance.toolbar;
@@ -3261,18 +3337,20 @@ fn chrome_bar(
             if vertical {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 3.0;
-                    if !config.window.decorations {
-                        let resp = mark(ui, chrome, 20.0);
-                        if resp.drag_started() {
-                            ui.ctx().send_viewport_cmd(ViewportCommand::StartDrag);
-                        }
-                    }
                     let sb_tip = hint_for(hints, &Action::SidebarToggle)
                         .map(|h| format!("Toggle sidebar ({h})"))
                         .unwrap_or_else(|| "Toggle sidebar".to_owned());
-                    if toolbar_icon_button(ui, chrome, "◧", window.sidebar_visible, &sb_tip)
-                        .clicked()
-                    {
+                    let resp = toolbar_app_button(
+                        ui,
+                        chrome,
+                        app_icon,
+                        window.sidebar_visible,
+                        !config.window.decorations,
+                        &sb_tip,
+                    );
+                    if !config.window.decorations && resp.drag_started() {
+                        ui.ctx().send_viewport_cmd(ViewportCommand::StartDrag);
+                    } else if resp.clicked() {
                         intent = Some(ChromeIntent::Action(Action::SidebarToggle));
                     }
                     let new_tip = hint_for(hints, &Action::TabNew { host: None })
@@ -3330,18 +3408,20 @@ fn chrome_bar(
             } else {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 4.0;
-                    if !config.window.decorations {
-                        let resp = mark(ui, chrome, 20.0);
-                        if resp.drag_started() {
-                            ui.ctx().send_viewport_cmd(ViewportCommand::StartDrag);
-                        }
-                    }
                     let sb_tip = hint_for(hints, &Action::SidebarToggle)
                         .map(|h| format!("Toggle sidebar ({h})"))
                         .unwrap_or_else(|| "Toggle sidebar".to_owned());
-                    if toolbar_icon_button(ui, chrome, "◧", window.sidebar_visible, &sb_tip)
-                        .clicked()
-                    {
+                    let resp = toolbar_app_button(
+                        ui,
+                        chrome,
+                        app_icon,
+                        window.sidebar_visible,
+                        !config.window.decorations,
+                        &sb_tip,
+                    );
+                    if !config.window.decorations && resp.drag_started() {
+                        ui.ctx().send_viewport_cmd(ViewportCommand::StartDrag);
+                    } else if resp.clicked() {
                         intent = Some(ChromeIntent::Action(Action::SidebarToggle));
                     }
 
@@ -4702,5 +4782,52 @@ mod tests {
         assert!(out.close_root);
         assert_eq!(out.closed_windows, vec![child_id]);
         assert_eq!(desktop.windows.len(), 1);
+    }
+
+    #[test]
+    fn chrome_bar_uses_single_app_icon_button_regardless_of_decorations() {
+        let ctx = egui::Context::default();
+        let data = integration::icon_for_pixels(22).expect("22px icon should decode");
+        let image = egui::ColorImage::from_rgba_unmultiplied(
+            [data.width as usize, data.height as usize],
+            &data.rgba,
+        );
+        let handle = ctx.load_texture("test-app-icon", image, egui::TextureOptions::LINEAR);
+        let icon_id = handle.id();
+        let window = Window::new(0);
+        let terminals = BTreeMap::new();
+        let hints = BTreeMap::new();
+        let chrome = Chrome::new(true);
+
+        for toolbar in [Toolbar::Above, Toolbar::Left] {
+            for decorations in [true, false] {
+                let mut config = Config::default();
+                config.appearance.toolbar = toolbar;
+                config.window.decorations = decorations;
+
+                let mut output = ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 600.0))),
+                        ..Default::default()
+                    },
+                    |ui| {
+                        let _ = chrome_bar(
+                            ui, &window, &config, &terminals, &hints, chrome, 1.0, icon_id,
+                        );
+                    },
+                );
+                output.textures_delta.clear();
+
+                let icon_meshes = output
+                    .shapes
+                    .iter()
+                    .filter(|clipped| matches!(&clipped.shape, egui::Shape::Mesh(mesh) if mesh.texture_id == icon_id))
+                    .count();
+                assert_eq!(
+                    icon_meshes, 1,
+                    "expected exactly one app icon mesh for toolbar={toolbar:?} decorations={decorations}"
+                );
+            }
+        }
     }
 }
