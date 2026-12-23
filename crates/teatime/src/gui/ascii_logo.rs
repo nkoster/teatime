@@ -223,7 +223,7 @@ impl LogoPalette {
                 steam: [160, 228, 198],
                 pointer_tint: [226, 183, 121],
             },
-            "obsidian" => Self {
+            "teatime" | "obsidian" => Self {
                 is_light: false,
                 stage_bg,
                 body_low: [38, 46, 62],

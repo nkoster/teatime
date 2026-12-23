@@ -13,7 +13,7 @@
 
   const THEME_COLORS = {
     juniper: "#090e0d",
-    obsidian: "#0b0c10",
+    teatime: "#0b0c10",
     ember: "#120e0d",
     porcelain: "#f4f5ee",
   };
@@ -113,7 +113,7 @@
   const canvas = document.getElementById("teatime-ascii-canvas");
   let logoEngine = null;
   if (canvas && window.TeatimeAsciiLogo) {
-    logoEngine = new window.TeatimeAsciiLogo(canvas, { theme: "obsidian" });
+    logoEngine = new window.TeatimeAsciiLogo(canvas, { theme: "teatime" });
   }
 
   const toggleBtn = document.getElementById("ascii-toggle-btn");
@@ -130,7 +130,7 @@
     rippleBtn.addEventListener("click", () => logoEngine.triggerWave());
   }
 
-  // ---------- Theme Switcher (Juniper / Obsidian / Ember / Porcelain) ----------
+  // ---------- Theme Switcher (Juniper / Teatime / Ember / Porcelain) ----------
   const themeBtns = document.querySelectorAll("[data-set-theme]");
   const themeLabel = document.getElementById("ascii-theme-label");
   const themeColorMeta = document.querySelector('meta[name="theme-color"]');
@@ -157,8 +157,9 @@
   });
 
   try {
-    const savedTheme = localStorage.getItem("teatime-www-theme");
-    if (savedTheme && ["juniper", "obsidian", "ember", "porcelain"].includes(savedTheme)) {
+    const rawSaved = localStorage.getItem("teatime-www-theme");
+    const savedTheme = rawSaved === "obsidian" ? "teatime" : rawSaved;
+    if (savedTheme && ["juniper", "teatime", "ember", "porcelain"].includes(savedTheme)) {
       applyTheme(savedTheme);
     }
   } catch (_) {}

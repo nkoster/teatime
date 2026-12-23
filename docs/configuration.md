@@ -95,7 +95,7 @@ teatime.config {
     toolbar = "left",
     padding = 4,
     auto_hide_tab_bar = false,
-    dark_theme = "Obsidian",
+    dark_theme = "Teatime",
     light_theme = "Paper",
   },
   terminal = { font_family = "DejaVu Sans Mono", font_size = 16 },

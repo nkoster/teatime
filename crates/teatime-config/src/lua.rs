@@ -147,6 +147,7 @@ impl Layer {
                     merge(&mut value[key], patch)?;
                 }
                 let mut next: Config = serde_json::from_value(value)?;
+                crate::config::migrate_legacy_theme_names(&mut next);
                 next.binding_sources = std::mem::take(&mut config.binding_sources);
                 *config = next;
             }

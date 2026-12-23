@@ -783,7 +783,7 @@ impl Settings {
                     config.appearance.light_theme = "Paper".into();
                 }
                 if config.appearance.dark_theme == name {
-                    config.appearance.dark_theme = "Obsidian".into();
+                    config.appearance.dark_theme = "Teatime".into();
                 }
             }
         });

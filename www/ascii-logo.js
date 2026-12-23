@@ -6,7 +6,7 @@
  *   - Phosphor-green `>_` prompt with smooth CRT blink & afterglow decay
  *   - Rising procedural ASCII steam from the teapot spout & lid
  *   - Interactive cursor luminance field + click ripple shockwave
- *   - Full theme reactivity (Juniper, Obsidian, Ember, Porcelain)
+ *   - Full theme reactivity (Juniper, Teatime, Ember, Porcelain)
  */
 (function () {
   "use strict";
@@ -76,7 +76,7 @@
       steam: [160, 228, 198],
       pointerTint: [226, 183, 121],
     },
-    obsidian: {
+    teatime: {
       isLight: false,
       bodyLow: [38, 46, 62],
       bodyMid: [88, 124, 178],
@@ -237,7 +237,7 @@
       this.canvas = canvas;
       this.ctx = canvas.getContext("2d");
       this.geo = buildGeometry();
-      this.themeName = (options && options.theme) || "obsidian";
+      this.themeName = (options && options.theme) || "teatime";
       this.paused = false;
       this.inView = true;
       this.reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
@@ -428,7 +428,7 @@
 
     renderFrame(t) {
       const ctx = this.ctx;
-      const theme = THEMES[this.themeName] || THEMES.obsidian;
+      const theme = THEMES[this.themeName] || THEMES.teatime;
       const { kind, edgeDist, promptDist, cursorDist, domeShade } = this.geo;
       const w = this.canvas.width / Math.min(window.devicePixelRatio || 1, 2);
       const h = this.canvas.height / Math.min(window.devicePixelRatio || 1, 2);
