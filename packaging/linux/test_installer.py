@@ -17,6 +17,20 @@ BASE = "https://github.com/nkoster/teatime/releases"
 PROGRAMS = ("teatime", "teatimed")
 DESKTOP = Path("applications/io.teatime.Terminal.desktop")
 ICON = Path("icons/hicolor/128x128/apps/io.teatime.Terminal.png")
+EXTRA_ICONS = tuple(
+    Path(f"icons/hicolor/{rel}")
+    for rel in (
+        "16x16/apps/io.teatime.Terminal.png",
+        "22x22/apps/io.teatime.Terminal.png",
+        "24x24/apps/io.teatime.Terminal.png",
+        "32x32/apps/io.teatime.Terminal.png",
+        "48x48/apps/io.teatime.Terminal.png",
+        "64x64/apps/io.teatime.Terminal.png",
+        "256x256/apps/io.teatime.Terminal.png",
+        "512x512/apps/io.teatime.Terminal.png",
+        "scalable/apps/io.teatime.Terminal.svg",
+    )
+)
 
 
 def executable(path, script):
@@ -64,6 +78,10 @@ if [ "${FAULT:-}" = icon ] && [ "$dest" = "$HOME/.local/share/icons/hicolor/128x
     touch "$HOME/reached"
     exit 1
 fi
+if [ "${FAULT:-}" = extra_icon ] && [ "$dest" = "$HOME/.local/share/icons/hicolor/scalable/apps/io.teatime.Terminal.svg" ]; then
+    touch "$HOME/reached"
+    exit 1
+fi
 if [ "$dest" = "$TEATIME_PREFIX/bin/teatimed" ] && [ -n "${FAULT:-}" ]; then
     touch "$HOME/reached"
     case "$FAULT" in
@@ -75,12 +93,13 @@ if [ "${FAULT:-}" = restore ] && [ -f "$HOME/reached" ]; then exit 1; fi
 exec /bin/mv "$@"
 """)
 
-    def package(self, version="1.2.3", daemon="1.2.3", client="1.2.3", protocol=1):
+    def package(self, version="1.2.3", daemon="1.2.3", client="1.2.3", protocol=1, extra_icons=True):
         root = self.home / f"teatime-{version}-linux-{ARCH}"
         (root / "bin").mkdir(parents=True)
-        for path in (DESKTOP, ICON):
+        assets = (DESKTOP, ICON, *EXTRA_ICONS) if extra_icons else (DESKTOP, ICON)
+        for path in assets:
             target = root / "share" / path
-            target.parent.mkdir(parents=True)
+            target.parent.mkdir(parents=True, exist_ok=True)
             target.write_text("new")
         for name, value, wire in (("teatime", client, 1), ("teatimed", daemon, protocol)):
             if value is not None:
@@ -203,6 +222,25 @@ exec /bin/mv "$@"
         self.assertEqual(launcher.read_text(), "old")
         self.assertFalse((self.home / ".local/share" / ICON).exists())
 
+    def test_failed_extra_icon_install_rolls_back(self):
+        self.package()
+        small = self.home / ".local/share" / EXTRA_ICONS[0]
+        small.parent.mkdir(parents=True)
+        small.write_text("old-small")
+        self.install(FAULT="extra_icon")
+        self.assertTrue((self.home / "reached").exists())
+        self.unchanged()
+        self.assertEqual(small.read_text(), "old-small")
+        self.assertFalse((self.home / ".local/share" / ICON).exists())
+        self.assertFalse((self.home / ".local/share" / EXTRA_ICONS[-1]).exists())
+
+    def test_legacy_package_without_extra_icons(self):
+        self.package(extra_icons=False)
+        self.install(success=True)
+        self.assert_installed("1.2.3")
+        self.assertTrue((self.home / ".local/share" / ICON).is_file())
+        self.assertFalse((self.home / ".local/share" / EXTRA_ICONS[0]).exists())
+
     def assert_installed(self, version):
         for name in PROGRAMS:
             output = subprocess.check_output([self.bin / name, "--version"], text=True)
@@ -247,7 +285,7 @@ exec /bin/mv "$@"
         for name in PROGRAMS:
             output = subprocess.check_output([self.bin / name, "--version"], text=True)
             self.assertTrue(output.startswith(f"{name} {version} protocol "))
-        for path in (DESKTOP, ICON):
+        for path in (DESKTOP, ICON, *EXTRA_ICONS):
             self.assertGreater((self.home / ".local/share" / path).stat().st_size, 0)
 
 

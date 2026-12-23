@@ -183,6 +183,8 @@ pub fn run(
         events,
         inbox,
         browser: integration::Browser::default(),
+        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+        window_icons: integration::WindowIcons::default(),
         terminals: BTreeMap::new(),
         focused: BTreeMap::new(),
         launch_focus: BTreeMap::new(),
@@ -589,6 +591,8 @@ struct App {
     events: mpsc::Sender<ResultEvent>,
     inbox: mpsc::Receiver<ResultEvent>,
     browser: integration::Browser,
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    window_icons: integration::WindowIcons,
     terminals: BTreeMap<Session, Terminal>,
     focused: BTreeMap<u64, Session>,
     launch_focus: BTreeMap<u64, Instant>,
@@ -644,10 +648,27 @@ enum ChildView {
 impl eframe::App for DesktopApp {
     fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         let mut app = lock_app(&self.0);
+        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+        let expected_windows = if app.settings_only {
+            1
+        } else {
+            app.desktop.windows.len()
+                + usize::from(
+                    app.settings_view
+                        .as_ref()
+                        .is_some_and(|view| !view.in_terminal),
+                )
+        };
         let App {
-            browser, runtime, ..
+            browser,
+            #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+            window_icons,
+            runtime,
+            ..
         } = &mut *app;
         browser.update(ctx, frame, runtime.handle());
+        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+        window_icons.sync(ctx, runtime.handle(), expected_windows);
         app.focus_launched_windows(ctx, frame);
         if ctx.input(|input| input.viewport().visible() == Some(false))
             && !app.control_rx.is_empty()

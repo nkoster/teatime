@@ -139,6 +139,7 @@ BIN_DIR="${PREFIX}/bin"
 DATA_DIR="${XDG_DATA_HOME:-$HOME/.local/share}"
 DESKTOP="$DATA_DIR/applications/io.teatime.Terminal.desktop"
 ICON="$DATA_DIR/icons/hicolor/128x128/apps/io.teatime.Terminal.png"
+EXTRA_ICON_RELS="16x16/apps/io.teatime.Terminal.png 22x22/apps/io.teatime.Terminal.png 24x24/apps/io.teatime.Terminal.png 32x32/apps/io.teatime.Terminal.png 48x48/apps/io.teatime.Terminal.png 64x64/apps/io.teatime.Terminal.png 256x256/apps/io.teatime.Terminal.png 512x512/apps/io.teatime.Terminal.png scalable/apps/io.teatime.Terminal.svg"
 
 printf '\n  \033[1mTeatime installer\033[0m  (linux/%s)\n\n' "$ARCH"
 log "Source:  $URL"
@@ -201,6 +202,16 @@ cleanup() {
     status=$?
     trap - EXIT
     trap '' INT HUP TERM PIPE
+    if [ -n "${TMP_DIR:-}" ]; then
+        idx=0
+        for rel in $EXTRA_ICON_RELS; do
+            idx=$((idx + 1))
+            if [ -f "$TMP_DIR/extra-stage.$idx" ]; then
+                IFS= read -r stage_dir < "$TMP_DIR/extra-stage.$idx" || stage_dir=
+                finish_file "$stage_dir" "$DATA_DIR/icons/hicolor/$rel" || status=1
+            fi
+        done
+    fi
     finish_file "$ICON_STAGE" "$ICON" || status=1
     finish_file "$DESKTOP_STAGE" "$DESKTOP" || status=1
     finish_file "$DAEMON_STAGE" "$BIN_DIR/teatimed" || status=1
@@ -273,6 +284,17 @@ if [ "$INSTALL_DESKTOP" -eq 1 ]; then
     ICON_STAGE=$(mktemp -d "${ICON%/*}/.teatime.XXXXXXXX")
     prepare "$PKG_ROOT/share/applications/${DESKTOP##*/}" "$DESKTOP" "$DESKTOP_STAGE" 644
     prepare "$PKG_ROOT/share/icons/hicolor/128x128/apps/${ICON##*/}" "$ICON" "$ICON_STAGE" 644
+    idx=0
+    for rel in $EXTRA_ICON_RELS; do
+        idx=$((idx + 1))
+        src="$PKG_ROOT/share/icons/hicolor/$rel"
+        [ -f "$src" ] || continue
+        dest="$DATA_DIR/icons/hicolor/$rel"
+        mkdir -p -- "${dest%/*}"
+        stage_dir=$(mktemp -d "${dest%/*}/.teatime.XXXXXXXX")
+        printf '%s\n' "$stage_dir" > "$TMP_DIR/extra-stage.$idx"
+        prepare "$src" "$dest" "$stage_dir" 644
+    done
 fi
 
 # Parse the whole replacement sequence before starting it when piped to sh.
@@ -283,6 +305,13 @@ fi
     if [ "$INSTALL_DESKTOP" -eq 1 ]; then
         mv -fT -- "$DESKTOP_STAGE/new" "$DESKTOP"
         mv -fT -- "$ICON_STAGE/new" "$ICON"
+        idx=0
+        for rel in $EXTRA_ICON_RELS; do
+            idx=$((idx + 1))
+            [ -f "$TMP_DIR/extra-stage.$idx" ] || continue
+            IFS= read -r stage_dir < "$TMP_DIR/extra-stage.$idx"
+            mv -fT -- "$stage_dir/new" "$DATA_DIR/icons/hicolor/$rel"
+        done
     fi
     COMMITTING=0
 }

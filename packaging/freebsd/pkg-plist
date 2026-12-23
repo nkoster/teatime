@@ -1,4 +1,13 @@
 bin/teatime
 bin/teatimed
 share/applications/io.teatime.Terminal.desktop
+share/icons/hicolor/16x16/apps/io.teatime.Terminal.png
+share/icons/hicolor/22x22/apps/io.teatime.Terminal.png
+share/icons/hicolor/24x24/apps/io.teatime.Terminal.png
+share/icons/hicolor/32x32/apps/io.teatime.Terminal.png
+share/icons/hicolor/48x48/apps/io.teatime.Terminal.png
+share/icons/hicolor/64x64/apps/io.teatime.Terminal.png
 share/icons/hicolor/128x128/apps/io.teatime.Terminal.png
+share/icons/hicolor/256x256/apps/io.teatime.Terminal.png
+share/icons/hicolor/512x512/apps/io.teatime.Terminal.png
+share/icons/hicolor/scalable/apps/io.teatime.Terminal.svg

@@ -23,10 +23,18 @@ desktop="$repo/packaging/linux"
 stage_unix() {
     prefix=$1
     install -d "$prefix/bin" "$prefix/share/applications" \
-        "$prefix/share/icons/hicolor/128x128/apps" "$prefix/share/doc/teatime"
+        "$prefix/share/icons/hicolor/128x128/apps" \
+        "$prefix/share/icons/hicolor/scalable/apps" \
+        "$prefix/share/doc/teatime"
     install -m 755 "$binaries/teatime" "$binaries/teatimed" "$prefix/bin"
     install -m 644 "$desktop/io.teatime.Terminal.desktop" "$prefix/share/applications"
     install -m 644 "$desktop/io.teatime.Terminal.png" "$prefix/share/icons/hicolor/128x128/apps"
+    install -m 644 "$desktop/io.teatime.Terminal.svg" "$prefix/share/icons/hicolor/scalable/apps"
+    for size in 16 22 24 32 48 64 256 512; do
+        install -d "$prefix/share/icons/hicolor/${size}x${size}/apps"
+        install -m 644 "$desktop/icons/${size}x${size}/io.teatime.Terminal.png" \
+            "$prefix/share/icons/hicolor/${size}x${size}/apps"
+    done
     install -m 644 "$repo/LICENSE" "$prefix/share/doc/teatime/copyright"
 }
 
@@ -82,13 +90,17 @@ CONTROL
         install -m 755 "$binaries/teatime" "$binaries/teatimed" "$app/Contents/MacOS"
         install -m 644 "$repo/LICENSE" "$app/Contents/Resources/LICENSE"
         sed "s/@VERSION@/$version/g" "$repo/packaging/macos/Info.plist" > "$app/Contents/Info.plist"
-        for size in 16 32 128 256 512; do
-            sips -z "$size" "$size" "$desktop/io.teatime.Terminal.png" \
-                --out "$stage/Teatime.iconset/icon_${size}x${size}.png" >/dev/null
-            retina=$((size * 2))
-            sips -z "$retina" "$retina" "$desktop/io.teatime.Terminal.png" \
-                --out "$stage/Teatime.iconset/icon_${size}x${size}@2x.png" >/dev/null
-        done
+        install -m 644 "$desktop/icons/16x16/io.teatime.Terminal.png" "$stage/Teatime.iconset/icon_16x16.png"
+        install -m 644 "$desktop/icons/32x32/io.teatime.Terminal.png" "$stage/Teatime.iconset/icon_16x16@2x.png"
+        install -m 644 "$desktop/icons/32x32/io.teatime.Terminal.png" "$stage/Teatime.iconset/icon_32x32.png"
+        install -m 644 "$desktop/icons/64x64/io.teatime.Terminal.png" "$stage/Teatime.iconset/icon_32x32@2x.png"
+        install -m 644 "$desktop/io.teatime.Terminal.png" "$stage/Teatime.iconset/icon_128x128.png"
+        install -m 644 "$desktop/icons/256x256/io.teatime.Terminal.png" "$stage/Teatime.iconset/icon_128x128@2x.png"
+        install -m 644 "$desktop/icons/256x256/io.teatime.Terminal.png" "$stage/Teatime.iconset/icon_256x256.png"
+        install -m 644 "$desktop/icons/512x512/io.teatime.Terminal.png" "$stage/Teatime.iconset/icon_256x256@2x.png"
+        install -m 644 "$desktop/icons/512x512/io.teatime.Terminal.png" "$stage/Teatime.iconset/icon_512x512.png"
+        sips -z 1024 1024 "$desktop/icons/512x512/io.teatime.Terminal.png" \
+            --out "$stage/Teatime.iconset/icon_512x512@2x.png" >/dev/null
         iconutil -c icns -o "$app/Contents/Resources/Teatime.icns" "$stage/Teatime.iconset"
         plutil -lint "$app/Contents/Info.plist"
         codesign --force --sign - "$app/Contents/MacOS/teatimed"
