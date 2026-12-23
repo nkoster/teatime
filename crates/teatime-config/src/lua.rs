@@ -72,9 +72,12 @@ impl Layer {
                         .unwrap_or(1);
                     let value = to_json(Value::Table(table), &mut remaining.borrow_mut(), 0)?;
                     let declaration = match name {
-                        "config" => Declaration::Config(
-                            serde_json::from_value(value).map_err(mlua::Error::external)?,
-                        ),
+                        "config" => {
+                            let mut patch =
+                                serde_json::from_value(value).map_err(mlua::Error::external)?;
+                            crate::config::remove_legacy_icon(&mut patch);
+                            Declaration::Config(patch)
+                        }
                         "bind" => Declaration::Bind(decode_binding(value)?),
                         "theme" => Declaration::Theme(
                             serde_json::from_value(value).map_err(mlua::Error::external)?,

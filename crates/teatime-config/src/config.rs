@@ -33,11 +33,6 @@ options!(Scheme {
     Dark
 });
 options!(Interface { Classic, Glass });
-options!(Icon {
-    Classic,
-    Midnight,
-    Porcelain
-});
 options!(Toolbar {
     Above,
     Below,
@@ -82,7 +77,6 @@ pub struct Appearance {
     pub opacity: f32,
     pub padding: u16,
     pub auto_hide_tab_bar: bool,
-    pub icon: Icon,
 }
 
 impl Default for Appearance {
@@ -97,7 +91,6 @@ impl Default for Appearance {
             opacity: 0.88,
             padding: 4,
             auto_hide_tab_bar: false,
-            icon: Icon::Classic,
         }
     }
 }
@@ -214,6 +207,16 @@ impl Default for Config {
     }
 }
 
+// Both JSON preferences and Lua overrides could specify a window icon in v3.
+pub(crate) fn remove_legacy_icon(settings: &mut serde_json::Map<String, Value>) {
+    if let Some(appearance) = settings
+        .get_mut("appearance")
+        .and_then(Value::as_object_mut)
+    {
+        appearance.remove("icon");
+    }
+}
+
 impl Config {
     pub fn load(paths: &Paths) -> io::Result<Self> {
         let base = Self::load_json(paths)?;
@@ -264,6 +267,7 @@ impl Config {
         }
         // Earlier clients saved this flag in the same schema version.
         object.remove("onboarding_complete");
+        remove_legacy_icon(object);
         object.insert("version".into(), VERSION.into());
         let config: Self = serde_json::from_value(value)?;
         config.validate()?;
@@ -659,6 +663,32 @@ mod tests {
             let saved = storage::read::<Value>(&path).unwrap().unwrap();
             assert!(saved.get("onboarding_complete").is_none());
         }
+    }
+
+    #[test]
+    fn legacy_icons_are_ignored_in_json_and_lua_and_omitted_on_save() {
+        let temp = Temp::new();
+        let paths = temp.paths();
+        let path = paths.config_file();
+        storage::write(
+            &path,
+            &serde_json::json!({"version": 3, "appearance": {"icon": "midnight", "padding": 8}}),
+        )
+        .unwrap();
+        storage::write_bytes(
+            &paths.lua_file(),
+            br#"teatime.config { appearance = { icon = "porcelain", scheme = "light" } }"#,
+        )
+        .unwrap();
+        let effective = Config::load(&paths).unwrap();
+        assert_eq!(effective.appearance.padding, 8);
+        assert_eq!(effective.appearance.scheme, Scheme::Light);
+
+        let base = Config::load_json(&paths).unwrap();
+        base.save(&paths, &base).unwrap();
+        let saved = storage::read::<Value>(&path).unwrap().unwrap();
+        assert!(saved["appearance"].get("icon").is_none());
+        assert_eq!(Config::load(&paths).unwrap(), effective);
     }
 
     #[test]

@@ -8,7 +8,8 @@ JSON. `teatime config show` shows the effective configuration.
 
 The first launch opens a terminal with the built-in defaults. Existing
 configuration files remain compatible. Teatime ignores the former
-`onboarding_complete` field and drops it on the next settings save.
+`onboarding_complete` and `appearance.icon` fields and drops them on the
+next JSON save. It also ignores `appearance.icon` in `init.lua`.
 
 The interface defaults to the dark color scheme. Use **Settings → General →
 Color scheme** to choose Light or Automatic. The terminal uses its own
@@ -96,7 +97,6 @@ teatime.config {
     auto_hide_tab_bar = false,
     dark_theme = "Obsidian",
     light_theme = "Paper",
-    icon = "midnight",
   },
   terminal = { font_family = "DejaVu Sans Mono", font_size = 16 },
   keybindings = { prefix = "Ctrl+A" },
@@ -204,11 +204,12 @@ directives are reported as skipped.
 Teatime maps imported mouse preferences to graphical terminal mouse reporting.
 Font families resolve against the installed fonts visible to the graphical
 client. Teatime uses its bundled monospace font if the requested face is absent
-or unusable. Window icon support depends on the compositor.
+or unusable.
 
-Choose an application icon in **Settings → General**. **Settings → Advanced**
-can add a CLI symlink in `~/.local/bin` and install a Linux launcher under
-`$XDG_DATA_HOME`. Existing files at those destinations are preserved.
+Teatime uses the Classic icon for its windows and desktop launcher.
+**Settings → Advanced** can add a CLI symlink in `~/.local/bin` and install
+a Linux launcher under `$XDG_DATA_HOME`. Existing files at those destinations
+are preserved.
 
 Source formats are documented in the [tmux manual](https://www.man7.org/linux/man-pages/man1/tmux.1.html),
 [Ghostty configuration reference](https://ghostty.org/docs/config/reference),

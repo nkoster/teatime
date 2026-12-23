@@ -6,7 +6,6 @@ use std::{
 };
 
 use eframe::egui;
-use teatime_config::config::Icon;
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
 use teatime_unix::paths::absolute_env;
 use teatime_unix::paths::user_home;
@@ -15,7 +14,7 @@ use tokio::{process::Command, runtime::Handle};
 #[cfg(target_os = "linux")]
 mod x11_activation;
 
-const ORIGINAL: &[u8] = include_bytes!("../../../../packaging/linux/io.teatime.Terminal.png");
+const CLASSIC_ICON: &[u8] = include_bytes!("../../../../packaging/linux/io.teatime.Terminal.png");
 const ACTIVATION_TIMEOUT: Duration = Duration::from_millis(250);
 
 #[derive(Default)]
@@ -113,19 +112,10 @@ fn browser_command(uri: &str, token: Option<&str>) -> Command {
     command
 }
 
-pub fn icon(variant: Icon) -> io::Result<Arc<egui::IconData>> {
-    let mut icon = eframe::icon_data::from_png_bytes(ORIGINAL).map_err(io::Error::other)?;
-    for [red, green, blue, _] in icon.rgba.as_chunks_mut::<4>().0 {
-        match variant {
-            Icon::Classic => break,
-            Icon::Midnight => std::mem::swap(green, blue),
-            Icon::Porcelain => {
-                let shade = 255 - *green;
-                [*red, *green, *blue] = [shade, shade.saturating_sub(12), shade.saturating_sub(23)];
-            }
-        }
-    }
-    Ok(Arc::new(icon))
+pub fn icon() -> io::Result<Arc<egui::IconData>> {
+    eframe::icon_data::from_png_bytes(CLASSIC_ICON)
+        .map(Arc::new)
+        .map_err(io::Error::other)
 }
 
 pub fn is_wayland() -> bool {
@@ -183,8 +173,7 @@ pub fn install_cli() -> io::Result<String> {
 }
 
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
-pub fn install_desktop(variant: Icon) -> io::Result<String> {
-    use image::{ExtendedColorType, ImageEncoder};
+pub fn install_desktop() -> io::Result<String> {
     use std::{io::Write, path::Path};
 
     fn install(path: &Path, contents: &[u8]) -> io::Result<()> {
@@ -232,32 +221,11 @@ pub fn install_desktop(variant: Icon) -> io::Result<String> {
             _ => escaped.push(ch),
         }
     }
-    let icon_name = match variant {
-        Icon::Classic => "io.teatime.Terminal",
-        Icon::Midnight => "io.teatime.Terminal-midnight",
-        Icon::Porcelain => "io.teatime.Terminal-porcelain",
-    };
-    let bytes = if variant == Icon::Classic {
-        ORIGINAL.to_vec()
-    } else {
-        let icon = icon(variant)?;
-        let mut bytes = Vec::new();
-        image::codecs::png::PngEncoder::new(&mut bytes)
-            .write_image(
-                &icon.rgba,
-                icon.width,
-                icon.height,
-                ExtendedColorType::Rgba8,
-            )
-            .map_err(io::Error::other)?;
-        bytes
-    };
     let entry = include_str!("../../../../packaging/linux/io.teatime.Terminal.desktop")
-        .replace("Exec=teatime gui", &format!("Exec=\"{escaped}\" gui"))
-        .replace("Icon=io.teatime.Terminal", &format!("Icon={icon_name}"));
+        .replace("Exec=teatime gui", &format!("Exec=\"{escaped}\" gui"));
     install(
-        &data.join(format!("icons/hicolor/128x128/apps/{icon_name}.png")),
-        &bytes,
+        &data.join("icons/hicolor/128x128/apps/io.teatime.Terminal.png"),
+        CLASSIC_ICON,
     )?;
     install(&launcher, entry.as_bytes())?;
     Ok(format!(
@@ -287,15 +255,11 @@ mod tests {
     }
 
     #[test]
-    fn window_icons_decode_with_expected_dimensions_and_colors() {
-        for variant in [Icon::Classic, Icon::Midnight, Icon::Porcelain] {
-            let decoded = icon(variant).expect("embedded icon should decode");
-            assert_eq!((decoded.width, decoded.height), (128, 128));
-            assert_eq!(decoded.rgba.len(), 128 * 128 * 4);
-            assert_eq!(decoded.rgba[3], 0, "corners should remain transparent");
-        }
-
-        let classic = icon(Icon::Classic).expect("classic icon should decode");
+    fn window_icon_uses_classic_colors_and_transparent_corners() {
+        let classic = icon().expect("embedded icon should decode");
+        assert_eq!((classic.width, classic.height), (128, 128));
+        assert_eq!(classic.rgba.len(), 128 * 128 * 4);
+        assert_eq!(classic.rgba[3], 0, "corners should remain transparent");
         let bg = (15 * 128 + 64) * 4;
         assert_eq!(&classic.rgba[bg..bg + 4], &[147, 51, 234, 255]);
     }

@@ -286,7 +286,7 @@ daemon has no Lua dependency. A restricted Lua 5.4 VM provides
 - Verify that first launch opens a terminal with built-in defaults. The
   [v0.1.3 change](CHANGELOG.md#013---2026-12-17) retired the setup wizard.
   The import command can discover existing
-  source files. General settings offer icon selection. Advanced settings
+  source files. Windows and the launcher use the Classic icon. Advanced settings
   offer the CLI symlink and Linux launcher and preserve existing files.
 
 ### P5 Remote sessions

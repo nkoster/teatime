@@ -35,7 +35,7 @@ use teatime_config::lua::Layer;
 use crate::{
     action::{Action, SplitDirection},
     client::{Client, Target},
-    config::{Config, Icon, Interface, Toolbar},
+    config::{Config, Interface, Toolbar},
     control::{ClientMeta, ControlCommand, ControlServer, clients_dir},
     keybind::{
         BindingSource, DispatchResult, KeyCode, KeyDispatcher, KeyStroke, ModMask, encode_key_spec,
@@ -136,7 +136,7 @@ pub fn run(
     } else {
         (APP_TITLE, shell_title.as_str())
     };
-    let icon = integration::icon(config.appearance.icon)?;
+    let icon = integration::icon()?;
     let mut viewport = viewport(title, &geometry, &config, transparency, icon.clone());
     if settings_only {
         viewport = viewport
@@ -206,7 +206,6 @@ pub fn run(
         initialized: false,
         restoring_layout: false,
         icon,
-        selected_icon: None,
         popup: None,
         job: 0,
         notice: None,
@@ -611,7 +610,6 @@ struct App {
     initialized: bool,
     restoring_layout: bool,
     icon: Arc<egui::IconData>,
-    selected_icon: Option<Icon>,
     popup: Option<Popup>,
     job: u64,
     notice: Option<(String, Instant)>,
@@ -729,7 +727,6 @@ impl App {
         self.refresh_preferences(&ctx);
         self.apply_style(&ctx);
         self.apply_font(&ctx);
-        self.apply_icon(&ctx);
         if self.last_decorations != Some(self.config.window.decorations) {
             self.last_decorations = Some(self.config.window.decorations);
             ctx.send_viewport_cmd(ViewportCommand::Decorations(self.config.window.decorations));
@@ -1022,23 +1019,6 @@ impl App {
             None => None,
         };
         ctx.set_fonts(fonts::definitions(custom));
-    }
-
-    fn apply_icon(&mut self, ctx: &egui::Context) {
-        let variant = self.config.appearance.icon;
-        if self.selected_icon != Some(variant)
-            && let Ok(icon) = integration::icon(variant)
-        {
-            self.selected_icon = Some(variant);
-            self.icon = icon;
-            for window in self.desktop.windows.iter().skip(1) {
-                ctx.send_viewport_cmd_to(
-                    window_viewport(window.id),
-                    ViewportCommand::Icon(Some(self.icon.clone())),
-                );
-            }
-            ctx.send_viewport_cmd(ViewportCommand::Icon(Some(self.icon.clone())));
-        }
     }
 
     fn preview_preferences(&mut self, ctx: &egui::Context) {

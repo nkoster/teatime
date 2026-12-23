@@ -18,7 +18,7 @@ use super::{
 };
 use crate::{
     action::{Action, Direction, SplitDirection, TabMoveDirection},
-    config::{Config, Cursor, CursorColor, Icon, Interface, Remote, Rgb, Scheme, Theme, Toolbar},
+    config::{Config, Cursor, CursorColor, Interface, Remote, Rgb, Scheme, Theme, Toolbar},
     keybind::{ActiveBinding, BindingEntry},
     storage::Paths,
 };
@@ -90,7 +90,7 @@ impl Page {
 
     fn subtitle(self) -> &'static str {
         match self {
-            Self::General => "Color scheme, surface style, and application icon.",
+            Self::General => "Color scheme and surface style.",
             Self::Themes => "Terminal color palettes, live preview, and custom theme files.",
             Self::Typography => "Monospace font rendering, spacing, and cursor appearance.",
             Self::Layout => "Chrome placement, viewport padding, and window behavior.",
@@ -278,10 +278,6 @@ impl Settings {
                                 chrome.card_frame().show(ui, |ui| {
                                     appearance(ui, config, chrome);
                                 });
-                                ui.add_space(12.0);
-                                chrome.card_frame().show(ui, |ui| {
-                                    icon_picker(ui, config, chrome);
-                                });
                             }
                             Page::Themes => self.themes(ui, config, chrome),
                             Page::Typography => self.typography(
@@ -297,7 +293,7 @@ impl Settings {
                             Page::Server => self.server_page(ui, config, chrome),
                             Page::Advanced => {
                                 outcome.reload |=
-                                    self.advanced_page(ui, config, chrome, paths, desktop_file);
+                                    self.advanced_page(ui, chrome, paths, desktop_file);
                             }
                             Page::About => {
                                 outcome.open_url = self.about_page(ui, effective, chrome);
@@ -1069,7 +1065,6 @@ impl Settings {
     fn advanced_page(
         &mut self,
         ui: &mut Ui,
-        config: &Config,
         chrome: Chrome,
         paths: &Paths,
         desktop_file: &Path,
@@ -1132,13 +1127,11 @@ impl Settings {
                     )
                     .clicked()
                 {
-                    match integration::install_desktop(config.appearance.icon) {
+                    match integration::install_desktop() {
                         Ok(msg) => self.feedback = Some((msg, false)),
                         Err(err) => self.feedback = Some((err.to_string(), true)),
                     }
                 }
-                #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
-                let _ = config;
                 if ui
                     .add(
                         secondary_button(chrome, "Add CLI to ~/.local/bin")
@@ -1585,20 +1578,6 @@ fn active_bindings(ui: &mut Ui, chrome: Chrome, bindings: &[ActiveBinding]) {
             ui.horizontal_wrapped(|ui| show_binding(ui, binding, false));
         }
     }
-}
-
-fn icon_picker(ui: &mut Ui, config: &mut Config, chrome: Chrome) {
-    section_heading(ui, chrome, "Application icon");
-    segmented_choices(
-        ui,
-        chrome,
-        &mut config.appearance.icon,
-        &[
-            (Icon::Classic, "Classic"),
-            (Icon::Midnight, "Midnight"),
-            (Icon::Porcelain, "Porcelain"),
-        ],
-    );
 }
 
 fn appearance(ui: &mut Ui, config: &mut Config, chrome: Chrome) {
@@ -2121,7 +2100,7 @@ mod tests {
         let chrome = Chrome::new(true);
         for width in [WINDOW_SIZE[0], MIN_WINDOW_SIZE[0], 430.0] {
             for (page, labels) in [
-                (Page::General, &["Automatic", "Classic", "Midnight"][..]),
+                (Page::General, &["Automatic", "Classic", "Glass"][..]),
                 (
                     Page::Themes,
                     &[

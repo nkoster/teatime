@@ -17,8 +17,10 @@ graphics.
 Defaults, JSON and then Lua determine the effective configuration. The GUI keeps
 a JSON draft and applies accepted Lua declarations to it for live presentation.
 JSON edits use the existing optimistic check under a file lock with atomic
-replacement. Schema v3 adds the icon, font family and mouse reporting options.
-Old configuration schemas load with defaults for the new fields. Standalone
+replacement. Schema v3 introduced icon, font family and mouse reporting
+options. Windows and desktop launchers now share the Classic icon. Both JSON
+and Lua loaders discard the retired `appearance.icon` key before validation
+so existing configurations still load without a schema change. Standalone
 theme files retain their version.
 
 Each evaluation uses a fresh `mlua` VM with vendored Lua 5.4. The text chunk runs
