@@ -7,11 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.10] - 2026-12-24
+
+### Changed
+
+- **Active tab styling.** Active tabs are styled as neutral elevated pills
+  instead of using an accent bar, keeping the accent color reserved for
+  the focused split pane border.
+- **Toolbar sidebar button.** Replaced the toolbar application icon with a
+  vector sidebar toggle that fills its left panel when the sidebar is open.
+
 ### Fixed
 
-- Double-clicking either part of a word split by automatic line wrapping
-  selects and copies the whole word across visible rows. Scrollback supports
-  this when the daemon also provides wrap information.
+- **Double-click selection across soft wraps.** Double-clicking either part
+  of a word split by automatic line wrapping selects and copies the whole
+  word across visible rows. Scrollback supports this when both peers
+  negotiate `SCROLLBACK_WRAPS` and the wrap width is unchanged.
 
 ## [0.1.9] - 2026-12-23
 
@@ -288,7 +299,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   multi-client attach with backpressure, and Linux release packaging (tarballs
   and `.deb`).
 
-[Unreleased]: https://github.com/nkoster/teatime/compare/v0.1.9...HEAD
+[Unreleased]: https://github.com/nkoster/teatime/compare/v0.1.10...HEAD
+[0.1.10]: https://github.com/nkoster/teatime/compare/v0.1.9...v0.1.10
 [0.1.9]: https://github.com/nkoster/teatime/compare/v0.1.8...v0.1.9
 [0.1.8]: https://github.com/nkoster/teatime/compare/v0.1.7...v0.1.8
 [0.1.7]: https://github.com/nkoster/teatime/compare/v0.1.6...v0.1.7

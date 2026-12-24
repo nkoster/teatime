@@ -1,6 +1,6 @@
 # Teatime roadmap
 
-**Pre-release · v0.1.9 · Roadmap updated 2026-12-23**
+**Pre-release · v0.1.10 · Roadmap updated 2026-12-24**
 
 The next milestone is to validate one Linux release candidate on **x86_64
 and aarch64**. The desktop, headless CLI and daemon are available for
