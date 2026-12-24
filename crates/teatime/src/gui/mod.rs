@@ -208,7 +208,6 @@ pub fn run(
         initialized: false,
         restoring_layout: false,
         icon,
-        toolbar_icon: None,
         popup: None,
         job: 0,
         notice: None,
@@ -615,7 +614,6 @@ struct App {
     initialized: bool,
     restoring_layout: bool,
     icon: Arc<egui::IconData>,
-    toolbar_icon: Option<(u32, egui::TextureHandle)>,
     popup: Option<Popup>,
     job: u64,
     notice: Option<(String, Instant)>,
@@ -1421,12 +1419,10 @@ impl App {
         let pending_prefix = self.dispatcher.pending_prefix(Instant::now());
 
         let chrome_visible = should_show_chrome(&self.desktop.windows[index], &self.config);
-        let toolbar_icon =
-            chrome_visible.then(|| self.toolbar_icon_id(&ctx, TOOLBAR_APP_ICON_SIZE));
         let window = &mut self.desktop.windows[index];
         let mut toolbar_action = None;
         let mut close_tab_index = None;
-        if let Some(app_icon) = toolbar_icon {
+        if chrome_visible {
             match chrome_bar(
                 ui,
                 window,
@@ -1435,7 +1431,6 @@ impl App {
                 &self.shortcut_hints,
                 self.chrome,
                 opacity,
-                app_icon,
             ) {
                 Some(ChromeIntent::Action(act)) => toolbar_action = Some(act),
                 Some(ChromeIntent::CloseTab(tab_idx)) => close_tab_index = Some(tab_idx),
@@ -3147,41 +3142,12 @@ fn draw_tab_item(
     });
 }
 
-const TOOLBAR_APP_ICON_SIZE: f32 = 22.0;
+const SIDEBAR_ICON_SIZE: egui::Vec2 = vec2(16.0, 12.0);
+const SIDEBAR_ICON_CORNER: u8 = 3;
 
-impl App {
-    fn toolbar_icon_id(&mut self, ctx: &egui::Context, logical_size: f32) -> egui::TextureId {
-        let physical = (logical_size * ctx.pixels_per_point()).round().max(1.0) as u32;
-        let bucket = integration::icon_bucket_for_pixels(physical);
-        if let Some((loaded, handle)) = &self.toolbar_icon
-            && *loaded == bucket
-        {
-            return handle.id();
-        }
-        let data = integration::toolbar_icon_for_pixels(bucket).unwrap_or_else(|_| {
-            let mut fallback = (*self.icon).clone();
-            integration::recolor_toolbar_background(&mut fallback);
-            fallback
-        });
-        let image = egui::ColorImage::from_rgba_unmultiplied(
-            [data.width as usize, data.height as usize],
-            &data.rgba,
-        );
-        let handle = ctx.load_texture(
-            format!("Teatime-toolbar-{bucket}"),
-            image,
-            egui::TextureOptions::LINEAR,
-        );
-        let id = handle.id();
-        self.toolbar_icon = Some((bucket, handle));
-        id
-    }
-}
-
-fn toolbar_app_button(
+fn toolbar_sidebar_button(
     ui: &mut Ui,
     chrome: Chrome,
-    icon: egui::TextureId,
     active: bool,
     draggable: bool,
     tip: &str,
@@ -3196,25 +3162,63 @@ fn toolbar_app_button(
 
     if ui.is_rect_visible(rect) {
         let painter = ui.painter();
+        let hovered = response.hovered();
+        let bg_fill = if active || hovered {
+            chrome.surface_hover
+        } else {
+            Color32::TRANSPARENT
+        };
+        let bg_stroke = if hovered {
+            Stroke::new(1.0, chrome.edge_strong)
+        } else if active {
+            Stroke::new(1.0, chrome.edge)
+        } else {
+            Stroke::NONE
+        };
         painter.rect(
             rect,
             CornerRadius::same(RADIUS_SM),
-            if active {
-                chrome.accent_subtle
-            } else {
-                Color32::TRANSPARENT
-            },
-            ui.style().interact(&response).bg_stroke,
+            bg_fill,
+            bg_stroke,
             StrokeKind::Inside,
         );
 
-        let size = TOOLBAR_APP_ICON_SIZE.min(rect.shrink(2.0).size().min_elem());
-        let icon_rect = Rect::from_center_size(rect.center(), vec2(size, size));
-        painter.image(
-            icon,
+        let fg = if active || hovered {
+            chrome.text
+        } else {
+            chrome.text_muted
+        };
+        let left = (rect.center().x - SIDEBAR_ICON_SIZE.x * 0.5).round();
+        let top = (rect.center().y - SIDEBAR_ICON_SIZE.y * 0.5).round();
+        let icon_rect = Rect::from_min_size(pos2(left, top), SIDEBAR_ICON_SIZE);
+        let divider_x = icon_rect.left() + 5.5;
+
+        if active {
+            let pane_rect = Rect::from_min_max(
+                pos2(icon_rect.left() + 0.5, icon_rect.top() + 0.5),
+                pos2(divider_x, icon_rect.bottom() - 0.5),
+            );
+            painter.rect_filled(
+                pane_rect,
+                CornerRadius {
+                    nw: SIDEBAR_ICON_CORNER - 1,
+                    sw: SIDEBAR_ICON_CORNER - 1,
+                    ne: 0,
+                    se: 0,
+                },
+                fg,
+            );
+        }
+        painter.vline(
+            divider_x,
+            (icon_rect.top() + 0.75)..=(icon_rect.bottom() - 0.75),
+            Stroke::new(1.25, fg),
+        );
+        painter.rect_stroke(
             icon_rect,
-            Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
-            Color32::WHITE,
+            CornerRadius::same(SIDEBAR_ICON_CORNER),
+            Stroke::new(1.35, fg),
+            StrokeKind::Inside,
         );
     }
 
@@ -3278,7 +3282,6 @@ fn chrome_bar(
     hints: &BTreeMap<String, String>,
     chrome: Chrome,
     opacity: f32,
-    app_icon: egui::TextureId,
 ) -> Option<ChromeIntent> {
     let id = egui::Id::unique(("terminal-toolbar", window.id));
     let position = config.appearance.toolbar;
@@ -3318,10 +3321,9 @@ fn chrome_bar(
                     let sb_tip = hint_for(hints, &Action::SidebarToggle)
                         .map(|h| format!("Toggle sidebar ({h})"))
                         .unwrap_or_else(|| "Toggle sidebar".to_owned());
-                    let resp = toolbar_app_button(
+                    let resp = toolbar_sidebar_button(
                         ui,
                         chrome,
-                        app_icon,
                         window.sidebar_visible,
                         !config.window.decorations,
                         &sb_tip,
@@ -3388,10 +3390,9 @@ fn chrome_bar(
                     let sb_tip = hint_for(hints, &Action::SidebarToggle)
                         .map(|h| format!("Toggle sidebar ({h})"))
                         .unwrap_or_else(|| "Toggle sidebar".to_owned());
-                    let resp = toolbar_app_button(
+                    let resp = toolbar_sidebar_button(
                         ui,
                         chrome,
-                        app_icon,
                         window.sidebar_visible,
                         !config.window.decorations,
                         &sb_tip,
@@ -4760,72 +4761,111 @@ mod tests {
         assert_eq!(desktop.windows.len(), 1);
     }
 
+    fn visit_shapes(shapes: &[egui::Shape], f: &mut impl FnMut(&egui::Shape)) {
+        for shape in shapes {
+            f(shape);
+            if let egui::Shape::Vec(children) = shape {
+                visit_shapes(children, f);
+            }
+        }
+    }
+
     #[test]
-    fn chrome_bar_uses_single_app_icon_button_regardless_of_decorations() {
+    fn chrome_bar_renders_vector_sidebar_switch_in_open_and_closed_states() {
         let ctx = egui::Context::default();
-        let data = integration::toolbar_icon_for_pixels(22).expect("22px icon should decode");
-        let image = egui::ColorImage::from_rgba_unmultiplied(
-            [data.width as usize, data.height as usize],
-            &data.rgba,
-        );
-        let handle = ctx.load_texture("test-app-icon", image, egui::TextureOptions::LINEAR);
-        let icon_id = handle.id();
-        let window = Window::new(0);
         let terminals = BTreeMap::new();
         let hints = BTreeMap::new();
         let chrome = Chrome::new(true);
 
         for toolbar in [Toolbar::Above, Toolbar::Left] {
             for decorations in [true, false] {
-                let mut config = Config::default();
-                config.appearance.toolbar = toolbar;
-                config.window.decorations = decorations;
+                for sidebar_visible in [false, true] {
+                    let mut window = Window::new(0);
+                    window.sidebar_visible = sidebar_visible;
+                    let mut config = Config::default();
+                    config.appearance.toolbar = toolbar;
+                    config.window.decorations = decorations;
 
-                let mut output = ctx.run_ui(
-                    egui::RawInput {
-                        screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 600.0))),
-                        ..Default::default()
-                    },
-                    |ui| {
-                        let _ = chrome_bar(
-                            ui, &window, &config, &terminals, &hints, chrome, 1.0, icon_id,
-                        );
-                    },
-                );
-                output.textures_delta.clear();
+                    let mut output = ctx.run_ui(
+                        egui::RawInput {
+                            screen_rect: Some(Rect::from_min_size(
+                                pos2(0.0, 0.0),
+                                vec2(800.0, 600.0),
+                            )),
+                            ..Default::default()
+                        },
+                        |ui| {
+                            let _ =
+                                chrome_bar(ui, &window, &config, &terminals, &hints, chrome, 1.0);
+                        },
+                    );
+                    output.textures_delta.clear();
 
-                let icon_meshes = output
-                    .shapes
-                    .iter()
-                    .filter(|clipped| matches!(&clipped.shape, egui::Shape::Mesh(mesh) if mesh.texture_id == icon_id))
-                    .count();
-                assert_eq!(
-                    icon_meshes, 1,
-                    "expected exactly one app icon mesh for toolbar={toolbar:?} decorations={decorations}"
-                );
+                    let expected_fg = if sidebar_visible {
+                        chrome.text
+                    } else {
+                        chrome.text_muted
+                    };
+                    let mut icon_outlines = 0usize;
+                    let mut pane_fills = 0usize;
+                    let mut divider_lines = 0usize;
+                    let mut mesh_shapes = 0usize;
+                    let top_level: Vec<egui::Shape> =
+                        output.shapes.into_iter().map(|c| c.shape).collect();
+                    visit_shapes(&top_level, &mut |shape| match shape {
+                        egui::Shape::Mesh(_) => mesh_shapes += 1,
+                        egui::Shape::Rect(rect) => {
+                            if rect.rect.size() == SIDEBAR_ICON_SIZE
+                                && rect.corner_radius == CornerRadius::same(SIDEBAR_ICON_CORNER)
+                                && rect.stroke == Stroke::new(1.35, expected_fg)
+                            {
+                                icon_outlines += 1;
+                            }
+                            if rect.fill == expected_fg
+                                && rect.corner_radius
+                                    == (CornerRadius {
+                                        nw: SIDEBAR_ICON_CORNER - 1,
+                                        sw: SIDEBAR_ICON_CORNER - 1,
+                                        ne: 0,
+                                        se: 0,
+                                    })
+                            {
+                                pane_fills += 1;
+                            }
+                        }
+                        egui::Shape::LineSegment { stroke, .. }
+                            if *stroke == Stroke::new(1.25, expected_fg) =>
+                        {
+                            divider_lines += 1;
+                        }
+                        _ => {}
+                    });
+
+                    assert_eq!(
+                        mesh_shapes, 0,
+                        "chrome bar should not render raster meshes (toolbar={toolbar:?} decorations={decorations} sidebar_visible={sidebar_visible})"
+                    );
+                    assert_eq!(
+                        icon_outlines, 1,
+                        "expected one vector sidebar outline (toolbar={toolbar:?} decorations={decorations} sidebar_visible={sidebar_visible})"
+                    );
+                    assert_eq!(
+                        divider_lines, 1,
+                        "expected one vector sidebar divider (toolbar={toolbar:?} decorations={decorations} sidebar_visible={sidebar_visible})"
+                    );
+                    assert_eq!(
+                        pane_fills,
+                        usize::from(sidebar_visible),
+                        "expected filled sidebar pane only when open (toolbar={toolbar:?} decorations={decorations} sidebar_visible={sidebar_visible})"
+                    );
+                }
             }
         }
     }
 
     #[test]
     fn active_tab_renders_as_neutral_elevated_pill_without_accent_line() {
-        fn visit_shapes(shapes: &[egui::Shape], f: &mut impl FnMut(&egui::Shape)) {
-            for shape in shapes {
-                f(shape);
-                if let egui::Shape::Vec(children) = shape {
-                    visit_shapes(children, f);
-                }
-            }
-        }
-
         let ctx = egui::Context::default();
-        let data = integration::toolbar_icon_for_pixels(22).expect("22px icon should decode");
-        let image = egui::ColorImage::from_rgba_unmultiplied(
-            [data.width as usize, data.height as usize],
-            &data.rgba,
-        );
-        let handle = ctx.load_texture("test-tab-pill-icon", image, egui::TextureOptions::LINEAR);
-        let icon_id = handle.id();
         let mut window = Window::new(0);
         window.add(new_session(None, 1));
         window.add(new_session(None, 2));
@@ -4849,9 +4889,7 @@ mod tests {
                         ..Default::default()
                     },
                     |ui| {
-                        let _ = chrome_bar(
-                            ui, &window, &config, &terminals, &hints, chrome, 1.0, icon_id,
-                        );
+                        let _ = chrome_bar(ui, &window, &config, &terminals, &hints, chrome, 1.0);
                     },
                 );
                 output.textures_delta.clear();

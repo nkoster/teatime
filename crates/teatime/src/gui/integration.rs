@@ -193,9 +193,6 @@ pub fn icon_bucket_for_pixels(physical_px: u32) -> u32 {
     }
 }
 
-const ICON_PURPLE_BG: [f32; 3] = [147.0, 51.0, 234.0];
-const TOOLBAR_ICON_GRAY_BG: [u8; 3] = [138, 145, 158];
-
 pub fn icon_for_pixels(physical_px: u32) -> io::Result<egui::IconData> {
     let bytes = match icon_bucket_for_pixels(physical_px) {
         16 => ICON_16,
@@ -207,38 +204,6 @@ pub fn icon_for_pixels(physical_px: u32) -> io::Result<egui::IconData> {
         _ => CLASSIC_ICON,
     };
     eframe::icon_data::from_png_bytes(bytes).map_err(io::Error::other)
-}
-
-pub fn toolbar_icon_for_pixels(physical_px: u32) -> io::Result<egui::IconData> {
-    let mut icon = icon_for_pixels(physical_px)?;
-    recolor_toolbar_background(&mut icon);
-    Ok(icon)
-}
-
-pub fn recolor_toolbar_background(icon: &mut egui::IconData) {
-    let purple_norm_sq = ICON_PURPLE_BG[0] * ICON_PURPLE_BG[0]
-        + ICON_PURPLE_BG[1] * ICON_PURPLE_BG[1]
-        + ICON_PURPLE_BG[2] * ICON_PURPLE_BG[2];
-
-    for px in icon.rgba.as_chunks_mut::<4>().0 {
-        let [r, g, b, a] = *px;
-        if a == 0 || b <= g {
-            continue;
-        }
-        // Outer rounded-rectangle pixels (`a < 255`) are pure background blended over
-        // transparency; opaque `b > g` pixels lie along the black-to-purple silhouette edge.
-        let coverage = if a < 255 {
-            1.0
-        } else {
-            let dot = f32::from(r) * ICON_PURPLE_BG[0]
-                + f32::from(g) * ICON_PURPLE_BG[1]
-                + f32::from(b) * ICON_PURPLE_BG[2];
-            (dot / purple_norm_sq).clamp(0.0, 1.0)
-        };
-        px[0] = (f32::from(TOOLBAR_ICON_GRAY_BG[0]) * coverage).round() as u8;
-        px[1] = (f32::from(TOOLBAR_ICON_GRAY_BG[1]) * coverage).round() as u8;
-        px[2] = (f32::from(TOOLBAR_ICON_GRAY_BG[2]) * coverage).round() as u8;
-    }
 }
 
 pub fn is_wayland() -> bool {
@@ -455,57 +420,6 @@ mod tests {
         ] {
             let decoded = icon_for_pixels(requested).expect("bucket icon should decode");
             assert_eq!((decoded.width, decoded.height), (expected, expected));
-        }
-    }
-
-    #[test]
-    fn toolbar_icon_uses_gray_background_while_preserving_teapot_and_prompt() {
-        let gray_tile = [
-            TOOLBAR_ICON_GRAY_BG[0],
-            TOOLBAR_ICON_GRAY_BG[1],
-            TOOLBAR_ICON_GRAY_BG[2],
-            255,
-        ];
-        for size in [16, 22, 24, 32, 48, 64, 128] {
-            let decoded = toolbar_icon_for_pixels(size).expect("toolbar icon should decode");
-            assert_eq!((decoded.width, decoded.height), (size, size));
-            assert_eq!(
-                decoded.rgba[3], 0,
-                "{size}x{size} toolbar icon corner should remain transparent"
-            );
-            let mut has_gray = false;
-            let mut has_purple = false;
-            let mut has_black = false;
-            let mut has_green = false;
-            for &px in decoded.rgba.as_chunks::<4>().0 {
-                if px == gray_tile {
-                    has_gray = true;
-                } else if px == [147, 51, 234, 255]
-                    || (px[3] > 0 && px[2].saturating_sub(px[1]) > 20)
-                {
-                    has_purple = true;
-                } else if px == [0, 0, 0, 255] {
-                    has_black = true;
-                } else if px[3] == 255 && px[1] >= 200 && px[0] <= 60 && px[2] <= 60 {
-                    has_green = true;
-                }
-            }
-            assert!(
-                has_gray,
-                "{size}x{size} toolbar icon should contain gray tile"
-            );
-            assert!(
-                !has_purple,
-                "{size}x{size} toolbar icon should not contain purple background pixels"
-            );
-            assert!(
-                has_black,
-                "{size}x{size} toolbar icon should preserve black teapot"
-            );
-            assert!(
-                has_green,
-                "{size}x{size} toolbar icon should preserve green prompt"
-            );
         }
     }
 
