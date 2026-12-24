@@ -227,6 +227,10 @@ impl Row {
         self.wrapped_at = wrap.then(|| self.cols());
     }
 
+    pub fn wrap_width(&self) -> Option<u16> {
+        self.wrapped_at
+    }
+
     pub fn wrapped(&self) -> bool {
         self.wrapped_at == Some(self.cols())
     }

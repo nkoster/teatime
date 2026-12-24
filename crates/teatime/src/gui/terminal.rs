@@ -18,8 +18,9 @@ use eframe::egui::{
 use teatime_protocol::{
     ANSI_DISPLAY, ErrorCode, HISTORY, HISTORY_STREAM, HyperlinkSpan, MAX_COLS, MAX_HISTORY,
     MAX_INPUT, MAX_ROWS, MAX_SCROLLBACK_SLICE, MULTI_ATTACH, Message, Name, PaneTarget, SCROLLBACK,
-    SCROLLBACK_PAGE, SEARCH_CASE_SENSITIVE, SEARCH_REGEX, ScrollbackPage, ScrollbackPosition,
-    SearchHit, Size, TERMINAL_META, WORKING_DIRECTORY, invalid, validate_hyperlink_uri,
+    SCROLLBACK_PAGE, SCROLLBACK_WRAPS, SEARCH_CASE_SENSITIVE, SEARCH_REGEX, ScrollbackPage,
+    ScrollbackPosition, SearchHit, Size, TERMINAL_META, WORKING_DIRECTORY, invalid,
+    validate_hyperlink_uri,
 };
 use tokio::{
     runtime::Handle,
@@ -217,7 +218,7 @@ impl Connection {
         let mut client = Client::connect_negotiated(
             &self.target,
             ANSI_DISPLAY,
-            SCROLLBACK | SCROLLBACK_PAGE,
+            SCROLLBACK | SCROLLBACK_PAGE | SCROLLBACK_WRAPS,
             IO_TIMEOUT,
         )
         .await?;
@@ -232,7 +233,11 @@ impl Connection {
                 })
                 .await?;
             return match client.receive().await? {
-                Message::ScrollbackPage(page) => Ok((page, true)),
+                Message::ScrollbackPage(page)
+                    if page.wrap_cols.is_some() == client.supports(SCROLLBACK_WRAPS) =>
+                {
+                    Ok((page, true))
+                }
                 _ => Err(invalid("unexpected scrollback page response")),
             };
         }
@@ -254,6 +259,7 @@ impl Connection {
                 live: u64::from(total_lines),
                 start: u64::from(total_lines - offset - rows.len() as u32),
                 rows,
+                wrap_cols: None,
             },
             false,
         ))
@@ -380,6 +386,35 @@ impl ScrollbackCache {
             })
         });
         Arc::clone(&EMPTY)
+    }
+
+    fn from_page(
+        page: ScrollbackPage,
+        includes_live: bool,
+        request: ScrollRequest,
+        parser: &mut vt100::Parser,
+    ) -> Self {
+        let rows = page
+            .rows
+            .iter()
+            .enumerate()
+            .map(|(index, raw)| {
+                let mut row = RenderedRow::from_basic_ansi(raw, request.cols, parser);
+                // A resize can change which cells meet at the right margin.
+                row.wrapped = page.wrap_cols.as_ref().and_then(|widths| widths.get(index))
+                    == Some(&request.cols);
+                Arc::new(row)
+            })
+            .collect();
+        Self {
+            first: page.first,
+            live: page.live,
+            start: page.start,
+            rows,
+            request: Some(request),
+            includes_live,
+            supported: true,
+        }
     }
 
     fn row(&self, line: u64) -> Option<&RenderedRow> {
@@ -1943,7 +1978,7 @@ impl Terminal {
                         source.write_text(&mut text, columns);
                         has_selected_cells = true;
                     }
-                    if row < last_row && !source.wrapped() {
+                    if row < last_row && !source.wrapped(cols.get()) {
                         text.push('\n');
                     }
                 }
@@ -1960,7 +1995,7 @@ impl Terminal {
                         source.write_text(&mut text, columns);
                         has_selected_cells = true;
                     }
-                    if line < last_line && !source.wrapped() {
+                    if line < last_line && !source.wrapped(cols.get()) {
                         text.push('\n');
                     }
                 }
@@ -2066,10 +2101,12 @@ impl RowSource<'_> {
         })
     }
 
-    fn wrapped(&self) -> bool {
+    fn wrapped(&self, cols: u16) -> bool {
         match self {
             Self::Live(screen, row) => screen.row_wrapped(*row),
-            Self::Scrollback(row) => row.is_some_and(|row| row.wrapped),
+            Self::Scrollback(row) => {
+                row.is_some_and(|row| row.wrapped && row.cells.len() == usize::from(cols))
+            }
         }
     }
 
@@ -2095,7 +2132,7 @@ impl RowSource<'_> {
         }
 
         // A space at a soft wrap belongs to the middle of the logical line.
-        let wrapped = self.wrapped();
+        let wrapped = self.wrapped(cols);
         let (col, _, width) = self.text_cells(0..cols).rfind(|&(_, text, _)| {
             if wrapped {
                 !text.is_empty()
@@ -3012,20 +3049,12 @@ async fn drive_scrollback(
         }
         match result {
             Ok((page, includes_live)) => {
-                let parsed: Vec<Arc<RenderedRow>> = page
-                    .rows
-                    .iter()
-                    .map(|raw| Arc::new(RenderedRow::from_basic_ansi(raw, req.cols, &mut parser)))
-                    .collect();
-                cache_tx.send_replace(Arc::new(ScrollbackCache {
-                    first: page.first,
-                    live: page.live,
-                    start: page.start,
-                    rows: parsed,
-                    request: Some(req),
+                cache_tx.send_replace(Arc::new(ScrollbackCache::from_page(
+                    page,
                     includes_live,
-                    supported: true,
-                }));
+                    req,
+                    &mut parser,
+                )));
                 ctx.request_repaint_of(viewport);
             }
             Err(error) if error.kind() == io::ErrorKind::Unsupported => {

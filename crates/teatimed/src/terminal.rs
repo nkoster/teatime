@@ -4,9 +4,9 @@ use regex::RegexBuilder;
 use teatime_protocol::{
     DEFAULT_SCROLLBACK_LINES, HyperlinkSpan, MAX_CAPTURE_BYTES, MAX_HISTORY_ROW_BYTES,
     MAX_HYPERLINKS, MAX_RESPONSE, MAX_SCROLLBACK_LINES, MAX_SCROLLBACK_SLICE, MAX_SEARCH_PREVIEW,
-    MAX_TITLE, RESET_ANSI_MODES, SCROLLBACK_ROW_PREFIX_BYTES, SCROLLBACK_SLICE_HEADER_BYTES,
-    SEARCH_CASE_SENSITIVE, SEARCH_REGEX, ScrollbackPage, ScrollbackPosition, SearchHit, Size,
-    validate_hyperlink_uri,
+    MAX_TITLE, RESET_ANSI_MODES, SCROLLBACK_PAGE_HEADER_BYTES, SCROLLBACK_ROW_PREFIX_BYTES,
+    SCROLLBACK_SLICE_HEADER_BYTES, SEARCH_CASE_SENSITIVE, SEARCH_REGEX, ScrollbackPage,
+    ScrollbackPosition, SearchHit, Size, validate_hyperlink_uri,
 };
 use unicode_normalization::{UnicodeNormalization, char::canonical_combining_class};
 use unicode_width::{UnicodeWidthChar as _, UnicodeWidthStr as _};
@@ -201,7 +201,7 @@ impl Terminal {
         let start = scrollback.len().saturating_sub(count);
         let mut text = String::new();
         for row in scrollback.rows.iter().skip(start) {
-            for piece in capture::basic_formatted_to_plain(row) {
+            for piece in capture::basic_formatted_to_plain(&row.formatted) {
                 text.push_str(piece);
             }
             text.push('\n');
@@ -236,6 +236,7 @@ impl Terminal {
                 live,
                 start: live,
                 rows: Vec::new(),
+                wrap_cols: Some(Vec::new()),
             };
         }
         let history_first = history.next_line - history.len() as u64;
@@ -252,21 +253,42 @@ impl Terminal {
             .min(live.saturating_add(u64::from(height.get())));
         let from = start.saturating_sub(history_first) as usize;
         let to = end.min(live).saturating_sub(history_first) as usize;
-        let mut rows: Vec<String> = history.rows.range(from..to).cloned().collect();
-        let history_rows = rows.len();
-        let live_rows = end.saturating_sub(live) as usize;
-        rows.extend(screen.rows_formatted(0, width.get()).take(live_rows));
-        if rows.iter().map(|row| row.len() + 2).sum::<usize>() > MAX_RESPONSE - 27
+        let retained = history
+            .rows
+            .range(from..to)
+            .map(|row| (row.formatted.clone(), row.wrap_cols));
+        let history_rows = retained.len();
+        let live_rows = (0..end.saturating_sub(live) as u16)
+            .zip(screen.rows_formatted(0, width.get()))
+            .map(|(row, text)| {
+                let wrap = if screen.row_wrapped(row) {
+                    width.get()
+                } else {
+                    0
+                };
+                (text, wrap)
+            });
+        let (mut rows, mut wrap_cols): (Vec<_>, Vec<_>) = retained.chain(live_rows).unzip();
+
+        // Budget both the length prefix and the wrap width for every returned row.
+        let budget = MAX_RESPONSE
+            - SCROLLBACK_PAGE_HEADER_BYTES
+            - rows.len() * (SCROLLBACK_ROW_PREFIX_BYTES + size_of::<u16>());
+        if rows.iter().map(String::len).sum::<usize>() > budget
             || rows.iter().any(|row| row.len() > usize::from(u16::MAX))
         {
-            let budget = ((MAX_RESPONSE - 27) / usize::from(limit) - 2).min(usize::from(u16::MAX));
-            let (history, live) = rows.split_at_mut(history_rows);
-            for row in history.iter_mut().filter(|row| row.len() > budget) {
-                let plain: String = capture::basic_formatted_to_plain(row).collect();
-                *row = truncate_utf8(&plain, budget).to_owned();
-            }
-            for (row, plain) in live.iter_mut().zip(screen.rows(0, width.get())) {
+            let budget = (budget / rows.len()).min(usize::from(u16::MAX));
+            // History uses basic SGR. Live rows need the screen's plain text
+            // because their display streams can also contain cursor movements.
+            let plain_rows = std::iter::repeat_n(None, history_rows)
+                .chain(screen.rows(0, width.get()).map(Some));
+            for ((row, wrap), plain) in rows.iter_mut().zip(&mut wrap_cols).zip(plain_rows) {
                 if row.len() > budget {
+                    let plain =
+                        plain.unwrap_or_else(|| capture::basic_formatted_to_plain(row).collect());
+                    if plain.len() > budget {
+                        *wrap = 0;
+                    }
                     *row = truncate_utf8(&plain, budget).to_owned();
                 }
             }
@@ -276,6 +298,7 @@ impl Terminal {
             live,
             start,
             rows,
+            wrap_cols: Some(wrap_cols),
         }
     }
 
@@ -302,7 +325,7 @@ impl Terminal {
             rows.push_back(row);
         };
         for row in scrollback.range(start.min(history_rows)..end.min(history_rows)) {
-            add(capture::basic_formatted_to_plain(row).collect());
+            add(capture::basic_formatted_to_plain(&row.formatted).collect());
         }
         let first = start.saturating_sub(history_rows);
         let last = end.saturating_sub(history_rows);
@@ -354,7 +377,7 @@ impl Terminal {
 
         for (idx, row) in scrollback.rows.iter().enumerate() {
             plain_buf.clear();
-            for piece in capture::basic_formatted_to_plain(row) {
+            for piece in capture::basic_formatted_to_plain(&row.formatted) {
                 plain_buf.push_str(piece);
             }
             if collect_line_matches(
@@ -654,8 +677,13 @@ pub(crate) struct HistoryChunk {
     pub next: Option<HistoryRequest>,
 }
 
+struct HistoryRow {
+    formatted: String,
+    wrap_cols: u16,
+}
+
 struct ScrollbackBuffer {
-    rows: VecDeque<String>,
+    rows: VecDeque<HistoryRow>,
     next_line: u64,
     total_bytes: usize,
     max_lines: usize,
@@ -677,7 +705,7 @@ impl ScrollbackBuffer {
         self.rows.len()
     }
 
-    fn push(&mut self, mut formatted: String) {
+    fn push(&mut self, mut formatted: String, mut wrap_cols: u16) {
         if self.max_lines == 0 || self.max_bytes == 0 {
             return;
         }
@@ -685,13 +713,17 @@ impl ScrollbackBuffer {
             let mut plain = String::new();
             for piece in capture::basic_formatted_to_plain(&formatted) {
                 plain.push_str(piece);
-                if plain.len() >= MAX_HISTORY_ROW_BYTES {
+                if plain.len() > MAX_HISTORY_ROW_BYTES {
                     break;
                 }
+            }
+            if plain.len() > MAX_HISTORY_ROW_BYTES {
+                wrap_cols = 0;
             }
             formatted = truncate_utf8(&plain, MAX_HISTORY_ROW_BYTES).to_owned();
         }
         if formatted.len() > self.max_bytes {
+            wrap_cols = 0;
             formatted = truncate_utf8(&formatted, self.max_bytes).to_owned();
             if formatted.contains('\x1b') {
                 // Strip escapes if truncation could have cut an SGR code.
@@ -705,11 +737,14 @@ impl ScrollbackBuffer {
                 || self.total_bytes.saturating_add(add_len) > self.max_bytes)
         {
             if let Some(old) = self.rows.pop_front() {
-                self.total_bytes = self.total_bytes.saturating_sub(old.len());
+                self.total_bytes = self.total_bytes.saturating_sub(old.formatted.len());
             }
         }
         self.total_bytes = self.total_bytes.saturating_add(add_len);
-        self.rows.push_back(formatted);
+        self.rows.push_back(HistoryRow {
+            formatted,
+            wrap_cols,
+        });
         self.next_line = self.next_line.saturating_add(1);
     }
 
@@ -763,7 +798,9 @@ impl ScrollbackBuffer {
         let mut remaining = MAX_RESPONSE - SCROLLBACK_SLICE_HEADER_BYTES;
         let mut start = end;
         for row in self.rows.range(..end).rev().take(limit) {
-            let Some(left) = remaining.checked_sub(SCROLLBACK_ROW_PREFIX_BYTES + row.len()) else {
+            let Some(left) =
+                remaining.checked_sub(SCROLLBACK_ROW_PREFIX_BYTES + row.formatted.len())
+            else {
                 break;
             };
             remaining = left;
@@ -772,7 +809,10 @@ impl ScrollbackBuffer {
         (
             u32::try_from(total).unwrap_or(u32::MAX),
             u32::try_from(clamped_offset).unwrap_or(u32::MAX),
-            self.rows.range(start..end).cloned().collect(),
+            self.rows
+                .range(start..end)
+                .map(|row| row.formatted.clone())
+                .collect(),
         )
     }
 }
@@ -917,7 +957,8 @@ impl vt100::Callbacks for State {
             if row.contains('\x1b') && !row.ends_with("\x1b[0m") {
                 row.push_str("\x1b[0m");
             }
-            self.scrollback.push(row);
+            self.scrollback
+                .push(row, contents.wrap_width().unwrap_or(0));
         }
         if !self.hyperlinks.is_empty() {
             self.hyperlinks.retain_mut(|link| {
@@ -1495,7 +1536,7 @@ mod tests {
                     "x".repeat(MAX_HISTORY_ROW_BYTES - 13)
                 );
                 expected.push(row.clone());
-                history.push(row);
+                history.push(row, 0);
             }
             let total = history.len();
             let first = history
@@ -1508,7 +1549,7 @@ mod tests {
             assert_eq!(first.offset, 2);
             assert_eq!(first.rows.len(), 255);
             for _ in 0..3 {
-                history.push("new output".into());
+                history.push("new output".into(), 0);
             }
             let second = history.read(first.next.unwrap());
             if capacity == 512 {
@@ -1517,7 +1558,7 @@ mod tests {
             }
             let second = second.unwrap();
             assert_eq!((second.total, second.offset), (520, 257));
-            history.push("more output".into());
+            history.push("more output".into(), 0);
             let last = history.read(second.next.unwrap()).unwrap();
             assert_eq!((last.total, last.offset), (520, 512));
             assert!(last.next.is_none());
@@ -1535,7 +1576,7 @@ mod tests {
     fn history_stream_clamps_the_initial_offset_and_rejects_byte_eviction() {
         let mut history = ScrollbackBuffer::new(1000, 256 * MAX_HISTORY_ROW_BYTES);
         for _ in 0..256 {
-            history.push("x".repeat(MAX_HISTORY_ROW_BYTES));
+            history.push("x".repeat(MAX_HISTORY_ROW_BYTES), 0);
         }
         let empty = history
             .read(HistoryRequest::Recent {
@@ -1551,8 +1592,23 @@ mod tests {
                 limit: 512,
             })
             .unwrap();
-        history.push("new".into());
+        history.push("new".into(), 0);
         assert!(history.read(first.next.unwrap()).is_none());
+    }
+
+    #[test]
+    fn scrollback_page_budgets_wrap_widths_and_clears_them_on_truncation() {
+        let mut terminal = Terminal::new(Size::DEFAULT);
+        let count = usize::from(MAX_SCROLLBACK_SLICE);
+        let bytes =
+            (MAX_RESPONSE - SCROLLBACK_PAGE_HEADER_BYTES) / count - SCROLLBACK_ROW_PREFIX_BYTES;
+        let history = &mut terminal.0.callbacks_mut().scrollback;
+        for _ in 0..count {
+            history.push("x".repeat(bytes), 80);
+        }
+        let page = terminal.scrollback_page(ScrollbackPosition::Line(0), 0, MAX_SCROLLBACK_SLICE);
+        assert_eq!(page.wrap_cols, Some(vec![0; count]));
+        assert!(Message::ScrollbackPage(page).encode().is_ok());
     }
 
     #[test]
@@ -1561,9 +1617,9 @@ mod tests {
         for extra in 0..=2 {
             let mut history = ScrollbackBuffer::new(512, DEFAULT_SCROLLBACK_BYTES);
             for _ in 0..255 {
-                history.push("x".repeat(16 * 1024 - 2));
+                history.push("x".repeat(16 * 1024 - 2), 0);
             }
-            history.push("y".repeat(16 * 1024 - 2 - 11 - 1 + extra));
+            history.push("y".repeat(16 * 1024 - 2 - 11 - 1 + extra), 0);
             let (total_lines, offset, rows) = history.slice(0, 512);
             assert_eq!(rows.len(), if extra == 2 { 255 } else { 256 });
             let frame = Message::ScrollbackSlice {
@@ -1576,7 +1632,10 @@ mod tests {
             if extra < 2 {
                 assert_eq!(frame.len() - 4, MAX_RESPONSE - 1 + extra);
             } else {
-                assert_eq!(history.slice(255, 512).2, [history.rows[0].clone()]);
+                assert_eq!(
+                    history.slice(255, 512).2,
+                    [history.rows[0].formatted.clone()]
+                );
             }
         }
     }
@@ -1595,8 +1654,12 @@ mod tests {
         }
         let history = &terminal.0.callbacks().scrollback.rows;
         assert!(history.len() > 512);
-        assert!(history.iter().any(String::is_empty));
-        assert!(history.iter().any(|row| row.contains("\x1b[38;2;")));
+        assert!(history.iter().any(|row| row.formatted.is_empty()));
+        assert!(
+            history
+                .iter()
+                .any(|row| row.formatted.contains("\x1b[38;2;"))
+        );
         let mut offset = 0;
         while offset < history.len() {
             let (total_lines, actual, rows) = terminal.scrollback_slice(offset as u32, 512);
@@ -1604,7 +1667,11 @@ mod tests {
             assert_eq!(actual as usize, offset);
             let end = history.len() - offset;
             assert!(!rows.is_empty());
-            assert!(rows.iter().eq(history.range(end - rows.len()..end)));
+            assert!(
+                rows.iter().eq(history
+                    .range(end - rows.len()..end)
+                    .map(|row| &row.formatted))
+            );
             offset += rows.len();
             let slice = Message::ScrollbackSlice {
                 total_lines,

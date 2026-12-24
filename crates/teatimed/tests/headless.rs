@@ -13,7 +13,8 @@ use teatime_protocol::WORKING_DIRECTORY;
 use teatime_protocol::{
     ANSI_DISPLAY, ErrorCode, FrameReader, HISTORY, Incoming, LayoutNode, MAX_INPUT, MAX_REQUEST,
     MAX_SESSIONS, MULTI_ATTACH, MULTIPLEX, Message, Name, PaneTarget, SCROLLBACK_PAGE,
-    SERVER_CONTROL, ScrollbackPosition, SessionInfo, Size, SplitAxis, VERSION, write_frame,
+    SCROLLBACK_WRAPS, SERVER_CONTROL, ScrollbackPosition, SessionInfo, Size, SplitAxis, VERSION,
+    write_frame,
 };
 use tokio::{
     io::AsyncWriteExt,
@@ -806,6 +807,19 @@ async fn negotiated_history_reads_retained_rows_without_taking_the_attachment() 
     assert_eq!(page.rows.len(), 6);
     assert_eq!(&page.rows[..3], ["history-06", "history-07", "history-08"]);
     assert!(page.rows[3].contains("history-09"));
+    assert_eq!(page.wrap_cols, None);
+
+    let mut history = Peer::connect_with(
+        &daemon.socket,
+        ANSI_DISPLAY | SCROLLBACK_PAGE | SCROLLBACK_WRAPS,
+    )
+    .await;
+    history.send(page_request()).await;
+    let Message::ScrollbackPage(extended) = history.receive().await else {
+        panic!("expected a scrollback page with wrap widths");
+    };
+    assert_eq!(extended.rows, page.rows);
+    assert_eq!(extended.wrap_cols, Some(vec![0; 6]));
 
     attached.input(b"printf '\\nview-%s\\n' stays\r").await;
     display.until(&mut attached, "view-stays").await;

@@ -16,9 +16,9 @@ use std::{
 use teatime_protocol::{
     AGENT_IO, ANSI_DISPLAY, DEFAULT_SCROLLBACK_LINES, ErrorCode, FrameReader, HISTORY,
     HISTORY_STREAM, Incoming, MAX_PANES, MAX_SCROLLBACK_LINES, MAX_SESSIONS, MULTI_ATTACH,
-    MULTIPLEX, Message, Name, PaneInput, PaneTarget, SCROLLBACK, SCROLLBACK_PAGE, SERVER_CONTROL,
-    ScrollbackPosition, ServerStatus, SessionInfo, SessionLayout, Size, SplitAxis, TERMINAL_META,
-    VERSION, WORKING_DIRECTORY, invalid, write_frame,
+    MULTIPLEX, Message, Name, PaneInput, PaneTarget, SCROLLBACK, SCROLLBACK_PAGE, SCROLLBACK_WRAPS,
+    SERVER_CONTROL, ScrollbackPosition, ServerStatus, SessionInfo, SessionLayout, Size, SplitAxis,
+    TERMINAL_META, VERSION, WORKING_DIRECTORY, invalid, write_frame,
 };
 use teatime_unix::verify_peer;
 use tokio::{
@@ -727,6 +727,7 @@ async fn connection(
         | TERMINAL_META
         | AGENT_IO
         | SCROLLBACK_PAGE
+        | SCROLLBACK_WRAPS
         | HISTORY_STREAM
         | WORKING_DIRECTORY;
     let capabilities = match hello {
@@ -822,7 +823,12 @@ async fn connection(
         } if capabilities & SCROLLBACK_PAGE != 0 => tokio::select! {
             biased;
             _ = shutdown.changed() => return Ok(()),
-            result = read_scrollback_page(&registry, &target, position, before, limit) => result,
+            result = read_scrollback_page(&registry, &target, position, before, limit) => result.map(|mut page| {
+                if capabilities & SCROLLBACK_WRAPS == 0 {
+                    page.wrap_cols = None;
+                }
+                Message::ScrollbackPage(page)
+            }),
         },
         Message::Capture {
             target,
@@ -1053,7 +1059,7 @@ async fn read_scrollback_page(
     position: ScrollbackPosition,
     before: u16,
     limit: u16,
-) -> Result<Message, Fault> {
+) -> Result<teatime_protocol::ScrollbackPage, Fault> {
     let entry = lookup_target(registry, target)?;
     let (reply, rx) = oneshot::channel();
     send_command(
@@ -1069,7 +1075,6 @@ async fn read_scrollback_page(
     timeout(IO_TIMEOUT, rx)
         .await
         .map_err(|_| Fault::new(ErrorCode::Capacity, "scrollback page timed out"))?
-        .map(Message::ScrollbackPage)
         .map_err(|_| Fault::gone())
 }
 

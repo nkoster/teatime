@@ -53,6 +53,7 @@ capacity, retention and frame sizes.
 | 39 | S → C | ScrollbackPage: oldest retained line u64, first live line u64, first returned line u64, row_count u16 (0–512), then rows (len u16, UTF-8 ANSI display stream to render on an independent single-row grid) |
 | 40 | C → S | NewFrom: name_len u8, name, source PaneTarget |
 | 41 | S → C | AttachedPane: nonzero pane_id u32 |
+| 42 | S → C | ScrollbackPage with wrap widths. Same fields as tag 39 followed by row_count u16 values in row order (0 for no continuation, 1–1000 for the original wrap width in cells) |
 
 ## Capability negotiation
 
@@ -68,7 +69,8 @@ bit 0, the ANSI display format. The following bits are optional.
 - bit 7 (`AGENT_IO`) for attached or detached pane capture and one-shot input (tags 36–37),
 - bit 8 (`SCROLLBACK_PAGE`) for anchored scrollback pages (tags 38–39),
 - bit 9 (`WORKING_DIRECTORY`) for session creation from a source pane and attachment pane IDs (tags 40–41),
-- bit 10 (`HISTORY_STREAM`) with bit 5 for one anchored history range across multiple responses (tags 31–32).
+- bit 10 (`HISTORY_STREAM`) with bit 5 for one anchored history range across multiple responses (tags 31–32),
+- bit 11 (`SCROLLBACK_WRAPS`) with bit 8 for scrollback pages with wrap widths (tags 38 and 42).
 
 Welcome advertises supported requested bits. Unknown bits are
 ignored. Error codes are 1 invalid request, 2 incompatible version or
@@ -231,6 +233,13 @@ formatted history and live rows in a single snapshot.
 Oversized formatted rows can fall back to bounded plain text. The alternate
 screen returns an empty page with all three line numbers set to the first live
 line. Clients can fall back to `ScrollbackQuery` on older servers.
+
+When both bits 8 and 11 are negotiated, tag 38 receives tag 42. With bit 8
+alone it receives tag 39. In tag 42 each nonzero width marks an automatic
+wrap **after** that row, including a wrap from history into the live screen.
+The width must match the client's rendering width for the rows to join.
+A truncated row has width zero. The width list counts towards the 4 MiB
+response limit. Legacy pages carry no wrap information.
 
 ## Terminal metadata and synchronized output
 

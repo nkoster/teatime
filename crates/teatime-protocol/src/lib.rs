@@ -20,6 +20,9 @@ pub const SCROLLBACK_PAGE: u32 = 256;
 pub const WORKING_DIRECTORY: u32 = 512;
 /// With SCROLLBACK, one query delivers the complete anchored range on one connection.
 pub const HISTORY_STREAM: u32 = 1024;
+/// With SCROLLBACK_PAGE, return the original soft wrap width of each row.
+pub const SCROLLBACK_WRAPS: u32 = 2048;
+pub const SCROLLBACK_PAGE_HEADER_BYTES: usize = 1 + 3 * size_of::<u64>() + size_of::<u16>();
 pub const MAX_ROWS: u16 = 500;
 pub const MAX_COLS: u16 = 1000;
 pub const MAX_HISTORY: u16 = 128;
@@ -711,6 +714,8 @@ pub struct ScrollbackPage {
     pub live: u64,
     pub start: u64,
     pub rows: Vec<String>,
+    /// One width per row, zero for a hard break. Absent on legacy pages.
+    pub wrap_cols: Option<Vec<u16>>,
 }
 
 impl ScrollbackPage {
@@ -725,6 +730,11 @@ impl ScrollbackPage {
                 .is_none_or(|end| end > self.live.saturating_add(u64::from(MAX_ROWS)))
         {
             return Err(invalid("invalid scrollback page range"));
+        }
+        if let Some(widths) = &self.wrap_cols
+            && (widths.len() != self.rows.len() || widths.iter().any(|&width| width > MAX_COLS))
+        {
+            return Err(invalid("invalid scrollback wrap widths"));
         }
         Ok(())
     }
@@ -935,6 +945,12 @@ impl Message {
                 payload.extend(page.live.to_be_bytes());
                 payload.extend(page.start.to_be_bytes());
                 encode_scrollback_rows(&mut payload, &page.rows)?;
+                if let Some(widths) = &page.wrap_cols {
+                    for width in widths {
+                        payload.extend(width.to_be_bytes());
+                    }
+                    return frame_from_payload(42, payload, MAX_RESPONSE);
+                }
                 return frame_from_payload(39, payload, MAX_RESPONSE);
             }
             Self::SearchQuery {
@@ -1612,13 +1628,21 @@ impl Message {
                     limit,
                 }
             }
-            39 => {
-                let page = ScrollbackPage {
+            39 | 42 => {
+                let mut page = ScrollbackPage {
                     first: u64::from_be_bytes(take(&mut fields)?),
                     live: u64::from_be_bytes(take(&mut fields)?),
                     start: u64::from_be_bytes(take(&mut fields)?),
                     rows: decode_scrollback_rows(&mut fields, false)?,
+                    wrap_cols: None,
                 };
+                if *tag == 42 {
+                    let mut widths = Vec::with_capacity(page.rows.len());
+                    for _ in &page.rows {
+                        widths.push(u16::from_be_bytes(take(&mut fields)?));
+                    }
+                    page.wrap_cols = Some(widths);
+                }
                 page.validate()?;
                 Self::ScrollbackPage(page)
             }
@@ -1763,7 +1787,7 @@ impl Incoming {
             (Self::Requests, 36) => 11..=10 + MAX_NAME,
             (Self::Requests, 37) => 7..=6 + MAX_PANE_TEXT,
             (Self::Requests, 38) => 17..=16 + MAX_NAME,
-            (Self::Responses, 39) => 27..=MAX_RESPONSE,
+            (Self::Responses, 39 | 42) => SCROLLBACK_PAGE_HEADER_BYTES..=MAX_RESPONSE,
             (Self::Requests, 40) => 6..=4 + 2 * MAX_NAME,
             (Self::Responses, 41) => 5..=5,
             _ => return false,
@@ -2048,6 +2072,7 @@ mod tests {
                 first: 20,
                 live: 22,
                 start: 21,
+                wrap_cols: None,
                 rows: vec!["history".into(), "\x1b[2Clive".into()],
             }),
             Message::SearchResults {
@@ -2133,12 +2158,37 @@ mod tests {
             first: 0,
             live: 1,
             start: 0,
+            wrap_cols: None,
             rows: vec!["\x1b]52;abc\x07".into()],
         });
         let mut wire = page.encode().unwrap();
         assert!(Message::decode(&wire[4..], Incoming::Responses).is_err());
         wire[12] = 2; // The retained range cannot start after live output.
         assert!(Message::decode(&wire[4..], Incoming::Responses).is_err());
+    }
+
+    #[test]
+    fn scrollback_wraps_require_one_valid_width_per_row() {
+        let mut page = ScrollbackPage {
+            first: 0,
+            live: 1,
+            start: 0,
+            rows: vec!["per".into(), "for".into(), "m".into()],
+            wrap_cols: Some(vec![3, 3, 0]),
+        };
+        let message = Message::ScrollbackPage(page.clone());
+        let mut wire = message.encode().unwrap();
+        assert_eq!(wire[4], 42);
+        assert_eq!(
+            Message::decode(&wire[4..], Incoming::Responses).unwrap(),
+            message
+        );
+        let last = wire.len() - 2;
+        assert!(Message::decode(&wire[4..last], Incoming::Responses).is_err());
+        wire[last..].copy_from_slice(&(MAX_COLS + 1).to_be_bytes());
+        assert!(Message::decode(&wire[4..], Incoming::Responses).is_err());
+        page.wrap_cols = Some(vec![3, 0]);
+        assert!(Message::ScrollbackPage(page).encode().is_err());
     }
 
     #[test]
