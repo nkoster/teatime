@@ -3024,7 +3024,6 @@ fn draw_tab_item(
     tab: &layout::Tab,
     is_active: bool,
     vertical: bool,
-    position: Toolbar,
     terminals: &BTreeMap<Session, Terminal>,
     hints: &BTreeMap<String, String>,
     chrome: Chrome,
@@ -3050,41 +3049,16 @@ fn draw_tab_item(
     let (rect, response) = ui.allocate_exact_size(desired, Sense::click());
     let hovered = response.hovered() || ui.rect_contains_pointer(rect);
 
-    // Subtle tab background and crisp active indicator.
+    // Elevated neutral pill for the active tab so `chrome.accent` stays reserved
+    // for the focused split pane border instead of stacking two blue lines.
     if is_active {
-        ui.painter()
-            .rect_filled(rect, CornerRadius::same(RADIUS_SM), chrome.surface_raised);
-        let indicator = Stroke::new(2.0, chrome.accent);
-        match position {
-            Toolbar::Above => {
-                ui.painter().hline(
-                    (rect.left() + 6.0)..=(rect.right() - 6.0),
-                    rect.bottom() - 1.0,
-                    indicator,
-                );
-            }
-            Toolbar::Below => {
-                ui.painter().hline(
-                    (rect.left() + 6.0)..=(rect.right() - 6.0),
-                    rect.top() + 1.0,
-                    indicator,
-                );
-            }
-            Toolbar::Left => {
-                ui.painter().vline(
-                    rect.left() + 1.0,
-                    (rect.top() + 5.0)..=(rect.bottom() - 5.0),
-                    indicator,
-                );
-            }
-            Toolbar::Right => {
-                ui.painter().vline(
-                    rect.right() - 1.0,
-                    (rect.top() + 5.0)..=(rect.bottom() - 5.0),
-                    indicator,
-                );
-            }
-        }
+        ui.painter().rect(
+            rect,
+            CornerRadius::same(RADIUS_SM),
+            chrome.surface_raised,
+            Stroke::new(1.0, chrome.edge_strong),
+            StrokeKind::Inside,
+        );
     } else if hovered {
         ui.painter()
             .rect_filled(rect, CornerRadius::same(RADIUS_SM), chrome.surface_hover);
@@ -3401,7 +3375,6 @@ fn chrome_bar(
                                 tab,
                                 index == window.active,
                                 true,
-                                position,
                                 terminals,
                                 hints,
                                 chrome,
@@ -3451,7 +3424,6 @@ fn chrome_bar(
                                                 tab,
                                                 index == window.active,
                                                 false,
-                                                position,
                                                 terminals,
                                                 hints,
                                                 chrome,
@@ -4830,6 +4802,94 @@ mod tests {
                 assert_eq!(
                     icon_meshes, 1,
                     "expected exactly one app icon mesh for toolbar={toolbar:?} decorations={decorations}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn active_tab_renders_as_neutral_elevated_pill_without_accent_line() {
+        fn visit_shapes(shapes: &[egui::Shape], f: &mut impl FnMut(&egui::Shape)) {
+            for shape in shapes {
+                f(shape);
+                if let egui::Shape::Vec(children) = shape {
+                    visit_shapes(children, f);
+                }
+            }
+        }
+
+        let ctx = egui::Context::default();
+        let data = integration::toolbar_icon_for_pixels(22).expect("22px icon should decode");
+        let image = egui::ColorImage::from_rgba_unmultiplied(
+            [data.width as usize, data.height as usize],
+            &data.rgba,
+        );
+        let handle = ctx.load_texture("test-tab-pill-icon", image, egui::TextureOptions::LINEAR);
+        let icon_id = handle.id();
+        let mut window = Window::new(0);
+        window.add(new_session(None, 1));
+        window.add(new_session(None, 2));
+        let terminals = BTreeMap::new();
+        let hints = BTreeMap::new();
+
+        for dark in [true, false] {
+            let chrome = Chrome::new(dark);
+            for toolbar in [
+                Toolbar::Above,
+                Toolbar::Below,
+                Toolbar::Left,
+                Toolbar::Right,
+            ] {
+                let mut config = Config::default();
+                config.appearance.toolbar = toolbar;
+
+                let mut output = ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 600.0))),
+                        ..Default::default()
+                    },
+                    |ui| {
+                        let _ = chrome_bar(
+                            ui, &window, &config, &terminals, &hints, chrome, 1.0, icon_id,
+                        );
+                    },
+                );
+                output.textures_delta.clear();
+
+                let mut elevated_pills = 0usize;
+                let mut accent_shapes = 0usize;
+                let top_level: Vec<egui::Shape> =
+                    output.shapes.into_iter().map(|c| c.shape).collect();
+                visit_shapes(&top_level, &mut |shape| match shape {
+                    egui::Shape::Rect(rect) => {
+                        if rect.fill == chrome.surface_raised
+                            && rect.stroke == Stroke::new(1.0, chrome.edge_strong)
+                            && rect.corner_radius == CornerRadius::same(RADIUS_SM)
+                        {
+                            elevated_pills += 1;
+                        }
+                        if rect.fill == chrome.accent || rect.stroke.color == chrome.accent {
+                            accent_shapes += 1;
+                        }
+                    }
+                    egui::Shape::LineSegment { stroke, .. } if stroke.color == chrome.accent => {
+                        accent_shapes += 1;
+                    }
+                    egui::Shape::Path(path)
+                        if path.stroke.color == egui::epaint::ColorMode::Solid(chrome.accent) =>
+                    {
+                        accent_shapes += 1;
+                    }
+                    _ => {}
+                });
+
+                assert_eq!(
+                    elevated_pills, 1,
+                    "expected one elevated active tab pill for dark={dark} toolbar={toolbar:?}"
+                );
+                assert_eq!(
+                    accent_shapes, 0,
+                    "expected no accent line or fill in tab bar for dark={dark} toolbar={toolbar:?}"
                 );
             }
         }
