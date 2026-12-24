@@ -1413,12 +1413,7 @@ impl Terminal {
             && grid.contains(pointer)
         {
             let (row, col) = position(pointer);
-            if let Some((start, end)) = self.row_source(screen, row).word_at(col, cols.get()) {
-                self.select_with_drag((row, start), (row, end), cols.get(), false);
-            } else {
-                self.selection = None;
-            }
-            self.drag_scroll_fraction = 0.0;
+            self.select_word(screen, row, col);
             self.publish_selection(ui, screen, config.terminal.copy_on_select);
         } else if !active_drag
             && allow_select
@@ -1698,6 +1693,63 @@ impl Terminal {
     fn select(&mut self, anchor: (u16, u16), end: (u16, u16)) {
         let cols = self.scroll.page.request.map_or(0, |req| req.cols);
         self.select_with_drag(anchor, end, cols, false);
+    }
+
+    fn select_word(&mut self, screen: &Screen, row: u16, col: u16) {
+        self.clear_selection();
+        let (rows, cols) = screen.size();
+        let cols = cols.get();
+        let source = self.row_source(screen, row);
+        // The pointer may be on the continuation cell of a wide glyph.
+        let Some((start, text, width)) = source
+            .text_cells(col.saturating_sub(1)..col + 1)
+            .find(|&(start, _, width)| col < start + width)
+        else {
+            return;
+        };
+        if text.chars().all(char::is_whitespace) {
+            return;
+        }
+        let mut first = (row, start);
+        let mut last = (row, (start + width).min(cols) - 1);
+        let is_word = |text: &str| {
+            text.starts_with(|ch: char| {
+                ch.is_alphanumeric() || matches!(ch, '_' | '-' | '.' | '/' | '~')
+            })
+        };
+        if is_word(text) {
+            // The row before a soft break owns the wrap flag.
+            for r in (0..=row).rev() {
+                let source = self.row_source(screen, r);
+                if r != row && !source.wrapped(cols) {
+                    break;
+                }
+                let end = if r == row { start } else { cols };
+                for (col, text, _) in source.text_cells(0..end).rev() {
+                    if !is_word(text) {
+                        break;
+                    }
+                    first = (r, col);
+                }
+                if first != (r, 0) {
+                    break;
+                }
+            }
+            for r in row..rows.get() {
+                let source = self.row_source(screen, r);
+                let start = if r == row { last.1 + 1 } else { 0 };
+                for (col, text, width) in source.text_cells(start..cols) {
+                    if !is_word(text) {
+                        break;
+                    }
+                    last = (r, (col + width).min(cols) - 1);
+                }
+                if last != (r, cols - 1) || !source.wrapped(cols) {
+                    break;
+                }
+            }
+        }
+        self.select_with_drag(first, last, cols, false);
     }
 
     fn select_with_drag(&mut self, anchor: (u16, u16), end: (u16, u16), cols: u16, dragging: bool) {
@@ -2166,36 +2218,6 @@ impl RowSource<'_> {
         for (_, contents, _) in self.text_cells(columns) {
             out.push_str(if contents.is_empty() { " " } else { contents });
         }
-    }
-
-    fn word_at(&self, col: u16, cols: u16) -> Option<(u16, u16)> {
-        let is_word = |text: &str| {
-            text.starts_with(|ch: char| {
-                ch.is_alphanumeric() || matches!(ch, '_' | '-' | '.' | '/' | '~')
-            })
-        };
-        let (start, text, width) = self
-            .text_cells(0..cols)
-            .find(|&(start, _, width)| (start..start + width).contains(&col))?;
-        if text.chars().all(char::is_whitespace) {
-            return None;
-        }
-        let end = (start + width).min(cols);
-        if !is_word(text) {
-            return Some((start, end - 1));
-        }
-        let first = self
-            .text_cells(0..start)
-            .rev()
-            .take_while(|&(_, text, _)| is_word(text))
-            .last()
-            .map_or(start, |(col, _, _)| col);
-        let last = self
-            .text_cells(end..cols)
-            .take_while(|&(_, text, _)| is_word(text))
-            .last()
-            .map_or(end, |(col, _, width)| (col + width).min(cols));
-        Some((first, last - 1))
     }
 
     fn web_link_at(&self, row: u16, col: u16, cols: u16) -> Option<HyperlinkSpan> {
@@ -3827,43 +3849,12 @@ mod tests {
         );
     }
 
-    #[test]
-    fn word_selection_uses_cell_boundaries_in_live_rows_and_scrollback() {
-        let text = "(~/cafe\u{301}-界.txt) x";
-        let cols = Size::DEFAULT.cols().get();
-        let mut parser = vt100::Parser::new(Size::DEFAULT.rows(), Size::DEFAULT.cols(), 0);
-        parser.process(text.as_bytes());
-        let mut scrollback_parser =
-            vt100::Parser::new(Size::DEFAULT.rows(), Size::DEFAULT.cols(), 0);
-        let scrollback = RenderedRow::from_basic_ansi(text, cols, &mut scrollback_parser);
-        for source in [
-            RowSource::Live(parser.screen(), 0),
-            RowSource::Scrollback(Some(&scrollback)),
-        ] {
-            assert_eq!(source.word_at(0, cols), Some((0, 0)));
-            // Both columns of 界 belong to the same word as the rest of the path.
-            for col in 1..=13 {
-                assert_eq!(source.word_at(col, cols), Some((1, 13)), "column {col}");
-            }
-            assert_eq!(source.word_at(15, cols), None);
-            assert_eq!(source.word_at(16, cols), Some((16, 16)));
-            assert_eq!(source.word_at(17, cols), None);
-        }
-    }
-
-    #[test]
-    fn selection_stops_at_text_in_live_rows_and_scrollback() {
-        let size = Size::new(4, 12).unwrap();
-        let cols = size.cols().get();
-        let lines = ["\x1b[3Ga\x1b[6G界  ", "   ", "  end  "];
-        let mut parser = vt100::Parser::new(size.rows(), size.cols(), 0);
-        parser.process(lines.join("\r\n").as_bytes());
-        let screen = parser.screen();
+    fn selection_terminal() -> (tokio::runtime::Runtime, Terminal) {
         let ctx = egui::Context::default();
         let runtime = tokio::runtime::Builder::new_current_thread()
             .build()
             .unwrap();
-        let mut terminal = Terminal::spawn(
+        let terminal = Terminal::spawn(
             runtime.handle(),
             &ctx,
             egui::ViewportId::ROOT,
@@ -3879,6 +3870,177 @@ mod tests {
             },
             Launch::Attach,
         );
+        (runtime, terminal)
+    }
+
+    #[test]
+    fn word_selection_uses_cell_boundaries_in_live_rows_and_scrollback() {
+        let (_runtime, mut terminal) = selection_terminal();
+        let text = "(~/cafe\u{301}-界.txt) x";
+        let cols = Size::DEFAULT.cols().get();
+        let mut parser = vt100::Parser::new(Size::DEFAULT.rows(), Size::DEFAULT.cols(), 0);
+        parser.process(text.as_bytes());
+        let screen = parser.screen();
+        terminal.scroll.page = Arc::new(ScrollbackCache {
+            rows: vec![Arc::new(RenderedRow::from_screen_row(screen, 0, cols))],
+            includes_live: true,
+            ..Default::default()
+        });
+        for top in [None, Some(0)] {
+            terminal.scroll.top = top;
+            terminal.select_word(screen, 0, 0);
+            assert_eq!(terminal.selected_text(screen).as_deref(), Some("("));
+            // Both columns of 界 belong to the same word as the rest of the path.
+            for col in 1..=13 {
+                terminal.select_word(screen, 0, col);
+                assert_eq!(terminal.range(), Some((0, 1)..=(0, 13)), "column {col}");
+            }
+            terminal.select_word(screen, 0, 15);
+            assert_eq!(terminal.range(), None);
+            terminal.select_word(screen, 0, 16);
+            assert_eq!(terminal.selected_text(screen).as_deref(), Some("x"));
+            terminal.select_word(screen, 0, 17);
+            assert_eq!(terminal.range(), None);
+        }
+    }
+
+    #[test]
+    fn word_selection_follows_only_soft_wraps_in_both_directions() {
+        let (_runtime, mut terminal) = selection_terminal();
+        let size = Size::new(5, 5).unwrap();
+        let mut parser = vt100::Parser::new(size.rows(), size.cols(), 0);
+        let mut server = teatimed::terminal::Terminal::new(size);
+        server.advance(b"a per", false);
+        parser.process(server.snapshot().as_bytes());
+        let (_, ansi) = server.advance(b"formance x\r\nyyyyy\r\nzz", true).unwrap();
+        parser.process(ansi.as_bytes());
+        let screen = parser.screen();
+        for (row, col) in [(0, 4), (1, 2), (2, 0)] {
+            terminal.select_word(screen, row, col);
+            assert_eq!(terminal.range(), Some((0, 2)..=(2, 2)));
+            assert_eq!(
+                terminal.selected_text(screen).as_deref(),
+                Some("performance")
+            );
+        }
+        terminal.select_word(screen, 3, 0);
+        assert_eq!(terminal.selected_text(screen).as_deref(), Some("yyyyy"));
+    }
+
+    #[test]
+    fn double_click_copies_a_wrapped_word_without_newlines() {
+        let (_runtime, mut terminal) = selection_terminal();
+        let size = Size::new(4, 3).unwrap();
+        let mut parser = vt100::Parser::new(size.rows(), size.cols(), 0);
+        parser.process(b"performance");
+        let (_tx, display) = watch::channel(Display {
+            status: Status::Attached,
+            generation: 0,
+            screen: Some(Arc::new(parser.screen().clone())),
+            pane_id: None,
+            title: String::new(),
+            hyperlinks: Vec::new(),
+        });
+        terminal.display = display;
+        let ctx = egui::Context::default();
+        let mut config = Config::default();
+        config.terminal.copy_on_select = true;
+        let padding = f32::from(config.appearance.padding);
+        let pos = pos2(padding + 2.0, padding + 2.0);
+        let button = |pressed| Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        let mut frame = |events| selection_frame(&ctx, &mut terminal, &config, events);
+        frame(vec![Event::PointerMoved(pos)]);
+        frame(vec![button(true), button(false)]);
+        let selected = frame(vec![button(true), button(false)]);
+        assert_eq!(
+            selected.platform_output.commands,
+            [
+                egui::OutputCommand::CopyText("performance".into()),
+                egui::OutputCommand::TextSelectionSettled("performance".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn word_selection_respects_separators_and_wide_cells_at_the_margin() {
+        let (_runtime, mut terminal) = selection_terminal();
+        let size = Size::new(2, 4).unwrap();
+        for (text, left, right) in [
+            ("ab界cd", "ab界cd", "ab界cd"),
+            ("abc def", "abc", "def"),
+            ("abcd ef", "abcd", "ef"),
+            ("abc)def", "abc", "def"),
+            ("abcd(ef", "abcd", "ef"),
+        ] {
+            let mut parser = vt100::Parser::new(size.rows(), size.cols(), 0);
+            parser.process(text.as_bytes());
+            let screen = parser.screen();
+            assert!(screen.row_wrapped(0));
+            for (row, col, expected) in [(0, 2, left), (1, 1, right)] {
+                terminal.select_word(screen, row, col);
+                assert_eq!(terminal.selected_text(screen).as_deref(), Some(expected));
+            }
+            terminal.select_word(screen, 0, 3);
+            match text {
+                "abc)def" => assert_eq!(terminal.selected_text(screen).as_deref(), Some(")")),
+                "abc def" => assert_eq!(terminal.range(), None),
+                _ => assert_eq!(terminal.selected_text(screen).as_deref(), Some(left)),
+            }
+        }
+    }
+
+    #[test]
+    fn word_selection_crosses_the_history_boundary_only_with_matching_wraps() {
+        let (_runtime, mut terminal) = selection_terminal();
+        let size = Size::new(4, 5).unwrap();
+        let mut server = teatimed::terminal::Terminal::new(size);
+        server.advance(b"old\r\na performance x\r\nyyyyy\r\nzz", false);
+        let mut parser = vt100::Parser::new(size.rows(), size.cols(), 0);
+        parser.process(server.snapshot().as_bytes());
+        let screen = parser.screen();
+        terminal.scroll.move_lines(1);
+        let req = terminal.scroll.request(4, 5).unwrap();
+        let mut page = server.scrollback_page(req.position, req.before, req.limit);
+        assert_eq!(page.wrap_cols.as_deref(), Some(&[0, 5, 5, 0, 0, 0][..]));
+        let mut history_parser = vt100::Parser::new(std::num::NonZeroU16::MIN, size.cols(), 0);
+        for (widths, expected) in [
+            (page.wrap_cols.take(), "performance"),
+            (Some(vec![0, 6, 6, 0, 0, 0]), "per"),
+            (None, "per"),
+        ] {
+            page.wrap_cols = widths;
+            let cache = Arc::new(ScrollbackCache::from_page(
+                page.clone(),
+                true,
+                req,
+                &mut history_parser,
+            ));
+            terminal.scroll.page = cache;
+            terminal.scroll.top = Some(1);
+            terminal.select_word(screen, 0, 4);
+            assert_eq!(terminal.selected_text(screen).as_deref(), Some(expected));
+            if expected == "performance" {
+                terminal.select_word(screen, 2, 1);
+                assert_eq!(terminal.range(), Some((1, 2)..=(3, 2)));
+                assert_eq!(terminal.selected_text(screen).as_deref(), Some(expected));
+            }
+        }
+    }
+
+    #[test]
+    fn selection_stops_at_text_in_live_rows_and_scrollback() {
+        let size = Size::new(4, 12).unwrap();
+        let cols = size.cols().get();
+        let lines = ["\x1b[3Ga\x1b[6G界  ", "   ", "  end  "];
+        let mut parser = vt100::Parser::new(size.rows(), size.cols(), 0);
+        parser.process(lines.join("\r\n").as_bytes());
+        let screen = parser.screen();
+        let (_runtime, mut terminal) = selection_terminal();
         let mut history_parser = vt100::Parser::new(std::num::NonZeroU16::MIN, size.cols(), 0);
         let history = Arc::new(ScrollbackCache {
             rows: lines
@@ -4877,6 +5039,43 @@ fn scrollback_keeps_visible_page_until_new_anchor_and_confirms_live_edge() {
     assert_eq!(viewport.top, None);
 }
 
+#[cfg(test)]
+fn selection_frame(
+    ctx: &egui::Context,
+    terminal: &mut Terminal,
+    config: &Config,
+    events: Vec<Event>,
+) -> egui::FullOutput {
+    let style = Presentation {
+        #[cfg(target_os = "linux")]
+        batch: None,
+        config,
+        theme: config::fallback_theme(true),
+        chrome: Chrome::new(true),
+        opacity: 1.0,
+        active: true,
+        accept_input: true,
+        find_open: false,
+        pane_number: None,
+        search: None,
+        search_total_scrollback: None,
+    };
+    let region = Rect::from_min_size(Pos2::ZERO, vec2(400.0, 100.0));
+    let mut output = ctx.run_ui(
+        egui::RawInput {
+            focused: true,
+            screen_rect: Some(region),
+            events,
+            ..Default::default()
+        },
+        |ui| {
+            terminal.show(ui, region, &style);
+        },
+    );
+    output.textures_delta.clear();
+    output
+}
+
 #[test]
 fn middle_click_pastes_scrollback_selection_without_highlighting_live_text() {
     let ctx = egui::Context::default();
@@ -4917,36 +5116,7 @@ fn middle_click_pastes_scrollback_selection_without_highlighting_live_text() {
 
     let config = Config::default();
     let theme = config::fallback_theme(true);
-    let style = Presentation {
-        #[cfg(target_os = "linux")]
-        batch: None,
-        config: &config,
-        theme,
-        chrome: Chrome::new(true),
-        opacity: 1.0,
-        active: true,
-        accept_input: true,
-        find_open: false,
-        pane_number: None,
-        search: None,
-        search_total_scrollback: None,
-    };
-    let region = Rect::from_min_size(Pos2::ZERO, vec2(400.0, 100.0));
-    let frame = |terminal: &mut Terminal, events| {
-        let mut output = ctx.run_ui(
-            egui::RawInput {
-                focused: true,
-                screen_rect: Some(region),
-                events,
-                ..Default::default()
-            },
-            |ui| {
-                terminal.show(ui, region, &style);
-            },
-        );
-        output.textures_delta.clear();
-        output
-    };
+    let frame = |terminal: &mut Terminal, events| selection_frame(&ctx, terminal, &config, events);
 
     let path = "dir/values.yaml";
     let mut history_parser = vt100::Parser::new(std::num::NonZeroU16::MIN, size.cols(), 0);

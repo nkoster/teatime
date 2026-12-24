@@ -87,7 +87,11 @@ press Escape to return to the terminal.
 
 ## Selection, paste and links
 
-Double-click a word or drag with the left mouse button to select terminal text.
+Double-click any part of a word to select it across visible rows where the
+terminal wrapped the text automatically. Copying keeps the word together.
+Spaces and explicit line breaks still separate words. In scrollback this
+requires a daemon with `SCROLLBACK_WRAPS` and the original wrap width.
+Drag with the left mouse button to select a range of terminal text.
 Selected cells swap their foreground and background colors, including ANSI
 colors. Turn off **Reverse selection colors** in **Settings → Themes** to use
 the theme's selection color.

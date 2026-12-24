@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Double-clicking either part of a word split by automatic line wrapping
+  selects and copies the whole word across visible rows. Scrollback supports
+  this when the daemon also provides wrap information.
+
 ## [0.1.9] - 2026-12-23
 
 ### Added
