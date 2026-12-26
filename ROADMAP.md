@@ -265,19 +265,22 @@ from 0 to 50,000, with a 16 MiB limit on stored row data per pane.
   and after optimizations on busy output and large grids. Check glyph
   positions across color boundaries, font fallback and scaling changes.
 
-**Open proposals**
+**Implemented since v0.1.10**
 
-- Extend the [automated PTY suite](crates/teatimed/tests/compatibility.rs)
-  beyond its Bash or sh and optional `less` exercise. Drive Zsh, Vim, Neovim
-  and htop when installed. Record skipped programs and verify resize, mouse
-  input, paste, search and screen and TTY recovery. The [earlier application
-  runs](#earlier-verification) were separate from this suite.
-- Evaluate Kitty keyboard modes and `modifyOtherKeys`. The daemon currently
-  answers the Kitty query with zero flags. Test mode negotiation, modified
-  key encoding, reset and fallback to ordinary terminal input.
-- Evaluate SGR strikethrough, underline styles and underline colors. The
-  current `vt100` model lacks these attributes. Check rendering and preserved
-  styles through snapshots, incremental updates and history.
+- [x] Extend the [automated PTY suite](crates/teatimed/tests/compatibility/apps.rs)
+  to Zsh, Vim, Neovim and htop. Check resizing, bracketed paste, mouse input,
+  wide-character search, screen recovery and TTY settings. Run
+  `cargo test -p teatimed --test compatibility` to repeat the checks.
+  Missing programs produce a skip notice. Linux CI installs all four.
+- [x] Support Kitty escape-code disambiguation (flag 1) and xterm
+  `modifyOtherKeys` levels 1 and 2 for desktop input. Test mode queries,
+  nested changes, reset and legacy input. TTY attachments continue to
+  forward bytes from the outer terminal. [ADR 0030](docs/adr/0030-terminal-input-and-decoration.md)
+  records the unsupported keyboard features.
+- [x] Preserve strikethrough and colored single, double, curly, dotted and
+  dashed underlines across snapshots, updates, resize and scrollback.
+  [Protocol v1](docs/protocol.md#keyboard-modes-and-text-decoration) negotiates
+  the extensions separately. Older clients receive straight underlines.
 
 **Rendering.** The GUI batches backgrounds and anchors glyphs to terminal
 columns. [P14](#p14-terminal-font-rendering) covers glyph caching, shaping

@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Applications can request Kitty keyboard disambiguation or xterm
+  `modifyOtherKeys` levels 1 and 2 in the desktop client. TTY attachments
+  keep their existing input behavior.
+- Terminal text supports strikethrough and colored single, double, curly,
+  dotted and dashed underlines, including in scrollback.
+
 ## [0.1.10] - 2026-12-24
 
 ### Changed
