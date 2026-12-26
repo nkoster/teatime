@@ -535,7 +535,11 @@ impl Atlas {
             self.emit(bytes, i, g, rect.min + vec2(0., self.baseline), rect, color);
             return true;
         }
-        if text.is_empty() || text.len() > MAX_TEXT || text.contains(['\u{200d}', '\u{fe0f}']) {
+        if text.is_empty()
+            || text.len() > MAX_TEXT
+            || text.contains(['\u{200d}', '\u{fe0f}'])
+            || super::fonts::wants_color_emoji(text)
+        {
             return false;
         }
         let index = 4 * usize::from(rect.width() > self.cell.x)

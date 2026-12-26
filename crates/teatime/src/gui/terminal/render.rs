@@ -18,6 +18,7 @@ use super::{SearchMatch, rgb, rows::RowSource};
 use crate::config::{self, Theme};
 
 const PRINTABLE_ASCII: usize = (b'~' - b' ' + 1) as usize;
+const MAX_JOINED_EMOJI_BYTES: usize = 64;
 
 #[derive(Clone, Copy)]
 struct ResolvedCell<'a> {
@@ -174,6 +175,7 @@ impl<'a> CellText<'a> {
 struct CellGalley {
     galley: Arc<egui::Galley>,
     synthetic_bold: bool,
+    is_color: bool,
 }
 
 impl CellGalley {
@@ -317,7 +319,6 @@ fn build_background_runs(cells: &[Option<ResolvedCell<'_>>]) -> Vec<BgRun> {
 
 // vt100 stores a ZWJ with the preceding wide cell. Present adjacent
 // components together only when their original paint spans are compatible.
-#[cfg(target_os = "linux")]
 fn joined_emoji(
     cells: &[Option<ResolvedCell<'_>>],
     col: u16,
@@ -334,7 +335,7 @@ fn joined_emoji(
         if !next.wide
             || next.wide_continuation
             || next.contents.is_empty()
-            || joined.len() + next.contents.len() > crate::gui::freetype::MAX_TEXT
+            || joined.len() + next.contents.len() > MAX_JOINED_EMOJI_BYTES
             || (
                 first.fg,
                 first.bg,
@@ -392,8 +393,7 @@ pub(super) fn render_row(
             col += 1;
             continue;
         };
-        #[cfg(target_os = "linux")]
-        if text.batch.is_some() && cell.wide && cell.contents.ends_with('\u{200d}') {
+        if cell.wide && cell.contents.ends_with('\u{200d}') {
             let cursor = match source {
                 RowSource::Live(screen, row)
                     if !screen.hide_cursor() && screen.cursor_position().0 == *row =>
@@ -593,6 +593,41 @@ fn paint_glyph(
     let layout = text.galley(painter, cell.contents, cell.bold, cell.italic);
     let galley = &layout.galley;
     let top = rect.top() + ((cell_height - galley.size().y) / 2.0).max(0.0);
+    if layout.is_color {
+        let bounds = rect.round_to_pixels(scale);
+        let ink = galley.mesh_bounds;
+        if !ink.is_positive() {
+            return;
+        }
+        if ink.width() > bounds.width() || ink.height() > bounds.height() {
+            text.flush_shapes(painter);
+            let mut font = text.font.clone();
+            font.size *= (bounds.size() / ink.size()).min_elem();
+            let fitted = layout_styled_text(
+                painter,
+                cell.contents,
+                &font,
+                &crate::gui::fonts::bold_id(font.size),
+                cell.bold,
+                cell.italic,
+            );
+            let ink = fitted.galley.mesh_bounds;
+            if ink.is_positive() {
+                let origin = bounds.center() - ink.center().to_vec2();
+                painter.with_clip_rect(bounds).extend(fitted.shapes(
+                    origin.round_to_pixels(scale),
+                    cell.fg,
+                    scale,
+                ));
+            }
+            return;
+        }
+        let x = bounds.center().x - ink.center().x;
+        let y = top.clamp(bounds.top() - ink.top(), bounds.bottom() - ink.bottom());
+        text.shapes
+            .extend(layout.shapes(pos2(x, y).round_to_pixels(scale), cell.fg, scale));
+        return;
+    }
     let pos = pos2(rect.left(), top);
     if !galley.is_empty() {
         text.shapes.extend(layout.shapes(pos, cell.fg, scale));
@@ -651,15 +686,15 @@ fn layout_styled_text(
         });
     let font = if native_bold { bold_font } else { font };
     let galley = layout_terminal_text(painter, text, font, italic);
-    let synthetic_bold = bold
-        && !native_bold
-        && !galley
-            .rows
-            .iter()
-            .any(|row| row.glyphs.iter().any(|glyph| glyph.is_color));
+    let is_color = galley
+        .rows
+        .iter()
+        .any(|row| row.glyphs.iter().any(|glyph| glyph.is_color));
+    let synthetic_bold = bold && !native_bold && !is_color;
     CellGalley {
         galley,
         synthetic_bold,
+        is_color,
     }
 }
 

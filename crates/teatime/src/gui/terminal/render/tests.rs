@@ -93,7 +93,6 @@ fn selection_swaps_resolved_colors_in_live_rows_and_scrollback() {
     }
 }
 
-#[cfg(target_os = "linux")]
 #[test]
 fn emoji_join_preserves_model_columns_and_splits_at_cursor_or_selection() {
     let mut parser = vt100::Parser::new(1.try_into().unwrap(), 10.try_into().unwrap(), 0);
@@ -122,6 +121,42 @@ fn emoji_join_preserves_model_columns_and_splits_at_cursor_or_selection() {
     assert!(joined_emoji(&cells, 0, Some(2)).is_none());
     cells[2].as_mut().unwrap().bg = Some(Color32::BLUE);
     assert!(joined_emoji(&cells, 0, None).is_none());
+
+    // Default egui renderer joins adjacent ZWJ cells into one painted cluster
+    // while keeping the following column at its original position.
+    let ctx = egui::Context::default();
+    let font = FontId::monospace(16.0);
+    let theme = config::fallback_theme(true);
+    let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+        render_row(
+            ui.painter(),
+            Pos2::ZERO,
+            vec2(10.0, 20.0),
+            5,
+            &RowSource::Live(screen, 0),
+            &RowRenderContext {
+                vrow: 0,
+                global_line: 0,
+                theme,
+                selection: None,
+                selection_background: None,
+                search: None,
+                row_links: &[],
+                hover_link: None,
+            },
+            &mut CellText::new(&font),
+        );
+    });
+    output.textures_delta.clear();
+    let painted: Vec<_> = output
+        .shapes
+        .iter()
+        .filter_map(|shape| match &shape.shape {
+            Shape::Text(text) => Some(text.galley.text()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(painted, ["👩‍💻", "X"]);
 }
 
 #[test]
@@ -793,5 +828,137 @@ fn live_and_cached_decorations_share_style_color_and_geometry() {
                 }
             }
         }
+    }
+}
+
+#[test]
+fn color_emoji_centers_on_baseline_and_scales_down_only_on_overflow() {
+    use std::num::NonZeroU16;
+
+    use eframe::egui::epaint::text::{
+        FontPriority, GlyphBitmap, GlyphRasterizer, GlyphRasterizerRequest, RasterizedGlyph,
+    };
+
+    let rasterizer = GlyphRasterizer::new(
+        "test::synthetic_emoji",
+        |request: &GlyphRasterizerRequest<'_>| {
+            if !crate::gui::fonts::wants_color_emoji(request.cluster) {
+                return None;
+            }
+            // Oversize ✅ so it triggers shrink-to-fit; keep ⚡ and ⚠️ comfortably inside 2 cells.
+            let scale = if request.cluster == "✅" { 2.5 } else { 0.85 };
+            let side = (request.font_size_px * scale).round().max(1.0) as usize;
+            let image = egui::ColorImage::new([side, side], vec![Color32::YELLOW; side * side]);
+            Some(RasterizedGlyph {
+                bitmap: GlyphBitmap {
+                    image,
+                    offset_px: vec2(0.0, -(side as f32) * 0.8),
+                    is_color: true,
+                },
+                advance_px: side as f32,
+            })
+        },
+    )
+    .with_priority(FontPriority::Highest);
+
+    let cols = NonZeroU16::new(10).unwrap();
+    let mut parser = vt100::Parser::new(NonZeroU16::MIN, cols, 0);
+    // Bold ⚡ (cols 0..2), oversized ✅ (cols 2..4), bare ⚠ (col 4), ⚠️ (cols 5..7).
+    parser.process("\x1b[1m⚡\x1b[0m✅⚠⚠\u{fe0f}\x1b[1G".as_bytes());
+    let screen = parser.screen();
+    let font = FontId::monospace(16.0);
+    let origin = pos2(8.0, 6.0);
+    let cell = vec2(10.0, 20.0);
+    let theme = config::fallback_theme(true);
+    let cursor_color = rgb(config::CursorColor::default().resolve(theme));
+    let row_ctx = RowRenderContext {
+        vrow: 0,
+        global_line: 0,
+        theme,
+        selection: None,
+        selection_background: None,
+        search: None,
+        row_links: &[],
+        hover_link: None,
+    };
+
+    for scale in [1.0, 1.25, 1.5, 2.0] {
+        let ctx = egui::Context::default();
+        ctx.set_pixels_per_point(scale);
+        ctx.set_fonts(crate::gui::fonts::definitions(None));
+        ctx.add_glyph_rasterizer(rasterizer.clone());
+
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let mut text = CellText::new(&font);
+            render_row(
+                ui.painter(),
+                origin,
+                cell,
+                cols.get(),
+                &RowSource::Live(screen, 0),
+                &row_ctx,
+                &mut text,
+            );
+            render_block_cursor(
+                ui.painter(),
+                origin,
+                cell,
+                screen,
+                &row_ctx,
+                cursor_color,
+                &mut text,
+            );
+        });
+        output.textures_delta.clear();
+
+        let text_shapes: Vec<_> = output
+            .shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                Shape::Text(text) => Some((clipped.clip_rect, text)),
+                _ => None,
+            })
+            .collect();
+        // 4 cells on row + 1 block-cursor overlay for ⚡ (no synthetic bold duplicates).
+        assert_eq!(text_shapes.len(), 5, "scale {scale}");
+
+        let check_cell = |idx: usize, start: u16, end: u16, expected_color: bool| {
+            let (clip, shape) = text_shapes[idx];
+            let bounds = cell_span_rect(origin, cell, 0, start, end).round_to_pixels(scale);
+            let is_color = shape
+                .galley
+                .rows
+                .iter()
+                .any(|row| row.glyphs.iter().any(|g| g.is_color));
+            assert_eq!(is_color, expected_color, "idx {idx} scale {scale}");
+            if expected_color {
+                let ink = shape.galley.mesh_bounds.translate(shape.pos.to_vec2());
+                let tol = 1.0 / scale + 0.01;
+                assert!(
+                    ink.left() >= bounds.left() - tol
+                        && ink.right() <= bounds.right() + tol
+                        && ink.top() >= bounds.top() - tol
+                        && ink.bottom() <= bounds.bottom() + tol,
+                    "idx {idx} scale {scale}: ink {ink:?} outside {bounds:?}"
+                );
+                assert!(
+                    (ink.center().x - bounds.center().x).abs() <= tol,
+                    "idx {idx} scale {scale}: not horizontally centered ({ink:?} vs {bounds:?})"
+                );
+                if idx == 1 {
+                    assert_eq!(clip, bounds, "oversized emoji must clip to cell bounds");
+                }
+            }
+        };
+
+        check_cell(0, 0, 2, true); // ⚡ (bold, no overprint)
+        check_cell(1, 2, 4, true); // ✅ (oversized, scaled + clipped)
+        check_cell(2, 4, 5, false); // bare ⚠ (monochrome)
+        check_cell(3, 5, 7, true); // ⚠️ (color)
+        check_cell(4, 0, 2, true); // ⚡ under block cursor
+        assert_eq!(
+            text_shapes[4].0,
+            cell_span_rect(origin, cell, 0, 0, 2).round_to_pixels(scale)
+        );
     }
 }

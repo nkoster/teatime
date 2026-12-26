@@ -225,6 +225,9 @@ pub fn run(
             }
             creation.egui_ctx.set_embed_viewports(false);
             creation.egui_ctx.set_fonts(fonts::definitions(None));
+            creation
+                .egui_ctx
+                .add_glyph_rasterizer(fonts::emoji_rasterizer());
             app.apply_style(&creation.egui_ctx);
             app.runtime.spawn(watcher.run(creation.egui_ctx.clone()));
             if !settings_only {

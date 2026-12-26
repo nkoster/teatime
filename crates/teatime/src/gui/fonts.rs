@@ -4,26 +4,297 @@ use std::{
     io::{self, Read},
     os::unix::fs::OpenOptionsExt as _,
     path::Path,
-    sync::Arc,
+    sync::{Arc, Mutex, PoisonError},
+    thread::{self, JoinHandle},
 };
 
 use eframe::egui::{
-    self, FontData, FontDefinitions, FontFamily, FontId,
-    epaint::text::{HintingTarget, SmoothHinting},
+    self, Color32, ColorImage, FontData, FontDefinitions, FontFamily, FontId,
+    epaint::{
+        FontColorTransferFunction,
+        text::{
+            FontPriority, Fonts, GlyphBitmap, GlyphRasterizer, GlyphRasterizerRequest,
+            HintingTarget, MAX_GLYPH_SIZE, RasterizedGlyph, SmoothHinting, TextOptions,
+            ViewportKey, has_emoji_presentation,
+        },
+    },
+    vec2,
 };
-use fontique::{Blob, Collection, FontInfo, FontWeight, SourceId, SourceInfo, SourceKind};
+use fontique::{
+    Blob, Collection, FontInfo, FontWeight, GenericFamily, QueryFamily, QueryStatus, SourceCache,
+    SourceCacheOptions, SourceId, SourceInfo, SourceKind,
+};
 use read_fonts::{
     FontRef, ReadError, TableProvider,
     types::{NameId, Version16Dot16},
 };
 
 const MAX_FONT_FILE_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_EMOJI_FACES: usize = 4;
+const MAX_EMOJI_PX: f32 = 256.0;
+const EMOJI_ATLAS_MAX_SIDE: usize = 1024;
+const EMOJI_RASTERIZER_KEY: &str = "teatime::color_emoji";
 const CANTARELL_REGULAR: &[u8] = include_bytes!("../../fonts/Cantarell-Regular.otf");
 const HACK_BOLD: &[u8] = include_bytes!("../../fonts/Hack-Bold.ttf");
 const TERMINAL_BOLD: &str = "terminal-bold";
 
 pub(super) fn bold_id(size: f32) -> FontId {
     FontId::new(size, FontFamily::Name(TERMINAL_BOLD.into()))
+}
+
+pub(super) fn wants_color_emoji(cluster: &str) -> bool {
+    if !has_emoji_presentation(cluster) {
+        return false;
+    }
+    // ASCII digits, '#' and '*' only form emoji as keycap sequences with U+20E3.
+    if cluster.chars().next().is_some_and(|ch| ch.is_ascii()) {
+        return cluster.contains('\u{20e3}');
+    }
+    true
+}
+
+pub(super) fn emoji_rasterizer() -> GlyphRasterizer {
+    let handle = thread::Builder::new()
+        .name("teatime-emoji-fonts".into())
+        .spawn(|| discover_color_emoji_fonts(Collection::new(Default::default())))
+        .ok();
+    emoji_rasterizer_from_state(EmojiState::Pending(handle))
+}
+
+fn emoji_rasterizer_from_state(state: EmojiState) -> GlyphRasterizer {
+    let state = Arc::new(Mutex::new(state));
+    GlyphRasterizer::new(
+        EMOJI_RASTERIZER_KEY,
+        move |request: &GlyphRasterizerRequest<'_>| {
+            if !wants_color_emoji(request.cluster) {
+                return None;
+            }
+            let mut guard = state.lock().unwrap_or_else(PoisonError::into_inner);
+            guard
+                .engine()
+                .rasterize(request.cluster, request.font_size_px)
+        },
+    )
+    .with_priority(FontPriority::Highest)
+}
+
+enum EmojiState {
+    Pending(Option<JoinHandle<Vec<FontData>>>),
+    Ready(Box<EmojiEngine>),
+}
+
+impl EmojiState {
+    fn engine(&mut self) -> &mut EmojiEngine {
+        if let Self::Pending(handle) = self {
+            let faces = match handle.take() {
+                Some(handle) => handle.join().unwrap_or_default(),
+                None => discover_color_emoji_fonts(Collection::new(Default::default())),
+            };
+            *self = Self::Ready(Box::new(EmojiEngine::new(faces)));
+        }
+        match self {
+            Self::Ready(engine) => engine,
+            Self::Pending(_) => unreachable!("state transitioned to Ready"),
+        }
+    }
+}
+
+struct EmojiEngine {
+    faces: Vec<FontData>,
+    fonts: Option<Fonts>,
+}
+
+fn emoji_text_options() -> TextOptions {
+    TextOptions {
+        max_texture_side: EMOJI_ATLAS_MAX_SIDE,
+        color_transfer_function: FontColorTransferFunction::Off,
+        font_hinting: false,
+        subpixel_binning: false,
+    }
+}
+
+impl EmojiEngine {
+    fn new(faces: Vec<FontData>) -> Self {
+        if faces.is_empty() {
+            return Self { faces, fonts: None };
+        }
+        let mut defs = FontDefinitions::empty();
+        let mut names = Vec::with_capacity(faces.len());
+        for (i, face) in faces.iter().enumerate() {
+            let name = format!("emoji-{i}");
+            defs.font_data.insert(name.clone(), Arc::new(face.clone()));
+            names.push(name);
+        }
+        defs.families.insert(FontFamily::Proportional, names);
+        let fonts = Fonts::new(emoji_text_options(), defs);
+        Self {
+            faces,
+            fonts: Some(fonts),
+        }
+    }
+
+    fn covers(&self, cluster: &str) -> bool {
+        let Some(base) = cluster.chars().next() else {
+            return false;
+        };
+        self.faces.iter().any(|face| {
+            FontRef::from_index(face.bytes(), face.index)
+                .ok()
+                .and_then(|font| font.cmap().ok())
+                .and_then(|cmap| cmap.best_subtable())
+                .and_then(|(_, _, map)| map.map_codepoint(base))
+                .is_some_and(|id| id.to_u32() != 0)
+        })
+    }
+
+    fn rasterize(&mut self, cluster: &str, font_size_px: f32) -> Option<RasterizedGlyph> {
+        if !font_size_px.is_finite()
+            || !(1.0..=MAX_EMOJI_PX).contains(&font_size_px)
+            || !self.covers(cluster)
+        {
+            return None;
+        }
+        let fonts = self.fonts.as_mut()?;
+        fonts.begin_pass(emoji_text_options(), ViewportKey::default());
+        let galley = fonts.with_pixels_per_point(1.0).layout_no_wrap(
+            cluster.to_owned(),
+            FontId::proportional(font_size_px),
+            Color32::WHITE,
+        );
+        let row = galley.rows.first()?;
+        let mut visible = Vec::new();
+        for glyph in &row.row.glyphs {
+            if glyph.uv_rect.is_nothing() {
+                continue;
+            }
+            if !glyph.is_color {
+                return None;
+            }
+            visible.push(*glyph);
+        }
+        if visible.is_empty() {
+            return None;
+        }
+        let atlas = fonts.texture_atlas().image();
+        let advance_px = row.row.size.x;
+        if let [glyph] = visible.as_slice() {
+            let uv = glyph.uv_rect;
+            let x = usize::from(uv.min[0]);
+            let y = usize::from(uv.min[1]);
+            let w = usize::from(uv.max[0].saturating_sub(uv.min[0]));
+            let h = usize::from(uv.max[1].saturating_sub(uv.min[1]));
+            if w == 0 || h == 0 || w > MAX_GLYPH_SIZE || h > MAX_GLYPH_SIZE {
+                return None;
+            }
+            let image = atlas.region_by_pixels([x, y], [w, h]);
+            let offset_px = uv.offset + vec2(glyph.pos.x, 0.0);
+            return Some(RasterizedGlyph {
+                bitmap: GlyphBitmap {
+                    image,
+                    offset_px,
+                    is_color: true,
+                },
+                advance_px: advance_px.max(glyph.advance_width),
+            });
+        }
+        let mut min_x = i32::MAX;
+        let mut min_y = i32::MAX;
+        let mut max_x = i32::MIN;
+        let mut max_y = i32::MIN;
+        for glyph in &visible {
+            let uv = glyph.uv_rect;
+            let x0 = (glyph.pos.x + uv.offset.x).round() as i32;
+            let y0 = uv.offset.y.round() as i32;
+            let w = i32::from(uv.max[0].saturating_sub(uv.min[0]));
+            let h = i32::from(uv.max[1].saturating_sub(uv.min[1]));
+            if w <= 0 || h <= 0 {
+                continue;
+            }
+            min_x = min_x.min(x0);
+            min_y = min_y.min(y0);
+            max_x = max_x.max(x0.saturating_add(w));
+            max_y = max_y.max(y0.saturating_add(h));
+        }
+        let total_w = usize::try_from(max_x.checked_sub(min_x)?).ok()?;
+        let total_h = usize::try_from(max_y.checked_sub(min_y)?).ok()?;
+        if total_w == 0 || total_h == 0 || total_w > MAX_GLYPH_SIZE || total_h > MAX_GLYPH_SIZE {
+            return None;
+        }
+        let mut image = ColorImage::new(
+            [total_w, total_h],
+            vec![Color32::TRANSPARENT; total_w * total_h],
+        );
+        for glyph in &visible {
+            let uv = glyph.uv_rect;
+            let dst_x0 = ((glyph.pos.x + uv.offset.x).round() as i32 - min_x) as usize;
+            let dst_y0 = (uv.offset.y.round() as i32 - min_y) as usize;
+            let src_x0 = usize::from(uv.min[0]);
+            let src_y0 = usize::from(uv.min[1]);
+            let w = usize::from(uv.max[0].saturating_sub(uv.min[0]));
+            let h = usize::from(uv.max[1].saturating_sub(uv.min[1]));
+            for dy in 0..h {
+                for dx in 0..w {
+                    let src = atlas[(src_x0 + dx, src_y0 + dy)];
+                    let dst = &mut image[(dst_x0 + dx, dst_y0 + dy)];
+                    *dst = blend_premultiplied(*dst, src);
+                }
+            }
+        }
+        Some(RasterizedGlyph {
+            bitmap: GlyphBitmap {
+                image,
+                offset_px: vec2(min_x as f32, min_y as f32),
+                is_color: true,
+            },
+            advance_px,
+        })
+    }
+}
+
+fn blend_premultiplied(dst: Color32, src: Color32) -> Color32 {
+    if dst.a() == 0 {
+        return src;
+    }
+    if src.a() == 0 {
+        return dst;
+    }
+    let inv = 255 - u16::from(src.a());
+    let channel = |s: u8, d: u8| (u16::from(s) + (u16::from(d) * inv + 127) / 255).min(255) as u8;
+    Color32::from_rgba_premultiplied(
+        channel(src.r(), dst.r()),
+        channel(src.g(), dst.g()),
+        channel(src.b(), dst.b()),
+        channel(src.a(), dst.a()),
+    )
+}
+
+fn has_color_table(bytes: &[u8], index: u32) -> bool {
+    let Ok(face) = FontRef::from_index(bytes, index) else {
+        return false;
+    };
+    face.colr().is_ok() || (face.cbdt().is_ok() && face.cblc().is_ok()) || face.sbix().is_ok()
+}
+
+fn discover_color_emoji_fonts(mut collection: Collection) -> Vec<FontData> {
+    let mut source_cache = SourceCache::new(SourceCacheOptions::default());
+    let mut query = collection.query(&mut source_cache);
+    query.set_families([QueryFamily::Generic(GenericFamily::Emoji)]);
+    let mut seen = Vec::new();
+    let mut result = Vec::new();
+    query.matches_with(|font| {
+        if result.len() >= MAX_EMOJI_FACES {
+            return QueryStatus::Stop;
+        }
+        let key = (font.blob.id(), font.index);
+        if seen.contains(&key) || !has_color_table(font.blob.as_ref(), font.index) {
+            return QueryStatus::Continue;
+        }
+        seen.push(key);
+        let (blob, _) = font.blob.clone().into_raw_parts();
+        result.push(FontData::from_blob(blob, font.index));
+        QueryStatus::Continue
+    });
+    result
 }
 
 pub(super) fn definitions(custom: Option<(FontData, Option<FontData>)>) -> FontDefinitions {
@@ -503,5 +774,132 @@ mod tests {
             read_font(&path, 0).err().unwrap().to_string(),
             "font file exceeds 16 MiB"
         );
+    }
+
+    #[test]
+    fn wants_color_emoji_matches_uts51_presentation_rules() {
+        for cluster in [
+            "⚡",
+            "✅",
+            "❌",
+            "✨",
+            "⭐",
+            "⚠\u{fe0f}",
+            "❤\u{fe0f}",
+            "🚀",
+            "👩\u{200d}💻",
+            "☝🏻",
+            "🇳🇱",
+            "1\u{fe0f}\u{20e3}",
+            "#\u{fe0f}\u{20e3}",
+            "*\u{fe0f}\u{20e3}",
+        ] {
+            assert!(wants_color_emoji(cluster), "{cluster:?}");
+        }
+        for cluster in [
+            "",
+            "a",
+            "1",
+            "#",
+            "*",
+            "⚠",
+            "⚡\u{fe0e}",
+            "😀\u{fe0e}",
+            "1\u{fe0f}",
+            "a\u{fe0f}",
+            "♥",
+            "✔",
+            "©",
+            "─",
+            "⣿",
+        ] {
+            assert!(!wants_color_emoji(cluster), "{cluster:?}");
+        }
+    }
+
+    #[test]
+    fn emoji_discovery_rejects_monochrome_faces_and_handles_empty_collection() {
+        let temp = crate::storage::tests::Temp::new();
+        let bundled = FontDefinitions::default();
+        std::fs::write(temp.0.join("hack.ttf"), bundled.font_data["Hack"].bytes()).unwrap();
+        std::fs::write(temp.0.join("cantarell.otf"), CANTARELL_REGULAR).unwrap();
+
+        assert!(!has_color_table(bundled.font_data["Hack"].bytes(), 0));
+        assert!(!has_color_table(HACK_BOLD, 0));
+        assert!(!has_color_table(CANTARELL_REGULAR, 0));
+        assert!(!has_color_table(b"not a font", 0));
+
+        let mut collection = Collection::new(fontique::CollectionOptions {
+            system_fonts: false,
+            shared: false,
+        });
+        collection.load_fonts_from_paths([&temp.0]);
+        assert!(discover_color_emoji_fonts(collection).is_empty());
+
+        let mut empty = EmojiEngine::new(Vec::new());
+        assert!(!empty.covers("⚡"));
+        assert!(empty.rasterize("⚡", 16.0).is_none());
+        for bad_size in [0.0, -4.0, f32::NAN, f32::INFINITY, MAX_EMOJI_PX + 1.0] {
+            assert!(empty.rasterize("⚡", bad_size).is_none());
+        }
+    }
+
+    #[test]
+    fn system_emoji_rasterizer_renders_bmp_and_vs16_in_color_across_ui_and_terminal() {
+        let faces = discover_color_emoji_fonts(Collection::new(Default::default()));
+        if faces.is_empty() {
+            return;
+        }
+        let ctx = egui::Context::default();
+        let custom = SystemFonts::load()
+            .read("DejaVu Sans Mono")
+            .ok()
+            .map(|regular| (regular, None));
+        ctx.set_fonts(definitions(custom));
+        ctx.add_glyph_rasterizer(emoji_rasterizer_from_state(EmojiState::Ready(Box::new(
+            EmojiEngine::new(faces),
+        ))));
+
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let painter = ui.painter();
+            for family in [FontFamily::Proportional, FontFamily::Monospace] {
+                let font = FontId::new(16.0, family.clone());
+                // Verify both orders of bare ⚠ and ⚠️ in the same family so
+                // neither poisons epaint's per-char family cache.
+                let sample =
+                    "⚠ ⚠\u{fe0f} ⚠ ⚡ ⚡\u{fe0e} ✅ ❌ ✨ ⭐ 🚀 1\u{fe0f}\u{20e3} 1\u{fe0f}";
+                let galley = painter.layout_no_wrap(sample.into(), font, Color32::WHITE);
+                let visible: Vec<_> = galley.rows[0]
+                    .row
+                    .glyphs
+                    .iter()
+                    .filter(|g| g.chr != ' ' && !g.uv_rect.is_nothing())
+                    .collect();
+                let expected = [
+                    ('⚠', false),
+                    ('⚠', true),
+                    ('⚠', false),
+                    ('⚡', true),
+                    ('⚡', false),
+                    ('✅', true),
+                    ('❌', true),
+                    ('✨', true),
+                    ('⭐', true),
+                    ('🚀', true),
+                    ('1', true),
+                    ('1', false),
+                ];
+                assert_eq!(visible.len(), expected.len(), "{family:?}: {visible:?}");
+                for (glyph, (ch, is_color)) in visible.iter().zip(expected) {
+                    assert_eq!(
+                        (glyph.chr, glyph.is_color),
+                        (ch, is_color),
+                        "{family:?} glyph {:?}",
+                        glyph.chr
+                    );
+                }
+            }
+        });
+        output.textures_delta.clear();
     }
 }

@@ -204,7 +204,19 @@ fn harfbuzz_preserves_cell_spans_through_scale_and_palette_changes() {
                     bold: false,
                     italic: false,
                 };
-                for text in ["👩‍💻", "\u{10ffff}"] {
+                for text in [
+                    "⚡",
+                    "✅",
+                    "❌",
+                    "✨",
+                    "⭐",
+                    "⚠\u{fe0f}",
+                    "🚀",
+                    "👩\u{200d}💻",
+                    "☝🏻",
+                    "1\u{fe0f}\u{20e3}",
+                    "\u{10ffff}",
+                ] {
                     assert!(!atlas.append(
                         ctx,
                         text,
