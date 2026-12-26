@@ -196,6 +196,8 @@ impl Updates<'_> {
 }
 
 pub struct Terminal {
+    #[cfg(target_os = "linux")]
+    glyph_cache: Option<Box<render::cache::Cache>>,
     display: watch::Receiver<Display>,
     size: watch::Sender<Size>,
     input: mpsc::Sender<(u64, Vec<u8>)>,

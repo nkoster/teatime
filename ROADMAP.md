@@ -18,7 +18,7 @@ protocol examples, latency measurements and CPU reductions remain open.
 | [P9](#p9-reliability-and-release-preparation) | Implemented in v0.1.6 | Correctness fixes, installer, documentation and candidate workflow |
 | [P10](#p10-linux-release-validation) | Open | Validate the candidate packages and record the joint release decision |
 | [P11](#p11-history-and-unicode-search) | Implemented in v0.1.9 | Stable History results during output and equivalent Unicode spellings |
-| [P12](#p12-maintenance-and-performance) | In progress | GUI refactoring complete; protocol examples, latency and CPU reductions open |
+| [P12](#p12-maintenance-and-performance) | In progress | GUI refactoring, idle repaints and FreeType batching complete. Protocol examples and latency open |
 | [P13](#p13-additional-platforms) | Proposed | Native macOS and FreeBSD validation |
 | [P14](#p14-terminal-font-rendering) | X11 matrix verified | Physical display transitions, readability and rendering performance still to test |
 
@@ -518,15 +518,14 @@ blending must remain unchanged.
   [X11 measurements](docs/adr/0031-idle-repaints.md) recorded no idle
   updates with a hidden, unfocused or non-blinking cursor and verified
   external edits across open windows.
-- [ ] **Batch and cache terminal rendering without altering FreeType pixels.**
-  On the [FreeType path](crates/teatime/src/gui/freetype/mod.rs), paint
-  backgrounds before glyphs so each pane uses one instanced OpenGL draw
-  call instead of flushing and reallocating per row, cache the `viewport`
-  uniform location in [the GL pipeline](crates/teatime/src/gui/freetype/gpu.rs),
-  reuse instance buffers while `Arc<Screen>` and view state are unchanged
-  (drawing the cursor as an overlay), and replace per-cell mutex and hash
-  lookups for bold and italic ASCII with a flat lookup cache. On the
-  default egui path, retain the [ASCII galley cache](crates/teatime/src/gui/terminal/render.rs)
+- [x] **Reduce FreeType rendering costs.** The Linux renderer batches
+  [glyphs](crates/teatime/src/gui/freetype/mod.rs) across rows, draws the
+  cursor separately and reuses [pane instances](crates/teatime/src/gui/terminal/render/cache.rs)
+  on unchanged views. [X11 measurements](docs/adr/0032-freetype-batching.md)
+  recorded one instanced grid draw for 189 × 53 ASCII cells and zero
+  pixel differences on the reference row and all 16 display cases.
+- [ ] **Cache egui terminal rendering.** On the default path,
+  retain the [ASCII galley cache](crates/teatime/src/gui/terminal/render.rs)
   across frames, reuse per-row scratch buffers and skip rebuilding
   unchanged screen geometry. Cache [hovered web-link scans](crates/teatime/src/gui/terminal/rows.rs)
   when pointer position and screen are unchanged.

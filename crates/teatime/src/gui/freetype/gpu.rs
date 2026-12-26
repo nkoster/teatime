@@ -1,5 +1,7 @@
 //! Draw one instanced strip per glyph. The second fragment output controls
 //! how much of each destination channel survives, including at glyph overlaps.
+use std::sync::{Arc, Mutex, Weak};
+
 use eframe::{
     egui, egui_glow,
     glow::{self, HasContext as _},
@@ -36,14 +38,57 @@ void main() {
 }
 "#;
 
-#[derive(Clone, Copy)]
 pub(super) struct Pipeline {
     program: glow::Program,
+    viewport: glow::UniformLocation,
+    // Keep the grid resident when a block cursor needs its own draw.
+    slots: Mutex<[Slot; 2]>,
+}
+
+struct Slot {
+    contents: Weak<Vec<u8>>,
     vao: glow::VertexArray,
     buffer: glow::Buffer,
 }
 
 const STRIDE: i32 = 28;
+
+impl Slot {
+    fn new(gl: &glow::Context) -> Result<Self, String> {
+        // SAFETY: the owning pipeline creates both slots on the current GL context.
+        unsafe {
+            let vao = gl.create_vertex_array()?;
+            let buffer = gl
+                .create_buffer()
+                .inspect_err(|_| gl.delete_vertex_array(vao))?;
+            gl.bind_vertex_array(Some(vao));
+            gl.bind_buffer(glow::ARRAY_BUFFER, Some(buffer));
+            for (location, offset) in [(0, 0), (1, 8), (2, 16)] {
+                gl.vertex_attrib_pointer_f32(location, 2, glow::FLOAT, false, STRIDE, offset);
+            }
+            gl.vertex_attrib_pointer_f32(3, 4, glow::UNSIGNED_BYTE, true, STRIDE, 24);
+            for location in 0..4 {
+                gl.enable_vertex_attrib_array(location);
+                gl.vertex_attrib_divisor(location, 1);
+            }
+            gl.bind_vertex_array(None);
+            gl.bind_buffer(glow::ARRAY_BUFFER, None);
+            Ok(Self {
+                contents: Weak::new(),
+                vao,
+                buffer,
+            })
+        }
+    }
+
+    fn destroy(&self, gl: &glow::Context) {
+        // SAFETY: the pipeline releases each successfully created pair exactly once.
+        unsafe {
+            gl.delete_vertex_array(self.vao);
+            gl.delete_buffer(self.buffer);
+        }
+    }
+}
 
 impl Pipeline {
     pub(super) fn new(gl: &glow::Context) -> Result<Self, String> {
@@ -56,26 +101,15 @@ impl Pipeline {
         unsafe {
             let program = gl.create_program()?;
             let result = Self::link(gl, program).and_then(|()| {
-                let vao = gl.create_vertex_array()?;
-                let buffer = gl
-                    .create_buffer()
-                    .inspect_err(|_| gl.delete_vertex_array(vao))?;
-                gl.bind_vertex_array(Some(vao));
-                gl.bind_buffer(glow::ARRAY_BUFFER, Some(buffer));
-                for (location, offset) in [(0, 0), (1, 8), (2, 16)] {
-                    gl.vertex_attrib_pointer_f32(location, 2, glow::FLOAT, false, STRIDE, offset);
-                }
-                gl.vertex_attrib_pointer_f32(3, 4, glow::UNSIGNED_BYTE, true, STRIDE, 24);
-                for location in 0..4 {
-                    gl.enable_vertex_attrib_array(location);
-                    gl.vertex_attrib_divisor(location, 1);
-                }
-                gl.bind_vertex_array(None);
-                gl.bind_buffer(glow::ARRAY_BUFFER, None);
+                let viewport = gl
+                    .get_uniform_location(program, "viewport")
+                    .ok_or("missing terminal viewport uniform")?;
+                let first = Slot::new(gl)?;
+                let second = Slot::new(gl).inspect_err(|_| first.destroy(gl))?;
                 Ok(Self {
                     program,
-                    vao,
-                    buffer,
+                    viewport,
+                    slots: Mutex::new([first, second]),
                 })
             });
             result.inspect_err(|_| gl.delete_program(program))
@@ -107,21 +141,23 @@ impl Pipeline {
         Ok(())
     }
 
-    pub(super) fn destroy(self, gl: &glow::Context) {
+    pub(super) fn destroy(&self, gl: &glow::Context) {
         // SAFETY: called once by the owning app after the last paint.
         unsafe {
-            gl.delete_vertex_array(self.vao);
-            gl.delete_buffer(self.buffer);
+            for slot in self.slots.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+                slot.destroy(gl);
+            }
             gl.delete_program(self.program);
         }
     }
 
     pub(super) fn paint(
-        self,
+        self: &Arc<Self>,
         painter: &egui::Painter,
         texture: egui::TextureHandle,
-        bytes: Vec<u8>,
+        bytes: Arc<Vec<u8>>,
     ) {
+        let pipeline = self.clone();
         let callback = egui_glow::CallbackFn::new(move |info, painter| {
             let Some(mask) = painter.texture(texture.id()) else {
                 return;
@@ -135,14 +171,24 @@ impl Pipeline {
             // Each instance consumes exactly six native floats and four color
             // bytes. egui restores the blend function, program and VAO on return.
             unsafe {
-                gl.use_program(Some(self.program));
-                gl.bind_vertex_array(Some(self.vao));
-                gl.bind_buffer(glow::ARRAY_BUFFER, Some(self.buffer));
-                gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, &bytes, glow::STREAM_DRAW);
+                gl.use_program(Some(pipeline.program));
+                let mut slots = pipeline.slots.lock().unwrap_or_else(|e| e.into_inner());
+                // Slot zero is most recently used. A weak reference prevents
+                // address reuse without retaining a discarded byte vector.
+                if slots[0].contents.as_ptr() != Arc::as_ptr(&bytes) {
+                    slots.swap(0, 1);
+                }
+                let slot = &mut slots[0];
+                gl.bind_vertex_array(Some(slot.vao));
+                if slot.contents.as_ptr() != Arc::as_ptr(&bytes) {
+                    gl.bind_buffer(glow::ARRAY_BUFFER, Some(slot.buffer));
+                    gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, &bytes, glow::STREAM_DRAW);
+                    slot.contents = Arc::downgrade(&bytes);
+                }
                 gl.active_texture(glow::TEXTURE0);
                 gl.bind_texture(glow::TEXTURE_2D, Some(mask));
                 gl.uniform_4_f32(
-                    gl.get_uniform_location(self.program, "viewport").as_ref(),
+                    Some(&pipeline.viewport),
                     v.left_px as f32,
                     v.top_px as f32,
                     v.width_px as f32,
@@ -170,7 +216,7 @@ impl Pipeline {
         });
         painter.add(egui::PaintCallback {
             rect: painter.clip_rect(),
-            callback: std::sync::Arc::new(callback),
+            callback: Arc::new(callback),
         });
     }
 }

@@ -285,3 +285,39 @@ fn atlas_exhaustion_preserves_cached_masks_and_falls_back_atomically() {
     assert!(atlas.append(&ctx, "i", rect, style, &mut bytes));
     assert_eq!(bytes, first);
 }
+
+#[test]
+fn styled_ascii_reuses_tiles_without_consulting_the_cluster_map() {
+    let ctx = egui::Context::default();
+    let atlas = atlases()
+        .get(&ctx, hack(), None, key(1., Mask::Gray))
+        .unwrap();
+    let rect = Rect::from_min_size(pos2(0., 0.), atlas.cell);
+    let mut tiles = Vec::new();
+    for (bold, italic) in [(true, false), (false, true), (true, true)] {
+        let style = Style {
+            bold,
+            italic,
+            color: Color32::WHITE,
+        };
+        let mut first = Vec::new();
+        assert!(atlas.append(&ctx, "i", rect, style, &mut first));
+        let tile = check_ink(&first, rect)[0][8..16].to_vec();
+        assert!(!tiles.contains(&tile));
+        tiles.push(tile);
+
+        // A map miss would allocate another tile. The flat entry should
+        // supply the original coordinates and accept the current color.
+        let index = 2 * usize::from(bold) + usize::from(italic);
+        atlas.shaped.lock().unwrap().entries[index].clear();
+        let mut second = Vec::new();
+        let style = Style {
+            color: Color32::RED,
+            ..style
+        };
+        assert!(atlas.append(&ctx, "i", rect, style, &mut second));
+        assert_eq!(&first[..24], &second[..24]);
+        assert_eq!(&second[24..], &Color32::RED.to_array());
+    }
+    assert_eq!(atlas.shaped.lock().unwrap().next, GLYPHS + 3);
+}

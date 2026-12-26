@@ -1,5 +1,10 @@
 //! Cell geometry, glyph layout and painting for the terminal grid and block cursor.
 
+#[cfg(target_os = "linux")]
+pub(super) mod cache;
+#[cfg(target_os = "linux")]
+use {crate::gui::freetype::Style, cache::Draw};
+
 use std::{ops::Range, sync::Arc};
 
 use eframe::egui::{
@@ -45,7 +50,7 @@ struct BgRun {
 
 // Keep sizes and hit tests in the same units as the renderer. FreeType uses
 // integral physical pixels, egui keeps its existing fractional point metrics.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub(super) struct CellGrid {
     pub(super) bounds: Rect,
     pub(super) step: Vec2,
@@ -77,6 +82,8 @@ impl CellGrid {
 pub(super) struct CellText<'a> {
     #[cfg(target_os = "linux")]
     pub(super) batch: Option<crate::gui::freetype::Batch>,
+    #[cfg(target_os = "linux")]
+    pub(super) recording: Option<cache::Cache>,
     font: &'a FontId,
     bold_font: FontId,
     ascii: [Option<CellGalley>; 4 * PRINTABLE_ASCII],
@@ -89,6 +96,8 @@ impl<'a> CellText<'a> {
             font,
             #[cfg(target_os = "linux")]
             batch: None,
+            #[cfg(target_os = "linux")]
+            recording: None,
             bold_font: crate::gui::fonts::bold_id(font.size),
             ascii: [const { None }; 4 * PRINTABLE_ASCII],
             shapes: Vec::new(),
@@ -117,30 +126,43 @@ impl<'a> CellText<'a> {
         }
     }
 
-    fn galley(&mut self, painter: &egui::Painter, cell: &ResolvedCell<'_>) -> CellGalley {
-        let layout = || {
-            layout_styled_text(
-                painter,
-                cell.contents,
-                self.font,
-                &self.bold_font,
-                cell.bold,
-                cell.italic,
-            )
-        };
+    fn galley(
+        &mut self,
+        painter: &egui::Painter,
+        contents: &str,
+        bold: bool,
+        italic: bool,
+    ) -> CellGalley {
+        let layout =
+            || layout_styled_text(painter, contents, self.font, &self.bold_font, bold, italic);
         // Share layouts across cells and foreground colors in this pane's paint pass.
-        if let [byte @ b' '..=b'~'] = cell.contents.as_bytes() {
-            let style = 2 * usize::from(cell.bold) + usize::from(cell.italic);
+        if let [byte @ b' '..=b'~'] = contents.as_bytes() {
+            let style = 2 * usize::from(bold) + usize::from(italic);
             let index = 4 * usize::from(*byte - b' ') + style;
             return self.ascii[index].get_or_insert_with(layout).clone();
         }
         layout()
     }
 
-    fn flush_shapes(&mut self, painter: &egui::Painter) {
+    #[cfg(target_os = "linux")]
+    fn flush_glyphs(&mut self, painter: &egui::Painter) {
+        if let Some(batch) = &mut self.batch
+            && let Some(bytes) = batch.take_instances()
+        {
+            batch.paint(painter, bytes.clone());
+            self.record(|| Draw::Glyphs(bytes));
+        }
+    }
+
+    pub(super) fn flush_shapes(&mut self, painter: &egui::Painter) {
         #[cfg(target_os = "linux")]
-        if let Some(batch) = &mut self.batch {
-            batch.flush(painter);
+        self.flush_glyphs(painter);
+        #[cfg(target_os = "linux")]
+        if self.recording.is_some() {
+            for i in 0..self.shapes.len() {
+                let shape = self.shapes[i].clone();
+                self.record(|| Draw::Decoration(shape));
+            }
         }
         if !self.shapes.is_empty() {
             painter.extend(self.shapes.drain(..));
@@ -357,6 +379,8 @@ pub(super) fn render_row(
     for bg in build_background_runs(&cells) {
         let rect = cell_span_rect(origin, cell_size, ctx.vrow, bg.start_col, bg.end_col);
         painter.rect_filled(rect, 0, bg.color);
+        #[cfg(target_os = "linux")]
+        text.record(|| Draw::Background(rect, bg.color));
     }
 
     let scale = painter.pixels_per_point();
@@ -394,7 +418,11 @@ pub(super) fn render_row(
         paint_cell_foreground(painter, rect, cell_size.y, scale, &cell, text);
         col += 1;
     }
-    text.flush_shapes(painter);
+    // FreeType quads are clipped to physical cells. Later rows' backgrounds
+    // are disjoint, but strokes may cross an edge and must finish this row.
+    if !text.shapes.is_empty() {
+        text.flush_shapes(painter);
+    }
 }
 
 pub(super) fn render_block_cursor(
@@ -530,6 +558,12 @@ fn paint_glyph(
     cell: &ResolvedCell<'_>,
     text: &mut CellText<'_>,
 ) {
+    #[cfg(target_os = "linux")]
+    let style = Style {
+        color: cell.fg,
+        bold: cell.bold,
+        italic: cell.italic,
+    };
     if !cell.contents.is_ascii() {
         // Graphics can draw immediately using a different clip rectangle.
         text.flush_shapes(painter);
@@ -542,24 +576,40 @@ fn paint_glyph(
             cell.bold,
             cell.italic,
         ) {
+            #[cfg(target_os = "linux")]
+            text.record(|| Draw::Special(rect, cell.contents.to_owned(), style));
             return;
         }
     }
     #[cfg(target_os = "linux")]
     if let Some(batch) = &mut text.batch {
-        let style = crate::gui::freetype::Style {
-            color: cell.fg,
-            bold: cell.bold,
-            italic: cell.italic,
-        };
-        if batch.push(painter.ctx(), cell.contents, rect, style) {
-            return;
+        if !batch.push(painter.ctx(), cell.contents, rect, style) {
+            text.flush_glyphs(painter);
+            text.record(|| Draw::Special(rect, cell.contents.to_owned(), style));
+            text.paint_fallback(painter, rect, cell.contents, style);
         }
-        batch.flush(painter);
+        return;
     }
-    let layout = text.galley(painter, cell);
-    #[cfg(target_os = "linux")]
-    if text.batch.is_some() {
+    let layout = text.galley(painter, cell.contents, cell.bold, cell.italic);
+    let galley = &layout.galley;
+    let top = rect.top() + ((cell_height - galley.size().y) / 2.0).max(0.0);
+    let pos = pos2(rect.left(), top);
+    if !galley.is_empty() {
+        text.shapes.extend(layout.shapes(pos, cell.fg, scale));
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl CellText<'_> {
+    fn paint_fallback(
+        &mut self,
+        painter: &egui::Painter,
+        rect: Rect,
+        contents: &str,
+        style: Style,
+    ) {
+        let scale = painter.pixels_per_point();
+        let layout = self.galley(painter, contents, style.bold, style.italic);
         // Bitmap emoji, variable weights, missing glyphs and oversized ink
         // use egui inside the exact same physical cell or wide-cell span.
         let bounds = rect.round_to_pixels(scale);
@@ -567,29 +617,22 @@ fn paint_glyph(
         let mut layout = layout;
         let mut ink = layout.galley.mesh_bounds;
         if ink.is_positive() && (ink.width() > bounds.width() || ink.height() > bounds.height()) {
-            let mut font = text.font.clone();
+            let mut font = self.font.clone();
             font.size *= (bounds.size() / ink.size()).min_elem();
             layout = layout_styled_text(
                 &painter,
-                cell.contents,
+                contents,
                 &font,
                 &crate::gui::fonts::bold_id(font.size),
-                cell.bold,
-                cell.italic,
+                style.bold,
+                style.italic,
             );
             ink = layout.galley.mesh_bounds;
         }
         if ink.is_positive() {
             let origin = bounds.center() - ink.center().to_vec2();
-            painter.extend(layout.shapes(origin.round_to_pixels(scale), cell.fg, scale));
+            painter.extend(layout.shapes(origin.round_to_pixels(scale), style.color, scale));
         }
-        return;
-    }
-    let galley = &layout.galley;
-    let top = rect.top() + ((cell_height - galley.size().y) / 2.0).max(0.0);
-    let pos = pos2(rect.left(), top);
-    if !galley.is_empty() {
-        text.shapes.extend(layout.shapes(pos, cell.fg, scale));
     }
 }
 

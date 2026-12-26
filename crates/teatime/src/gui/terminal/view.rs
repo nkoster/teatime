@@ -213,6 +213,9 @@ impl Terminal {
         } else {
             &[]
         };
+        let search = style.search.and_then(|(attachment, hits, idx)| {
+            (Some(attachment) == display.attachment()).then_some((hits, idx))
+        });
         let row_context = |vrow, source: &RowSource<'_>| RowRenderContext {
             vrow,
             global_line: total_sb
@@ -225,30 +228,75 @@ impl Terminal {
             }),
             selection_background: (!style.config.terminal.reverse_selection_colors)
                 .then_some(theme.selection),
-            search: style.search.and_then(|(attachment, hits, idx)| {
-                (Some(attachment) == display.attachment()).then_some((hits, idx))
-            }),
+            search,
             row_links,
             hover_link: hover_link.as_ref(),
         };
-        for vrow in 0..rows.get() {
-            let row_rect = Rect::from_min_size(
-                grid.min + vec2(0.0, f32::from(vrow) * cell.y),
-                vec2(f32::from(cols.get()) * cell.x, cell.y),
-            );
-            if !row_rect.intersects(region) {
-                continue;
+        #[cfg(target_os = "linux")]
+        let replayed = if let Some(batch) = &text.batch {
+            use super::render::cache::{Cache, View};
+            let view = View {
+                atlas: batch.texture_id(),
+                layout,
+                region,
+                theme: theme.clone(),
+                reverse_selection: style.config.terminal.reverse_selection_colors,
+                selection: selection_range.clone(),
+                selection_origin: self
+                    .selection
+                    .as_ref()
+                    .and_then(|s| s.visible_line(scroll_top, 0)),
+                top: scroll_top,
+                search: search.map(|(hits, idx)| (total_sb, hits.to_vec(), idx)),
+                links: row_links
+                    .iter()
+                    .chain(hover_link.iter())
+                    .map(|link| (link.row, link.start_col, link.end_col))
+                    .collect(),
+            };
+            if let Some(cache) = &self.glyph_cache
+                && cache.matches(screen, &self.scroll.page, &view)
+            {
+                cache.replay(&painter, &mut text);
+                true
+            } else {
+                self.glyph_cache = None;
+                text.recording = Some(Cache::new(screen, &self.scroll.page, view));
+                false
             }
-            let row_source = self.row_source(screen, vrow);
-            render_row(
-                &painter,
-                grid.min,
-                cell,
-                cols.get(),
-                &row_source,
-                &row_context(vrow, &row_source),
-                &mut text,
-            );
+        } else {
+            self.glyph_cache = None;
+            false
+        };
+        #[cfg(not(target_os = "linux"))]
+        let replayed = false;
+
+        if !replayed {
+            for vrow in 0..rows.get() {
+                let row_rect = Rect::from_min_size(
+                    grid.min + vec2(0.0, f32::from(vrow) * cell.y),
+                    vec2(f32::from(cols.get()) * cell.x, cell.y),
+                );
+                if !row_rect.intersects(region) {
+                    continue;
+                }
+                let row_source = self.row_source(screen, vrow);
+                render_row(
+                    &painter,
+                    grid.min,
+                    cell,
+                    cols.get(),
+                    &row_source,
+                    &row_context(vrow, &row_source),
+                    &mut text,
+                );
+            }
+
+            text.flush_shapes(&painter);
+            #[cfg(target_os = "linux")]
+            {
+                self.glyph_cache = text.recording.take().map(Box::new);
+            }
         }
 
         if scroll_offset == 0 && matches!(display.status, Status::Attached) && !screen.hide_cursor()

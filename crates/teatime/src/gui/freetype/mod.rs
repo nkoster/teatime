@@ -5,7 +5,7 @@ mod gpu;
 
 use std::{
     collections::HashMap,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, OnceLock},
 };
 
 use display::{Display, Mask, Settings};
@@ -177,7 +177,7 @@ struct Cluster {
 struct Shaped {
     texture: egui::TextureHandle,
     next: usize,
-    entries: [HashMap<String, Option<Cluster>>; 8],
+    entries: [HashMap<String, Option<Arc<Cluster>>>; 8],
 }
 
 struct Atlas {
@@ -190,6 +190,8 @@ struct Atlas {
     font: Arc<FontData>,
     bold: Option<Arc<FontData>>,
     shaped: Mutex<Shaped>,
+    // Same tiles and miss budget as shaped. Hits need neither lock nor hash.
+    styled: [[OnceLock<Option<Arc<Cluster>>>; GLYPHS]; 3],
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -207,7 +209,7 @@ struct Cached {
 }
 
 pub(super) struct Renderer {
-    pipeline: gpu::Pipeline,
+    pipeline: Arc<gpu::Pipeline>,
     display: Display,
     atlases: Atlases,
 }
@@ -235,7 +237,7 @@ impl Renderer {
             .inspect_err(|e| eprintln!("teatime: using egui for terminal text: {e}"))
             .ok()?;
         Some(Self {
-            pipeline,
+            pipeline: Arc::new(pipeline),
             display: Display::new(requested),
             atlases: Atlases {
                 gamma,
@@ -276,7 +278,7 @@ impl Renderer {
         };
         let atlas = self.atlases.get(ctx, font, bold, key)?;
         Some(Batch {
-            pipeline: self.pipeline,
+            pipeline: self.pipeline.clone(),
             atlas,
             scale,
             bytes: Vec::new(),
@@ -369,6 +371,7 @@ impl Atlases {
         let baseline = ascent + (height - ascent - descent) / 2;
         let texture = ctx.load_texture("terminal coverage", r.image, egui::TextureOptions::NEAREST);
         Ok(Atlas {
+            styled: std::array::from_fn(|_| std::array::from_fn(|_| OnceLock::new())),
             shaped: Mutex::new(Shaped {
                 texture: texture.clone(),
                 next: GLYPHS,
@@ -538,19 +541,31 @@ impl Atlas {
         let index = 4 * usize::from(rect.width() > self.cell.x)
             + 2 * usize::from(bold)
             + usize::from(italic);
-        let Ok(mut cache) = self.shaped.lock() else {
-            return false;
-        };
-        if !cache.entries[index].contains_key(text) {
+        let lookup = || {
+            let mut cache = self.shaped.lock().ok()?;
+            if let Some(hit) = cache.entries[index].get(text) {
+                return hit.clone();
+            }
             if cache.next >= self.columns * self.columns || cache.entries[index].len() >= 512 {
-                return false;
+                return None;
             }
             let cluster = self
                 .shape(ctx, text, bold, italic, rect.size())
-                .and_then(|r| self.insert(&mut cache, r));
-            cache.entries[index].insert(text.to_owned(), cluster);
-        }
-        let Some(Some(cluster)) = cache.entries[index].get(text) else {
+                .and_then(|r| self.insert(&mut cache, r))
+                .map(Arc::new);
+            cache.entries[index].insert(text.to_owned(), cluster.clone());
+            cluster
+        };
+        let shaped;
+        let cluster = if (1..=3).contains(&index)
+            && let [ch @ b'!'..=b'~'] = text.as_bytes()
+        {
+            self.styled[index - 1][(ch - b'!') as usize].get_or_init(lookup)
+        } else {
+            shaped = lookup();
+            &shaped
+        };
+        let Some(cluster) = cluster else {
             return false;
         };
         let bounds = cluster.bounds;
@@ -612,7 +627,7 @@ pub(super) struct Style {
 
 #[derive(Clone)]
 pub(super) struct Batch {
-    pipeline: gpu::Pipeline,
+    pipeline: Arc<gpu::Pipeline>,
     atlas: Arc<Atlas>,
     scale: f32,
     bytes: Vec<u8>,
@@ -639,14 +654,17 @@ impl Batch {
         )
     }
 
-    pub(super) fn flush(&mut self, painter: &egui::Painter) {
-        if !self.bytes.is_empty() {
-            self.pipeline.paint(
-                painter,
-                self.atlas.texture.clone(),
-                std::mem::take(&mut self.bytes),
-            );
-        }
+    pub(super) fn texture_id(&self) -> egui::TextureId {
+        self.atlas.texture.id()
+    }
+
+    pub(super) fn take_instances(&mut self) -> Option<Arc<Vec<u8>>> {
+        (!self.bytes.is_empty()).then(|| Arc::new(std::mem::take(&mut self.bytes)))
+    }
+
+    pub(super) fn paint(&self, painter: &egui::Painter, instances: Arc<Vec<u8>>) {
+        self.pipeline
+            .paint(painter, self.atlas.texture.clone(), instances);
     }
 }
 

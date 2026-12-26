@@ -254,6 +254,8 @@ impl Terminal {
         });
 
         Self {
+            #[cfg(target_os = "linux")]
+            glyph_cache: None,
             display,
             size,
             input,
