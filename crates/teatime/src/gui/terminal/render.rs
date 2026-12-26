@@ -1,0 +1,768 @@
+//! Cell geometry, glyph layout and painting for the terminal grid and block cursor.
+
+use std::{ops::Range, sync::Arc};
+
+use eframe::egui::{
+    self, Color32, FontId, Pos2, Rect, Shape, Stroke, Vec2, emath::GuiRounding as _, pos2,
+    text::LayoutJob, vec2,
+};
+use teatime_protocol::{HyperlinkSpan, MAX_COLS, MAX_ROWS, Size};
+use vt100::{Color, Screen};
+
+use super::{SearchMatch, rgb, rows::RowSource};
+use crate::config::{self, Theme};
+
+const PRINTABLE_ASCII: usize = (b'~' - b' ' + 1) as usize;
+
+#[derive(Clone, Copy)]
+struct ResolvedCell<'a> {
+    contents: &'a str,
+    fg: Color32,
+    bg: Option<Color32>,
+    bold: bool,
+    italic: bool,
+    underline: bool,
+    wide: bool,
+    wide_continuation: bool,
+}
+
+impl ResolvedCell<'_> {
+    fn has_foreground(&self) -> bool {
+        !self.wide_continuation
+            && !self.contents.is_empty()
+            && (self.contents != " " || self.underline)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct BgRun {
+    start_col: u16,
+    end_col: u16,
+    color: Color32,
+}
+
+// Keep sizes and hit tests in the same units as the renderer. FreeType uses
+// integral physical pixels, egui keeps its existing fractional point metrics.
+#[derive(Clone, Copy)]
+pub(super) struct CellGrid {
+    pub(super) bounds: Rect,
+    pub(super) step: Vec2,
+    pub(super) scale: f32,
+}
+
+impl CellGrid {
+    pub(super) fn size(self) -> Size {
+        let cells = self.bounds.size() / self.step;
+        Size::new(
+            cells.y.floor().clamp(1.0, f32::from(MAX_ROWS)) as u16,
+            cells.x.floor().clamp(1.0, f32::from(MAX_COLS)) as u16,
+        )
+        .unwrap_or(Size::DEFAULT)
+    }
+
+    pub(super) fn position(self, pointer: Pos2) -> (u16, u16) {
+        let offset = (pointer * self.scale - self.bounds.min) / self.step;
+        (offset.y as u16, offset.x as u16)
+    }
+
+    pub(super) fn clamped_position(self, pointer: Pos2, screen: &Screen) -> (u16, u16) {
+        let (row, col) = self.position(pointer);
+        let (rows, cols) = screen.size();
+        (row.min(rows.get() - 1), col.min(cols.get() - 1))
+    }
+}
+
+pub(super) struct CellText<'a> {
+    #[cfg(target_os = "linux")]
+    pub(super) batch: Option<crate::gui::freetype::Batch>,
+    font: &'a FontId,
+    bold_font: FontId,
+    ascii: [Option<CellGalley>; 4 * PRINTABLE_ASCII],
+    shapes: Vec<Shape>,
+}
+
+impl<'a> CellText<'a> {
+    pub(super) fn new(font: &'a FontId) -> Self {
+        Self {
+            font,
+            #[cfg(target_os = "linux")]
+            batch: None,
+            bold_font: crate::gui::fonts::bold_id(font.size),
+            ascii: [const { None }; 4 * PRINTABLE_ASCII],
+            shapes: Vec::new(),
+        }
+    }
+
+    pub(super) fn grid(&self, painter: &egui::Painter, bounds: Rect, line_height: f32) -> CellGrid {
+        #[cfg(target_os = "linux")]
+        if let Some(batch) = &self.batch {
+            let scale = painter.pixels_per_point();
+            return CellGrid {
+                bounds: (bounds * scale).round(),
+                step: batch.cell_pixels(),
+                scale,
+            };
+        }
+        let width = painter
+            .layout_no_wrap("M".into(), self.font.clone(), Color32::WHITE)
+            .size()
+            .x
+            .max(1.0);
+        CellGrid {
+            bounds,
+            step: vec2(width, (self.font.size * line_height).max(self.font.size)),
+            scale: 1.0,
+        }
+    }
+
+    fn galley(&mut self, painter: &egui::Painter, cell: &ResolvedCell<'_>) -> CellGalley {
+        let layout = || {
+            layout_styled_text(
+                painter,
+                cell.contents,
+                self.font,
+                &self.bold_font,
+                cell.bold,
+                cell.italic,
+            )
+        };
+        // Share layouts across cells and foreground colors in this pane's paint pass.
+        if let [byte @ b' '..=b'~'] = cell.contents.as_bytes() {
+            let style = 2 * usize::from(cell.bold) + usize::from(cell.italic);
+            let index = 4 * usize::from(*byte - b' ') + style;
+            return self.ascii[index].get_or_insert_with(layout).clone();
+        }
+        layout()
+    }
+
+    fn flush_shapes(&mut self, painter: &egui::Painter) {
+        #[cfg(target_os = "linux")]
+        if let Some(batch) = &mut self.batch {
+            batch.flush(painter);
+        }
+        if !self.shapes.is_empty() {
+            painter.extend(self.shapes.drain(..));
+        }
+    }
+}
+
+#[derive(Clone)]
+struct CellGalley {
+    galley: Arc<egui::Galley>,
+    synthetic_bold: bool,
+}
+
+impl CellGalley {
+    fn shapes(self, pos: Pos2, color: Color32, scale: f32) -> impl Iterator<Item = Shape> {
+        let overprint = self.synthetic_bold.then(|| {
+            // egui snaps each shape separately. Start from the snapped origin and
+            // offset by whole physical pixels so the two copies never coincide.
+            let offset = (0.45 * scale).round().max(1.0) / scale;
+            Shape::galley(
+                pos.round_to_pixels(scale) + vec2(offset, 0.0),
+                self.galley.clone(),
+                color,
+            )
+        });
+        std::iter::once(Shape::galley(pos, self.galley, color)).chain(overprint)
+    }
+}
+
+pub(super) struct RowRenderContext<'a> {
+    pub(super) vrow: u16,
+    pub(super) global_line: u32,
+    pub(super) theme: &'a Theme,
+    pub(super) selection: Option<Range<u16>>,
+    pub(super) selection_background: Option<config::Rgb>,
+    pub(super) search: Option<(&'a [SearchMatch], usize)>,
+    pub(super) row_links: &'a [HyperlinkSpan],
+    pub(super) hover_link: Option<&'a HyperlinkSpan>,
+}
+
+fn resolve_cell<'a>(
+    source: &'a RowSource<'a>,
+    col: u16,
+    ctx: &RowRenderContext<'_>,
+) -> Option<ResolvedCell<'a>> {
+    let RowRenderContext {
+        vrow,
+        global_line,
+        theme,
+        ref selection,
+        selection_background,
+        search,
+        row_links,
+        hover_link,
+    } = *ctx;
+    let (contents, fg_raw, bg_raw, bold, dim, italic, mut underline, inverse, wide, wide_cont) =
+        match source {
+            RowSource::Live(screen, row) => {
+                let c = screen.cell(*row, col)?;
+                (
+                    c.contents(),
+                    c.fgcolor(),
+                    c.bgcolor(),
+                    c.bold(),
+                    c.dim(),
+                    c.italic(),
+                    c.underline(),
+                    c.inverse(),
+                    c.is_wide(),
+                    c.is_wide_continuation(),
+                )
+            }
+            RowSource::Scrollback(Some(row)) => {
+                let c = row.cells.get(usize::from(col))?;
+                (
+                    c.contents.as_str(),
+                    c.fg,
+                    c.bg,
+                    c.bold,
+                    c.dim,
+                    c.italic,
+                    c.underline,
+                    c.inverse,
+                    c.wide,
+                    c.wide_continuation,
+                )
+            }
+            RowSource::Scrollback(None) => return None,
+        };
+
+    let selected = selection
+        .as_ref()
+        .is_some_and(|columns| columns.contains(&col));
+    let search_hit = search.and_then(|(matches, active_idx)| {
+        matches.iter().enumerate().find_map(|(i, hit)| {
+            (hit.line == global_line && col >= hit.col && col < hit.col.saturating_add(hit.len))
+                .then_some(i == active_idx)
+        })
+    });
+
+    let mut fg = terminal_color(fg_raw, theme.foreground, theme);
+    let mut bg_color = terminal_color(bg_raw, theme.background, theme);
+    if inverse {
+        std::mem::swap(&mut fg, &mut bg_color);
+    }
+    if let Some(is_current) = search_hit {
+        bg_color = if is_current {
+            rgb(theme.palette[3])
+        } else {
+            rgb(theme.palette[3]).gamma_multiply(0.45)
+        };
+        if is_current {
+            fg = rgb(theme.background);
+        }
+    }
+    if dim {
+        fg = fg.gamma_multiply(0.65);
+    }
+    if selected {
+        if let Some(background) = selection_background {
+            bg_color = rgb(background);
+        } else {
+            std::mem::swap(&mut fg, &mut bg_color);
+        }
+    }
+    if hover_link
+        .is_some_and(|link| link.row == vrow && col >= link.start_col && col < link.end_col)
+        || row_links
+            .iter()
+            .any(|link| link.row == vrow && col >= link.start_col && col < link.end_col)
+    {
+        underline = true;
+    }
+
+    let bg = (selected || search_hit.is_some() || inverse || bg_raw != Color::Default)
+        .then_some(bg_color);
+
+    Some(ResolvedCell {
+        contents,
+        fg,
+        bg,
+        bold,
+        italic,
+        underline,
+        wide,
+        wide_continuation: wide_cont,
+    })
+}
+
+fn build_background_runs(cells: &[Option<ResolvedCell<'_>>]) -> Vec<BgRun> {
+    let mut bg_runs: Vec<BgRun> = Vec::new();
+
+    for (idx, cell) in cells.iter().enumerate() {
+        let col = idx as u16;
+        let Some(cell) = cell else {
+            continue;
+        };
+        if cell.wide_continuation {
+            continue;
+        }
+        let span_end = col.saturating_add(if cell.wide { 2 } else { 1 });
+        if let Some(bg) = cell.bg {
+            if let Some(last) = bg_runs.last_mut()
+                && last.color == bg
+                && last.end_col == col
+            {
+                last.end_col = span_end;
+            } else {
+                bg_runs.push(BgRun {
+                    start_col: col,
+                    end_col: span_end,
+                    color: bg,
+                });
+            }
+        }
+    }
+    bg_runs
+}
+
+// vt100 stores a ZWJ with the preceding wide cell. Present adjacent
+// components together only when their original paint spans are compatible.
+#[cfg(target_os = "linux")]
+fn joined_emoji(
+    cells: &[Option<ResolvedCell<'_>>],
+    col: u16,
+    cursor: Option<u16>,
+) -> Option<(String, u16)> {
+    let first = cells.get(usize::from(col))?.as_ref()?;
+    if !first.wide || !first.contents.ends_with('\u{200d}') {
+        return None;
+    }
+    let mut joined = first.contents.to_owned();
+    let mut end = col.checked_add(2)?;
+    while joined.ends_with('\u{200d}') {
+        let next = cells.get(usize::from(end))?.as_ref()?;
+        if !next.wide
+            || next.wide_continuation
+            || next.contents.is_empty()
+            || joined.len() + next.contents.len() > crate::gui::freetype::MAX_TEXT
+            || (
+                first.fg,
+                first.bg,
+                first.bold,
+                first.italic,
+                first.underline,
+            ) != (next.fg, next.bg, next.bold, next.italic, next.underline)
+        {
+            return None;
+        }
+        joined.push_str(next.contents);
+        end = end.checked_add(2)?;
+    }
+    if usize::from(end) > cells.len() || cursor.is_some_and(|c| (col..end).contains(&c)) {
+        return None;
+    }
+    Some((joined, end))
+}
+
+pub(super) fn render_row(
+    painter: &egui::Painter,
+    origin: Pos2,
+    cell_size: Vec2,
+    cols: u16,
+    source: &RowSource<'_>,
+    ctx: &RowRenderContext<'_>,
+    text: &mut CellText<'_>,
+) {
+    let cells: Vec<_> = (0..cols)
+        .map(|col| resolve_cell(source, col, ctx))
+        .collect();
+    for bg in build_background_runs(&cells) {
+        let rect = cell_span_rect(origin, cell_size, ctx.vrow, bg.start_col, bg.end_col);
+        painter.rect_filled(rect, 0, bg.color);
+    }
+
+    let scale = painter.pixels_per_point();
+    // Anchor each cell before egui rounds its text position to physical pixels.
+    // A color change must never move the text relative to the column.
+    let mut col = 0;
+    while col < cols {
+        let Some(cell) = cells[usize::from(col)].filter(ResolvedCell::has_foreground) else {
+            col += 1;
+            continue;
+        };
+        #[cfg(target_os = "linux")]
+        if text.batch.is_some() && cell.wide && cell.contents.ends_with('\u{200d}') {
+            let cursor = match source {
+                RowSource::Live(screen, row)
+                    if !screen.hide_cursor() && screen.cursor_position().0 == *row =>
+                {
+                    Some(screen.cursor_position().1)
+                }
+                _ => None,
+            };
+            if let Some((joined, end)) = joined_emoji(&cells, col, cursor) {
+                let rect = cell_span_rect(origin, cell_size, ctx.vrow, col, end);
+                let joined = ResolvedCell {
+                    contents: &joined,
+                    ..cell
+                };
+                paint_cell_foreground(painter, rect, cell_size.y, scale, &joined, text);
+                col = end;
+                continue;
+            }
+        }
+        let end_col = col + if cell.wide { 2 } else { 1 };
+        let rect = cell_span_rect(origin, cell_size, ctx.vrow, col, end_col);
+        paint_cell_foreground(painter, rect, cell_size.y, scale, &cell, text);
+        col += 1;
+    }
+    text.flush_shapes(painter);
+}
+
+pub(super) fn render_block_cursor(
+    painter: &egui::Painter,
+    origin: Pos2,
+    cell_size: Vec2,
+    screen: &Screen,
+    ctx: &RowRenderContext<'_>,
+    color: Color32,
+    text: &mut CellText<'_>,
+) {
+    let cols = screen.size().1.get();
+    // The parser can report the column just past the right margin while waiting to wrap.
+    let mut col = screen.cursor_position().1.min(cols - 1);
+    let source = RowSource::Live(screen, ctx.vrow);
+    let mut cell = resolve_cell(&source, col, ctx);
+    if cell.is_some_and(|cell| cell.wide_continuation)
+        && let Some(previous) = col.checked_sub(1)
+        && let Some(lead) = resolve_cell(&source, previous, ctx).filter(|cell| cell.wide)
+    {
+        col = previous;
+        cell = Some(lead);
+    }
+
+    let width = if cell.is_some_and(|cell| cell.wide) {
+        2
+    } else {
+        1
+    };
+    let rect = cell_span_rect(origin, cell_size, ctx.vrow, col, (col + width).min(cols));
+    let scale = painter.pixels_per_point();
+    let bounds = rect.round_to_pixels(scale);
+    let cursor = painter.with_clip_rect(bounds);
+    if ctx.selection_background.is_none()
+        && ctx
+            .selection
+            .as_ref()
+            .is_some_and(|span| span.contains(&col))
+        && let Some(cell) = cell
+    {
+        // Keep both selected colors visible under the cursor.
+        let outline = if cell.bg == Some(color) {
+            cell.fg
+        } else {
+            color
+        };
+        cursor.rect_stroke(
+            bounds,
+            0,
+            Stroke::new(1.0, outline),
+            egui::StrokeKind::Inside,
+        );
+        return;
+    }
+    cursor.rect_filled(bounds, 0, color);
+    if let Some(mut cell) = cell.filter(ResolvedCell::has_foreground) {
+        // Keep the original rectangle for layout. Only the overlay's color and clip change.
+        cell.fg = rgb(ctx.theme.background);
+        paint_cell_foreground(&cursor, rect, cell_size.y, scale, &cell, text);
+        text.flush_shapes(&cursor);
+    }
+}
+
+fn paint_cell_foreground(
+    painter: &egui::Painter,
+    rect: Rect,
+    cell_height: f32,
+    scale: f32,
+    cell: &ResolvedCell<'_>,
+    text: &mut CellText<'_>,
+) {
+    if !cell.contents.is_ascii() {
+        // Graphics can draw immediately using a different clip rectangle.
+        text.flush_shapes(painter);
+        if paint_cell_graphic(
+            painter,
+            rect,
+            cell.contents,
+            text.font,
+            cell.fg,
+            cell.bold,
+            cell.italic,
+        ) {
+            if cell.underline {
+                painter.hline(
+                    rect.x_range(),
+                    rect.bottom() - 1.0,
+                    Stroke::new(1.0, cell.fg),
+                );
+            }
+            return;
+        }
+    }
+    #[cfg(target_os = "linux")]
+    if let Some(batch) = &mut text.batch {
+        let style = crate::gui::freetype::Style {
+            color: cell.fg,
+            bold: cell.bold,
+            italic: cell.italic,
+        };
+        if batch.push(painter.ctx(), cell.contents, rect, style) {
+            if cell.underline {
+                text.shapes.push(Shape::hline(
+                    rect.round_to_pixels(scale).x_range(),
+                    rect.bottom() - 1.0,
+                    Stroke::new(1.0, cell.fg),
+                ));
+            }
+            return;
+        }
+        batch.flush(painter);
+    }
+    let layout = text.galley(painter, cell);
+    #[cfg(target_os = "linux")]
+    if text.batch.is_some() {
+        // Bitmap emoji, variable weights, missing glyphs and oversized ink
+        // use egui inside the exact same physical cell or wide-cell span.
+        let bounds = rect.round_to_pixels(scale);
+        let painter = painter.with_clip_rect(bounds);
+        let mut layout = layout;
+        let mut ink = layout.galley.mesh_bounds;
+        if ink.is_positive() && (ink.width() > bounds.width() || ink.height() > bounds.height()) {
+            let mut font = text.font.clone();
+            font.size *= (bounds.size() / ink.size()).min_elem();
+            layout = layout_styled_text(
+                &painter,
+                cell.contents,
+                &font,
+                &crate::gui::fonts::bold_id(font.size),
+                cell.bold,
+                cell.italic,
+            );
+            ink = layout.galley.mesh_bounds;
+        }
+        if ink.is_positive() {
+            let origin = bounds.center() - ink.center().to_vec2();
+            painter.extend(layout.shapes(origin.round_to_pixels(scale), cell.fg, scale));
+        }
+        if cell.underline {
+            painter.hline(
+                bounds.x_range(),
+                bounds.bottom() - 1.,
+                Stroke::new(1., cell.fg),
+            );
+        }
+        return;
+    }
+    let galley = &layout.galley;
+    let top = rect.top() + ((cell_height - galley.size().y) / 2.0).max(0.0);
+    let pos = pos2(rect.left(), top);
+    if cell.underline
+        && let Some(row) = galley.rows.first()
+        && let Some(glyph) = row.glyphs.first()
+    {
+        // End underlines at the same pixel boundary as the next cell.
+        let y = top.round_to_pixels(scale) + row.pos.y + glyph.font_rect().bottom();
+        text.shapes.push(Shape::hline(
+            rect.round_to_pixels(scale).x_range(),
+            y,
+            Stroke::new(1.0, cell.fg),
+        ));
+    }
+    if !galley.is_empty() {
+        text.shapes.extend(layout.shapes(pos, cell.fg, scale));
+    }
+}
+
+fn layout_styled_text(
+    painter: &egui::Painter,
+    text: &str,
+    font: &FontId,
+    bold_font: &FontId,
+    bold: bool,
+    italic: bool,
+) -> CellGalley {
+    let native_bold = bold
+        && painter.fonts_mut(|fonts| {
+            fonts.definitions().families.contains_key(&bold_font.family)
+                && fonts.has_glyphs(bold_font, text)
+        });
+    let font = if native_bold { bold_font } else { font };
+    let galley = layout_terminal_text(painter, text, font, italic);
+    let synthetic_bold = bold
+        && !native_bold
+        && !galley
+            .rows
+            .iter()
+            .any(|row| row.glyphs.iter().any(|glyph| glyph.is_color));
+    CellGalley {
+        galley,
+        synthetic_bold,
+    }
+}
+
+fn layout_terminal_text(
+    painter: &egui::Painter,
+    text: &str,
+    font: &FontId,
+    italic: bool,
+) -> Arc<egui::Galley> {
+    let color = Color32::PLACEHOLDER;
+    if italic {
+        let format = egui::TextFormat {
+            font_id: font.clone(),
+            color,
+            italics: true,
+            ..Default::default()
+        };
+        painter.layout_job(LayoutJob::single_section(text.to_owned(), format))
+    } else {
+        painter.layout_no_wrap(text.to_owned(), font.clone(), color)
+    }
+}
+
+fn paint_cell_graphic(
+    painter: &egui::Painter,
+    rect: Rect,
+    text: &str,
+    font: &FontId,
+    color: Color32,
+    bold: bool,
+    italic: bool,
+) -> bool {
+    if text.is_ascii() {
+        return false;
+    }
+    let scale = painter.pixels_per_point();
+    match text {
+        "▀" | "▄" | "█" => {
+            let middle = rect.center().y.round_to_pixels(scale);
+            let mut block = rect.round_to_pixels(scale);
+            match text {
+                "▀" => block.max.y = middle,
+                "▄" => block.min.y = middle,
+                _ => {}
+            }
+            painter.rect_filled(block, 0, color);
+        }
+        "\u{e0b0}" | "\u{e0b2}" => {
+            let rect = rect.round_to_pixels(scale);
+            let points = if text == "\u{e0b0}" {
+                [rect.left_top(), rect.right_center(), rect.left_bottom()]
+            } else {
+                [rect.right_top(), rect.right_bottom(), rect.left_center()]
+            };
+            painter
+                .with_clip_rect(rect)
+                .add(egui::Shape::convex_polygon(
+                    points.into(),
+                    color,
+                    Stroke::NONE,
+                ));
+        }
+        "\u{e0a0}" | "\u{e0a1}" | "\u{e0a2}" | "\u{e0a3}" => {
+            // Powerline icons can inherit a taller line box from the chosen font.
+            let rect = rect.round_to_pixels(scale);
+            let layout_at_size = |font: &FontId| {
+                let bold_font = crate::gui::fonts::bold_id(font.size);
+                layout_styled_text(painter, text, font, &bold_font, bold, italic)
+            };
+            let mut layout = layout_at_size(font);
+            if layout.galley.mesh_bounds.height() > rect.height() {
+                let mut fitted = font.clone();
+                fitted.size *= rect.height() / layout.galley.mesh_bounds.height();
+                layout = layout_at_size(&fitted);
+            }
+            let galley = &layout.galley;
+            if galley.mesh_bounds.is_positive() {
+                let x = rect.left() + (rect.width() - galley.size().x) / 2.0;
+                let y = rect.center().y - galley.mesh_bounds.center().y;
+                let painter = painter.with_clip_rect(Rect::from_min_max(
+                    pos2(painter.clip_rect().left(), rect.top()),
+                    pos2(painter.clip_rect().right(), rect.bottom()),
+                ));
+                painter.extend(layout.shapes(pos2(x, y), color, scale));
+            }
+        }
+        _ => {
+            return crate::gui::box_drawing::paint(painter, rect, text, font.size, color)
+                || paint_braille_fallback(painter, rect, text, font, color, bold, italic);
+        }
+    }
+    true
+}
+
+fn paint_braille_fallback(
+    painter: &egui::Painter,
+    rect: Rect,
+    text: &str,
+    font: &FontId,
+    color: Color32,
+    bold: bool,
+    italic: bool,
+) -> bool {
+    let mut chars = text.chars();
+    let Some(glyph @ '\u{2800}'..='\u{28ff}') = chars.next() else {
+        return false;
+    };
+    if chars.next().is_some() || painter.fonts_mut(|fonts| fonts.has_glyph(font, glyph)) {
+        return false;
+    }
+
+    let dots = u32::from(glyph) - 0x2800;
+    let pitch = vec2(rect.width() / 2.0, rect.height() / 4.0);
+    let radius = pitch.x.min(pitch.y) * if bold { 0.27 } else { 0.22 };
+    // Unicode numbers the first three dots down each column, then the bottom pair.
+    for (row, masks) in [[1, 8], [2, 16], [4, 32], [64, 128]]
+        .into_iter()
+        .enumerate()
+    {
+        let row = row as f32;
+        let slant = if italic { (1.5 - row) * 0.12 } else { 0.0 };
+        for (col, mask) in masks.into_iter().enumerate() {
+            if dots & mask != 0 {
+                let center =
+                    rect.min + vec2((col as f32 + 0.5 + slant) * pitch.x, (row + 0.5) * pitch.y);
+                painter.circle_filled(center, radius, color);
+            }
+        }
+    }
+    true
+}
+
+fn terminal_color(color: Color, default: config::Rgb, theme: &Theme) -> Color32 {
+    match color {
+        Color::Default => rgb(default),
+        Color::Rgb(r, g, b) => Color32::from_rgb(r, g, b),
+        Color::Idx(index @ 0..=15) => rgb(theme.palette[usize::from(index)]),
+        Color::Idx(index @ 16..=231) => {
+            let index = index - 16;
+            let component = |value| if value == 0 { 0 } else { 55 + value * 40 };
+            Color32::from_rgb(
+                component(index / 36),
+                component(index / 6 % 6),
+                component(index % 6),
+            )
+        }
+        Color::Idx(index) => Color32::from_gray(8 + (index - 232) * 10),
+    }
+}
+
+pub(super) fn cell_span_rect(
+    origin: Pos2,
+    cell: Vec2,
+    row: u16,
+    start_col: u16,
+    end_col: u16,
+) -> Rect {
+    Rect::from_min_max(
+        origin + vec2(f32::from(start_col) * cell.x, f32::from(row) * cell.y),
+        origin + vec2(f32::from(end_col) * cell.x, (f32::from(row) + 1.0) * cell.y),
+    )
+}
+
+#[cfg(test)]
+mod tests;

@@ -1,7 +1,20 @@
-use super::*;
-use crate::storage::tests::Temp;
-use teatime_protocol::{MULTIPLEX, SERVER_CONTROL, SplitAxis};
-use tokio::time::{sleep, timeout};
+use std::{path::PathBuf, time::Duration};
+
+use teatime_protocol::{
+    ANSI_DISPLAY, ErrorCode, HISTORY, MULTIPLEX, SCROLLBACK, SERVER_CONTROL, SplitAxis,
+    WORKING_DIRECTORY,
+};
+use tokio::{
+    runtime::Handle,
+    time::{sleep, timeout},
+};
+
+use super::{rows::RenderedRow, *};
+use crate::{
+    client::{self, AttachTarget, Client, IO_TIMEOUT, Target},
+    gui::layout::Session,
+    storage::tests::Temp,
+};
 
 async fn control(connection: &Connection, message: Message) -> Message {
     let mut client = Client::connect_with_timeout(
