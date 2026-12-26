@@ -17,9 +17,9 @@ panes, and scrollback across local shells, remote SSH hosts, and AI coding agent
 
 No Electron. No tmux wrapper. Just one persistent workspace.
 
-![Teatime desktop running Neovim, OpenAI Codex, and Antigravity CLI in split panes](docs/assets/teatime-desktop.png)
+![Teatime desktop running OpenCode, Antigravity CLI, and Neovim in split panes](docs/assets/teatime-desktop.png)
 
-*Neovim, OpenAI Codex, and Antigravity CLI side by side in a single persistent Teatime workspace.*
+*OpenCode, Antigravity CLI, and Neovim side by side in a single persistent Teatime workspace.*
 
 - **Persistent by design:** Named sessions, windows, and split panes live in `teatimed` with their own PTYs and scrollback. Detach, close the window, or reconnect later right where you left off.
 - **Native desktop + headless CLI:** Native Wayland/X11 GUI with tabs, split panes, and a collapsible host sidebar, paired with a zero-graphics static musl binary for servers.
