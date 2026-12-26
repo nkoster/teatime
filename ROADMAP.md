@@ -1,11 +1,16 @@
 # Teatime roadmap
 
-**Pre-release · v0.1.10 · Roadmap updated 2026-12-24**
+**Latest pre-release · v0.1.10 · Roadmap updated 2026-12-26**
 
 The next milestone is to validate one Linux release candidate on **x86_64
 and aarch64**. The desktop, headless CLI and daemon are available for
 testing. The [support matrix](docs/packaging.md#support-matrix) describes
 what has been verified for each platform and transport.
+
+Since v0.1.10, the daemon [rewraps completed output on resize](#p3-terminal-and-scrollback)
+and the desktop refreshes scrollback and clears stale selections. The
+[GUI refactoring](#p12-maintenance-and-performance) is complete. Executable
+protocol examples and input latency measurements remain open.
 
 | Milestone | Status | Scope |
 | --- | --- | --- |
@@ -13,9 +18,9 @@ what has been verified for each platform and transport.
 | [P9](#p9-reliability-and-release-preparation) | Implemented in v0.1.6 | Correctness fixes, installer, documentation and candidate workflow |
 | [P10](#p10-linux-release-validation) | Open | Validate the candidate packages and record the joint release decision |
 | [P11](#p11-history-and-unicode-search) | Implemented in v0.1.9 | Stable History results during output and equivalent Unicode spellings |
-| [P12](#p12-maintenance-and-performance) | Proposed | Protocol examples, GUI maintenance and latency measurements |
+| [P12](#p12-maintenance-and-performance) | In progress | GUI refactoring complete, protocol examples and latency measurements open |
 | [P13](#p13-additional-platforms) | Proposed | Native macOS and FreeBSD validation |
-| [P14](#p14-terminal-font-rendering) | Linux display matrix verified | Match Terminator on Linux and evaluate readability and rendering performance |
+| [P14](#p14-terminal-font-rendering) | X11 matrix verified | Physical display transitions, readability and rendering performance still to test |
 
 [PROJECT.md](PROJECT.md) describes the design goals and the
 [development phases](docs/roadmap.md) give the high-level sequence.
@@ -53,6 +58,8 @@ macOS and FreeBSD have packaging scripts and remain unsupported.
 - [ ] **Run interactive applications.** Exercise Bash, Zsh, Vim, Neovim,
   less, htop and interactive SSH. Check resize, alternate screen, mouse input,
   wide characters, paste and restoration of the original TTY settings.
+  At an idle shell prompt, narrow and widen the window after `ls -l`.
+  Check [line wrapping, scrollback and selection](#p3-terminal-and-scrollback).
 - [ ] **Exercise concurrent clients.** Mix viewport sizes, scroll during
   output and disconnect a client. Race session termination against splits
   and new windows. Check the surviving viewports, shell cleanup, immediate
@@ -221,8 +228,29 @@ describes the server-owned history buffer, terminal metadata and rendering
 trade-offs. The daemon retains 10,000 rows per pane by default, configurable
 from 0 to 50,000, with a 16 MiB limit on stored row data per pane.
 
+**Selection and resize**
+
+- **v0.1.10.** Double-clicking a word selects it across visible soft wraps.
+  In scrollback this requires negotiated `SCROLLBACK_WRAPS` and a matching
+  wrap width. Explicit newlines remain word boundaries. See
+  [ADR 0028](docs/adr/0028-scrollback-wraps.md).
+- **Since v0.1.10.** On the primary screen, the daemon rewraps completed
+  output above the active logical line and restores recent history as
+  space opens up. The shell controls the input line. The alternate screen
+  keeps its physical layout. If restoration could reuse line numbers, the
+  daemon invalidates the pending History stream. [ADR 0029](docs/adr/0029-primary-screen-reflow.md)
+  documents the limits on history restoration.
+- The desktop checks both rows and columns before reusing a cached
+  [scrollback page](crates/teatime/src/gui/terminal/scrollback.rs) or
+  accepting a reply. A width change clears the selection so copying
+  cannot use stale coordinates.
+
 **Acceptance criteria**
 
+- Narrow and widen a pane after a command finishes. Check explicit line
+  breaks, wide glyphs, styles and restored rows in the
+  [resize snapshots](crates/teatimed/tests/headless.rs). Resize while
+  scrolled back, then [select and copy the rewrapped text](crates/teatime/src/gui/terminal/selection/tests.rs).
 - Exercise keyboard and wheel scrolling, styled history, selection and copy.
   Search retained rows and the live screen with exact, case-insensitive
   and regex queries. Verify bounded matches, forward and reverse navigation,
@@ -372,7 +400,7 @@ attachment or resize.
 Terminator-compatible shortcuts alongside the configurable prefix. The
 [default binding tables](docs/configuration.md#default-keybindings) list
 the individual chords. The [binding engine](crates/teatime-config/src/keybind.rs)
-and [desktop dispatcher](crates/teatime/src/gui/mod.rs) share the action catalog.
+and [desktop dispatcher](crates/teatime/src/gui/actions.rs) share the action catalog.
 
 **Acceptance criteria**
 
@@ -459,10 +487,13 @@ the protocol decision, compatibility limits and search benchmarks.
 
 ## P12 Maintenance and performance
 
+- [x] Split the desktop and terminal modules while preserving layout,
+  input and attachment regression tests. Commit `b1ec9c2` separated
+  [desktop controls, sessions and window rendering](crates/teatime/src/gui/mod.rs).
+  Commit `63ef0e2` separated [terminal input, rendering, scrollback,
+  selection and attachment handling](crates/teatime/src/gui/terminal.rs).
 - [ ] Add executable [protocol](docs/protocol.md) examples and run them in
   CI alongside the existing documentation checks.
-- [ ] Split the largest desktop module into smaller units while preserving
-  the existing layout, input and attachment regression tests.
 - [ ] Measure median and 95th-percentile latency from input to visible
   output with multiple clients and concurrent searches. Compare builds on
   the same host before changing scheduling or copying. The existing
