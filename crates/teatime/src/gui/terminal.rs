@@ -425,7 +425,7 @@ impl ScrollbackCache {
     fn covers(&self, top: u64, rows: u16, cols: u16) -> bool {
         let Some(request) = self
             .request
-            .filter(|req| req.cols == cols && req.rows >= rows)
+            .filter(|req| req.cols == cols && req.rows == rows)
         else {
             return false;
         };
@@ -564,6 +564,7 @@ impl ScrollViewport {
         if let Some(delivered) = incoming.request
             && delivered.epoch == request.epoch
             && delivered.cols == cols
+            && delivered.rows == rows
         {
             let top = match request.position {
                 ScrollbackPosition::Line(top) if incoming.includes_live => top,
@@ -623,7 +624,7 @@ pub struct Terminal {
 enum SelectionSpan {
     /// Endpoints relative to the live screen (`0..rows`) before scrolling into scrollback.
     Live { anchor: (u16, u16), end: (u16, u16) },
-    /// Endpoints in monotonic absolute line numbers from `ScrollbackPage`.
+    /// Endpoints in absolute line numbers from `ScrollbackPage`.
     /// `live` records the `page.live` line number used to map live rows when `scroll.top == None`.
     Absolute {
         anchor: (u64, u16),
@@ -1794,8 +1795,8 @@ impl Terminal {
             return;
         };
         if selection.cols != 0 && selection.cols != cols {
-            selection.captured_rows.clear();
-            selection.cols = cols;
+            self.clear_selection();
+            return;
         }
         match (selection.span, self.scroll.top) {
             (SelectionSpan::Live { .. }, None) => {}
