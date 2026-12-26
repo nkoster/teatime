@@ -208,6 +208,48 @@ impl Row {
         self.cells.resize(len, crate::Cell::DEFAULT);
     }
 
+    /// Append the occupied part of a physical row, including any clipped cells.
+    /// Padding before a wide glyph at the margin belongs to the old layout.
+    pub fn append_to_line(&self, line: &mut Vec<crate::Cell>) {
+        let start = line.len();
+        line.extend(self.cells_with_clipped(true).cloned());
+        while line.len() > start && line.last() == Some(&crate::Cell::DEFAULT) {
+            line.pop();
+        }
+    }
+
+    /// Split one logical line at cell boundaries. The caller supplies at least
+    /// two columns so a wide glyph can always fit on a fresh row.
+    pub fn wrap_line(mut line: &[crate::Cell], cols: u16) -> impl Iterator<Item = Self> + '_ {
+        let mut finished = false;
+        core::iter::from_fn(move || {
+            if finished {
+                return None;
+            }
+            let mut end = line.len().min(usize::from(cols));
+            if line.get(end).is_some_and(crate::Cell::is_wide_continuation) {
+                end -= 1;
+            }
+            let mut row = Self::new(cols);
+            row.cells[..end].clone_from_slice(&line[..end]);
+            line = &line[end..];
+            finished = line.is_empty();
+            // A tab or cursor movement can leave a gap across the new margin.
+            // Keep those columns distinguishable from unused padding in the
+            // snapshot, in history and on the next resize.
+            if !finished {
+                for cell in row.cells[..end].iter_mut().rev() {
+                    if cell.has_contents() || cell.is_wide_continuation() {
+                        break;
+                    }
+                    cell.set(' ', *cell.attrs());
+                }
+            }
+            row.wrap(!finished);
+            Some(row)
+        })
+    }
+
     /// Trims trailing blank cells from the row.
     pub fn trim(&mut self) {
         if self.clipped.is_some() {

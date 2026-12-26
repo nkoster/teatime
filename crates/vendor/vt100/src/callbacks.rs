@@ -88,6 +88,16 @@ pub trait Callbacks {
     /// [write]: crate::Screen::write_contents_formatted_basic
     #[allow(unused_variables)]
     fn on_scroll(&mut self, contents: crate::capture::RowContents<'_>, alternate_screen: bool) {}
+
+    /// Remove the newest history row for a growing primary screen. Return
+    /// basic formatted text and a width sufficient to replay it.
+    /// With `wrapped_only`, only take a row continuing into the next row.
+    fn pop_scrollback(
+        &mut self,
+        _wrapped_only: bool,
+    ) -> Option<(alloc::string::String, core::num::NonZeroU16)> {
+        None
+    }
 }
 
 impl Callbacks for () {}

@@ -1,5 +1,8 @@
 # ADR 0024 — Retain terminal cells when resizing
 
+[ADR 0029](0029-primary-screen-reflow.md) supersedes the clipping policy for
+completed lines on the primary screen.
+
 ## Context
 
 The daemon's terminal engine truncated each active row when its width shrank.

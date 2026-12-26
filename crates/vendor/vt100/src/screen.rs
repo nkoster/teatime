@@ -833,15 +833,10 @@ impl Screen {
         let pos = self.grid().pos();
         let size = self.grid().size();
 
-        // it doesn't make any sense to wrap if the last column in a row
-        // didn't already have contents. don't try to handle the case
-        // where a character wraps because there was only one column left
-        // in the previous row - literally everything handles this case
-        // differently, and this is tmux behavior (and also the
-        // simplest). i'm open to reconsidering this behavior, but only
-        // with a really good reason (xterm handles this by introducing
-        // the concept of triple width cells, which i really don't want
-        // to do).
+        // A wide glyph can wrap one column early, leaving a padding cell.
+        if width == 2 && pos.col == size.cols() - 1 {
+            return true;
+        }
         let mut wrap = false;
         if pos.col + width > size.cols() {
             let last_cell = self
@@ -997,6 +992,11 @@ impl<CB: crate::Callbacks> WrappedScreen<CB> {
             .set_size(crate::grid::Size { rows, cols }, |row| {
                 callbacks.on_scroll(crate::capture::RowContents(row), true);
             });
+    }
+
+    pub fn resize_reflow(&mut self, size: crate::grid::Size) {
+        self.screen.grid.reflow(size, &mut self.callbacks);
+        self.set_size_with_cb(size.rows, size.cols);
     }
 
     pub fn text(&mut self, c: char) {

@@ -48,7 +48,7 @@ impl Terminal {
     pub fn resize(&mut self, size: Size) {
         // The resize snapshot establishes a new display baseline for every client.
         self.0.callbacks_mut().finish_synchronized_output();
-        self.0.set_size(size.rows(), size.cols());
+        self.0.resize_reflow(size.rows(), size.cols());
         self.0.callbacks_mut().clear_hyperlinks();
     }
 
@@ -667,6 +667,7 @@ pub(crate) enum HistoryRequest {
         end: u64,
         live: u64,
         total: u32,
+        revision: u64,
     },
 }
 
@@ -685,6 +686,7 @@ struct HistoryRow {
 struct ScrollbackBuffer {
     rows: VecDeque<HistoryRow>,
     next_line: u64,
+    revision: u64,
     total_bytes: usize,
     max_lines: usize,
     max_bytes: usize,
@@ -695,6 +697,7 @@ impl ScrollbackBuffer {
         Self {
             rows: VecDeque::new(),
             next_line: 0,
+            revision: 0,
             total_bytes: 0,
             max_lines,
             max_bytes,
@@ -761,7 +764,13 @@ impl ScrollbackBuffer {
                 end,
                 live,
                 total,
-            } => (start, end, live, total),
+                revision,
+            } => {
+                if revision != self.revision {
+                    return None;
+                }
+                (start, end, live, total)
+            }
         };
         // Clamping here would silently substitute newer rows after eviction.
         if start < first || end > self.next_line {
@@ -779,6 +788,7 @@ impl ScrollbackBuffer {
             end: unread_end,
             live,
             total,
+            revision: self.revision,
         });
         Some(HistoryChunk {
             total,
@@ -947,6 +957,23 @@ impl vt100::Callbacks for State {
             self.title = sanitized;
             self.meta_dirty = true;
         }
+    }
+
+    fn pop_scrollback(&mut self, wrapped_only: bool) -> Option<(String, NonZeroU16)> {
+        let history = &mut self.scrollback;
+        if wrapped_only && history.rows.back()?.wrap_cols == 0 {
+            return None;
+        }
+        let row = history.rows.pop_back()?;
+        history.total_bytes -= row.formatted.len();
+        history.next_line -= 1;
+        // A subsequent scroll can reuse this coordinate for different text.
+        history.revision = history.revision.wrapping_add(1);
+        let width = row
+            .formatted
+            .len()
+            .clamp(1, usize::from(teatime_protocol::MAX_COLS));
+        Some((row.formatted, NonZeroU16::new(width as u16)?))
     }
 
     fn on_scroll(&mut self, contents: capture::RowContents<'_>, alternate_screen: bool) {
@@ -1345,11 +1372,13 @@ mod tests {
         terminal.resize(narrow);
         assert_eq!(
             terminal.capture(0, 4, false).2,
-            ["abcdefghij", "kl", "next", ""]
+            ["abcdefgh", "ijkl", "next", ""]
         );
         let mut client = vt100::Parser::new(narrow.rows(), narrow.cols(), 0);
         client.process(terminal.snapshot().as_bytes());
-        assert_eq!(client.screen().contents(), "abcdefgh\nkl\nnext");
+        assert_eq!(client.screen().contents(), "abcdefghijkl\nnext");
+        assert!(client.screen().row_wrapped(0));
+        assert!(!client.screen().row_wrapped(1));
 
         terminal.resize(wide);
         let mut client = vt100::Parser::new(wide.rows(), wide.cols(), 0);
@@ -1358,13 +1387,101 @@ mod tests {
     }
 
     #[test]
-    fn narrowed_rows_reach_scrollback_with_their_full_contents() {
+    fn resize_reflows_wide_glyphs_across_the_history_boundary() {
         let mut terminal = Terminal::new(Size::new(2, 12).unwrap());
-        terminal.advance("abc界\u{301}suffix\r\nnext".as_bytes(), false);
+        terminal.advance(
+            "abc\x1b[31m界\u{301}\x1b[m suffix\r\nnext".as_bytes(),
+            false,
+        );
         terminal.resize(Size::new(2, 4).unwrap());
-        terminal.advance(b"\r\nnew", false);
+        assert_eq!(terminal.history(3), "abc\n界\u{301} s\nuffi\n");
+        assert_eq!(terminal.0.screen().contents(), "x\nnext");
+        terminal.resize(Size::new(2, 12).unwrap());
+        assert_eq!(terminal.scrollback_len(), 0);
+        assert_eq!(terminal.scrollback_bytes(), 0);
+        let screen = terminal.0.screen();
+        assert_eq!(screen.contents(), "abc界\u{301} suffix\nnext");
+        assert_eq!(screen.cell(0, 3).unwrap().fgcolor(), vt100::Color::Idx(1));
+        assert_eq!(screen.cursor_position(), (1, 4));
+    }
 
-        assert_eq!(terminal.history(1), "abc界\u{301}suffix\n");
+    #[test]
+    fn resize_reflows_listing_before_prompt_and_preserves_explicit_breaks() {
+        let wide = Size::new(5, 20).unwrap();
+        let mut terminal = Terminal::new(wide);
+        terminal.advance(
+            b"ls -l\r\n12345678\r\nfile-long-name\r\nother-file\r\n$ ",
+            false,
+        );
+        for width in [8, 6, 9, 7, 20] {
+            let size = Size::new(5, width).unwrap();
+            terminal.resize(size);
+            let mut client = vt100::Parser::new(size.rows(), size.cols(), 0);
+            client.process(terminal.snapshot().as_bytes());
+            assert_eq!(client.screen().contents(), terminal.0.screen().contents());
+            assert_eq!(client.screen().cursor_position(), (4, 2));
+            if width == 8 {
+                assert_eq!(terminal.history(5), "ls -l\n12345678\n");
+                assert_eq!(client.screen().contents(), "file-long-name\nother-file\n$ ");
+                assert!(client.screen().row_wrapped(0));
+            }
+        }
+        assert_eq!(terminal.scrollback_len(), 0);
+        terminal.advance(b"ok", false);
+        assert_eq!(
+            terminal.0.screen().contents(),
+            "ls -l\n12345678\nfile-long-name\nother-file\n$ ok"
+        );
+    }
+
+    #[test]
+    fn resize_preserves_tabs_and_wide_cells_at_the_new_margin_in_snapshots() {
+        let mut terminal = Terminal::new(Size::new(9, 16).unwrap());
+        terminal.advance("a\tb\r\nabc界z\r\n$ ".as_bytes(), false);
+        for width in [4, 3, 5, 16] {
+            let size = Size::new(9, width).unwrap();
+            terminal.resize(size);
+            let mut client = vt100::Parser::new(size.rows(), size.cols(), 0);
+            client.process(terminal.snapshot().as_bytes());
+            assert_eq!(
+                client.screen().contents(),
+                "a       b\nabc界z\n$ ",
+                "width {width}"
+            );
+            assert_eq!(
+                client.screen().cursor_position(),
+                terminal.0.screen().cursor_position()
+            );
+        }
+    }
+
+    #[test]
+    fn resize_restores_output_when_height_grows() {
+        let mut terminal = Terminal::new(Size::new(4, 12).unwrap());
+        terminal.advance(b"first\r\nsecond\r\nthird\r\n$ ", false);
+        terminal.resize(Size::new(2, 12).unwrap());
+        assert_eq!(terminal.history(2), "first\nsecond\n");
+        let continuation = HistoryRequest::Remaining {
+            start: 0,
+            end: 1,
+            live: 2,
+            total: 2,
+            revision: terminal.0.callbacks().scrollback.revision,
+        };
+        terminal.resize(Size::new(4, 12).unwrap());
+        assert_eq!(terminal.0.screen().contents(), "first\nsecond\nthird\n$ ");
+        assert_eq!(terminal.scrollback_len(), 0);
+        terminal.advance(b"\x1b[Hnewer", false);
+        terminal.advance(b"\x1b[4;1H\r\n\r\n", false);
+        assert!(terminal.history(2).starts_with("newer"));
+        assert!(
+            terminal
+                .0
+                .callbacks()
+                .scrollback
+                .read(continuation)
+                .is_none()
+        );
     }
 
     #[test]

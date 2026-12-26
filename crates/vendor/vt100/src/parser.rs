@@ -105,6 +105,13 @@ impl<CB: crate::Callbacks> Parser<CB> {
         self.screen.set_size_with_cb(rows, cols);
     }
 
+    /// Resize with reflow of completed primary-screen lines for a parser
+    /// whose callbacks own scrollback. Keep the active input line and the
+    /// alternate screen under application control.
+    pub fn resize_reflow(&mut self, rows: core::num::NonZeroU16, cols: core::num::NonZeroU16) {
+        self.screen.resize_reflow(crate::grid::Size { rows, cols });
+    }
+
     /// Returns a reference to a [`Screen`](crate::Screen) object containing
     /// the terminal state.
     #[must_use]

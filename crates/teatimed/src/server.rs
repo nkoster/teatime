@@ -1289,7 +1289,8 @@ mod tests {
                                 start: 5,
                                 end: 6,
                                 live: 7,
-                                total: 2
+                                total: 2,
+                                revision: 0,
                             }),
                         }))
                         .is_ok()

@@ -125,7 +125,9 @@ count independently across active attachments. It recomputes these dimensions on
 attach, resize, detach, disconnect and eviction of a client with a full display
 queue. When the dimensions change, the daemon resizes the PTY and terminal
 and sends each remaining client a replacement `Snapshot` at its next display
-sequence number. With no attachments the pane retains its last size until
+sequence number. The snapshot includes reflowed output above the active line
+on the primary screen. See [ADR 0029](adr/0029-primary-screen-reflow.md).
+With no attachments the pane retains its last size until
 the next attach. Clients that do not advertise
 `MULTI_ATTACH` keep exclusive single-attachment semantics (`ErrorCode::Attached`).
 
@@ -195,7 +197,8 @@ the initial `total_lines` and the initial live edge. Each subsequent offset
 equals the previous actual offset plus its row count. The client prepends
 each older slice until it has `min(limit, total_lines - initial_actual_offset)`
 rows. There is no separate end marker. The daemon returns `Missing` if
-the pane closes or an unread row has been evicted. Discard all slices on
+the pane closes, an unread row has been evicted or a resize restores history
+to the live grid during the stream. Discard all slices on
 error, early disconnect, changed total, unexpected offset, stalled progress
 or a row or count over its limit. The extension leaves `Capture` unchanged.
 See [ADR 0027](adr/0027-stable-history-and-unicode-search.md).
@@ -225,7 +228,10 @@ the combining accent in `é` highlights the cell containing the `e`.
 `ScrollbackPageQuery` (tag 38) uses a single-request connection and requires
 bit 8 (`SCROLLBACK_PAGE`). Line numbers are pane-local and start at zero.
 Each row appended to the primary screen's history advances the first live
-line by one, including when the oldest history row is evicted. The server
+line by one, including when the oldest history row is evicted. A resize can
+move the live edge back by restoring recent rows to the screen. Earlier
+history keeps its line numbers. Clients should refresh cached pages spanning
+the live edge after a resize. The server
 clamps the requested position between the oldest retained line and the first
 live line, then includes up to the requested number of preceding rows.
 It returns up to `limit` consecutive rows, with

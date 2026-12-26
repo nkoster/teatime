@@ -56,6 +56,7 @@ impl Daemon {
         let socket = directory.join("control.sock");
         let child = daemon_command(&socket, &directory)
             .env("SHELL", directory.join(shell))
+            .env("HOME", &directory)
             .stderr(File::create(directory.join("daemon.log")).unwrap())
             .spawn()
             .unwrap();
@@ -387,7 +388,43 @@ fn assert_error(message: Message, expected: ErrorCode) {
 }
 
 #[tokio::test]
-async fn resize_snapshots_restore_columns_after_narrowing() {
+async fn resize_reflows_ls_output_at_an_interactive_prompt() {
+    let filename = "long-filename-visible-through-every-resize.txt";
+    for shell in ["/bin/sh", "/bin/bash"].map(Path::new) {
+        if !shell.exists() {
+            continue;
+        }
+        let mut daemon = Daemon::start_with_shell(shell).await;
+        fs::write(daemon.directory.join(filename), b"").unwrap();
+        let name = "listing".parse::<Name>().unwrap();
+        daemon.create(&name).await;
+        let wide = Size::new(10, 140).unwrap();
+        let (mut display, mut peer) = Display::attach(&daemon, &name, wide).await;
+        peer.input(b"PS1='ready> '; printf '\\033[2J\\033[H'; ls -l *.txt\r")
+            .await;
+        display
+            .until(&mut peer, &format!("{filename}\nready> "))
+            .await;
+        for width in [32, 24, 45, 140] {
+            let size = Size::new(10, width).unwrap();
+            peer.send(Message::Resize(size)).await;
+            display.until_size(&mut peer, size).await;
+            let screen = display.terminal.screen();
+            assert!(
+                screen.contents().ends_with(&format!("{filename}\nready> ")),
+                "{shell:?} at {width}: {:?}",
+                screen.contents()
+            );
+            assert_eq!(screen.row_wrapped(0), width < 140);
+        }
+        peer.input(b"printf 'after-%s\\n' resize\r").await;
+        display.until(&mut peer, "after-resize").await;
+        daemon.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn resize_snapshots_reflow_completed_output_while_shell_is_idle() {
     let mut daemon = Daemon::start().await;
     let name = "resize-columns".parse::<Name>().unwrap();
     daemon.create(&name).await;
@@ -400,12 +437,15 @@ async fn resize_snapshots_restore_columns_after_narrowing() {
 
     peer.send(Message::Resize(narrow)).await;
     display.until_size(&mut peer, narrow).await;
-    assert!(display.contents().contains("resize-prese"));
-    assert!(!display.contents().contains("resize-preserves-letters"));
+    assert!(display.contents().contains("resize-preserves-letters"));
+    assert!(display.terminal.screen().row_wrapped(0));
+    assert_eq!(display.terminal.screen().cursor_position(), (2, 0));
 
     peer.send(Message::Resize(wide)).await;
     display.until_size(&mut peer, wide).await;
     assert!(display.contents().contains("resize-preserves-letters"));
+    assert!(!display.terminal.screen().row_wrapped(0));
+    assert_eq!(display.terminal.screen().cursor_position(), (1, 0));
     daemon.shutdown().await;
 }
 
