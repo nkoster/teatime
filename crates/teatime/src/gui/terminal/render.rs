@@ -732,16 +732,6 @@ fn paint_cell_graphic(
     }
     let scale = painter.pixels_per_point();
     match text {
-        "▀" | "▄" | "█" => {
-            let middle = rect.center().y.round_to_pixels(scale);
-            let mut block = rect.round_to_pixels(scale);
-            match text {
-                "▀" => block.max.y = middle,
-                "▄" => block.min.y = middle,
-                _ => {}
-            }
-            painter.rect_filled(block, 0, color);
-        }
         "\u{e0b0}" | "\u{e0b2}" => {
             let rect = rect.round_to_pixels(scale);
             let points = if text == "\u{e0b0}" {
@@ -782,46 +772,7 @@ fn paint_cell_graphic(
             }
         }
         _ => {
-            return crate::gui::box_drawing::paint(painter, rect, text, font.size, color)
-                || paint_braille_fallback(painter, rect, text, font, color, bold, italic);
-        }
-    }
-    true
-}
-
-fn paint_braille_fallback(
-    painter: &egui::Painter,
-    rect: Rect,
-    text: &str,
-    font: &FontId,
-    color: Color32,
-    bold: bool,
-    italic: bool,
-) -> bool {
-    let mut chars = text.chars();
-    let Some(glyph @ '\u{2800}'..='\u{28ff}') = chars.next() else {
-        return false;
-    };
-    if chars.next().is_some() || painter.fonts_mut(|fonts| fonts.has_glyph(font, glyph)) {
-        return false;
-    }
-
-    let dots = u32::from(glyph) - 0x2800;
-    let pitch = vec2(rect.width() / 2.0, rect.height() / 4.0);
-    let radius = pitch.x.min(pitch.y) * if bold { 0.27 } else { 0.22 };
-    // Unicode numbers the first three dots down each column, then the bottom pair.
-    for (row, masks) in [[1, 8], [2, 16], [4, 32], [64, 128]]
-        .into_iter()
-        .enumerate()
-    {
-        let row = row as f32;
-        let slant = if italic { (1.5 - row) * 0.12 } else { 0.0 };
-        for (col, mask) in masks.into_iter().enumerate() {
-            if dots & mask != 0 {
-                let center =
-                    rect.min + vec2((col as f32 + 0.5 + slant) * pitch.x, (row + 0.5) * pitch.y);
-                painter.circle_filled(center, radius, color);
-            }
+            return crate::gui::box_drawing::paint(painter, rect, text, font.size, color);
         }
     }
     true

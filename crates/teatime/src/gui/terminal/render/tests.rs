@@ -718,72 +718,67 @@ fn terminal_box_drawing_strokes_join_across_cells() {
 }
 
 #[test]
-fn terminal_draws_missing_braille_glyphs_inside_their_cells() {
+fn terminal_draws_braille_procedurally_with_seamless_cell_spacing() {
     use std::num::NonZeroU16;
 
-    let rows = NonZeroU16::new(1).unwrap();
+    let rows = NonZeroU16::new(2).unwrap();
     let cols = NonZeroU16::new(5).unwrap();
     let mut parser = vt100::Parser::new(rows, cols, 0);
-    parser.process("\u{2800}\u{2841}\u{2888}\u{28ff}A".as_bytes());
+    parser.process("\u{2800}\u{2841}\u{2888}\u{28ff}A\r\n\u{28ff}\u{28ff}   ".as_bytes());
 
     let ctx = egui::Context::default();
-    let mut fonts = egui::FontDefinitions::default();
-    fonts
-        .families
-        .insert(egui::FontFamily::Monospace, vec!["Hack".into()]);
-    ctx.set_fonts(fonts);
     let font = FontId::monospace(16.0);
     let theme = config::fallback_theme(true);
+    let cell = vec2(11.0, 23.0);
     let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
         let painter = ui.painter();
-        assert!(!painter.fonts_mut(|fonts| fonts.has_glyph(&font, '\u{28ff}')));
-        render_row(
-            painter,
-            Pos2::ZERO,
-            vec2(10.0, 20.0),
-            cols.get(),
-            &RowSource::Live(parser.screen(), 0),
-            &RowRenderContext {
-                vrow: 0,
-                global_line: 0,
-                theme,
-                selection: None,
-                selection_background: None,
-                search: None,
-                row_links: &[],
-                hover_link: None,
-            },
-            &mut CellText::new(&font),
-        );
+        let mut text = CellText::new(&font);
+        for vrow in 0..rows.get() {
+            render_row(
+                painter,
+                Pos2::ZERO,
+                cell,
+                cols.get(),
+                &RowSource::Live(parser.screen(), vrow),
+                &RowRenderContext {
+                    vrow,
+                    global_line: u32::from(vrow),
+                    theme,
+                    selection: None,
+                    selection_background: None,
+                    search: None,
+                    row_links: &[],
+                    hover_link: None,
+                },
+                &mut text,
+            );
+        }
     });
     output.textures_delta.clear();
     let mut dots = Vec::new();
     let mut text = Vec::new();
     for shape in &output.shapes {
         match &shape.shape {
-            egui::Shape::Circle(circle) => dots.push(circle.center),
+            egui::Shape::Rect(rect) if rect.fill == rgb(theme.foreground) => dots.push(rect.rect),
             egui::Shape::Text(glyph) => text.push(glyph.galley.text()),
             _ => {}
         }
     }
-    assert_eq!(
-        dots,
-        [
-            pos2(12.5, 2.5),
-            pos2(12.5, 17.5),
-            pos2(27.5, 2.5),
-            pos2(27.5, 17.5),
-            pos2(32.5, 2.5),
-            pos2(37.5, 2.5),
-            pos2(32.5, 7.5),
-            pos2(37.5, 7.5),
-            pos2(32.5, 12.5),
-            pos2(37.5, 12.5),
-            pos2(32.5, 17.5),
-            pos2(37.5, 17.5),
-        ],
-    );
+    // Row 0: 0 + 2 + 2 + 8 = 12 dots; Row 1: 8 + 8 = 16 dots.
+    assert_eq!(dots.len(), 28);
     assert_eq!(text, ["A"]);
+
+    // Verify horizontal continuity across adjacent full Braille cells on row 1.
+    let row1_top_dots: Vec<_> = dots
+        .iter()
+        .filter(|r| r.top() >= cell.y && r.top() < cell.y + cell.y / 4.0)
+        .copied()
+        .collect();
+    assert_eq!(row1_top_dots.len(), 4);
+    let inner_gap = row1_top_dots[1].left() - row1_top_dots[0].right();
+    let cross_cell_gap = row1_top_dots[2].left() - row1_top_dots[1].right();
+    assert!(inner_gap >= 1.0 && cross_cell_gap >= 1.0);
+    assert!((inner_gap - cross_cell_gap).abs() <= 1.0);
 }
 
 #[test]
