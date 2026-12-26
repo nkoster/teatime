@@ -511,11 +511,13 @@ step. Preserve bit-for-bit identical [FreeType font rendering](#p14-terminal-fon
 rasterization, hinting, LCD filtering, HarfBuzz shaping and dual-source
 blending must remain unchanged.
 
-- [ ] **Eliminate idle full-screen repaints.** Move
-  [preference file checks](crates/teatime/src/gui/preferences.rs) off the
-  500 ms UI repaint loop onto a background watcher that wakes the UI only
-  on change, and schedule [cursor blinking](crates/teatime/src/gui/terminal/view.rs)
-  for the next 500 ms toggle instead of polling every 240 ms.
+- [x] **Eliminate idle full-screen repaints.** The background
+  [preference watcher](crates/teatime/src/gui/preferences.rs) wakes the UI
+  when `config.json` or `init.lua` changes. [Cursor blinking](crates/teatime/src/gui/terminal/view.rs)
+  schedules the next 500 ms visibility change. The
+  [X11 measurements](docs/adr/0031-idle-repaints.md) recorded no idle
+  updates with a hidden, unfocused or non-blinking cursor and verified
+  external edits across open windows.
 - [ ] **Batch and cache terminal rendering without altering FreeType pixels.**
   On the [FreeType path](crates/teatime/src/gui/freetype/mod.rs), paint
   backgrounds before glyphs so each pane uses one instanced OpenGL draw

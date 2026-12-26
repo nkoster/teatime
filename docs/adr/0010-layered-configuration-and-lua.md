@@ -33,7 +33,8 @@ approximately 200,000 instructions. Rust conversion separately caps declaration
 count (256), copied data (512 KiB) and nesting (12 levels). The normal schema
 limits still apply to merged bindings, remote hosts and themes.
 
-The existing GUI polling checks both JSON and Lua every 500 ms. A reload
+The [desktop watcher](0031-idle-repaints.md) checks both JSON and Lua
+in the background every 500 ms. A reload
 validates a complete candidate before replacing active preferences. Views and
 attachments retain their identities. The same reload path serves the action
 dispatcher and settings window.

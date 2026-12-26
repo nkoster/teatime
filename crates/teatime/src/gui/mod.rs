@@ -47,7 +47,7 @@ use crate::{
 };
 use fonts::{SystemFonts, read_font};
 use layout::{Desktop, Geometry, Session};
-use preferences::{ConfigStamp, preference_stamps, settings_close_key};
+use preferences::{PreferenceWatcher, settings_close_key};
 use sessions::{RestoreOutcome, restore_outcome};
 use settings::Settings;
 use shortcuts::{build_dispatcher, build_shortcut_hints};
@@ -67,7 +67,12 @@ pub fn run(
     timeout: Duration,
 ) -> io::Result<()> {
     let paths = Paths::discover()?;
-    let preferences_modified = preference_stamps(&paths);
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()?;
+    // Take the baseline before loading so edits during startup are detected.
+    let (watcher, preference_changes) = runtime.block_on(PreferenceWatcher::new(&paths));
     let (preferences, json_error) = match Config::load_json(&paths) {
         Ok(config) => (config, None),
         Err(error) => (Config::default(), Some(error.to_string())),
@@ -81,10 +86,6 @@ pub fn run(
                 Some(error.to_string()),
             ),
         };
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
-        .enable_all()
-        .build()?;
     let default_server = socket_for(None, &config);
     let server = socket.unwrap_or_else(|| default_server.clone());
     let instance = instance::Instance::new(&paths, &clients_dir(), &server);
@@ -168,8 +169,7 @@ pub fn run(
         config_error,
         config_changed: None,
         rejected_config: None,
-        preferences_modified,
-        preferences_checked: Instant::now(),
+        preference_changes,
         saved_desktop: desktop.clone(),
         desktop,
         desktop_changed: None,
@@ -226,6 +226,7 @@ pub fn run(
             creation.egui_ctx.set_embed_viewports(false);
             creation.egui_ctx.set_fonts(fonts::definitions(None));
             app.apply_style(&creation.egui_ctx);
+            app.runtime.spawn(watcher.run(creation.egui_ctx.clone()));
             if !settings_only {
                 app.launch_focus
                     .insert(0, Instant::now() + LAUNCH_FOCUS_TIMEOUT);
@@ -362,8 +363,7 @@ struct App {
     config_error: Option<String>,
     config_changed: Option<Instant>,
     rejected_config: Option<Config>,
-    preferences_modified: [Option<ConfigStamp>; 2],
-    preferences_checked: Instant,
+    preference_changes: mpsc::Receiver<()>,
     desktop: Desktop,
     saved_desktop: Desktop,
     desktop_changed: Option<Instant>,
@@ -422,6 +422,10 @@ fn window_viewport(id: u64) -> ViewportId {
     }
 }
 
+fn settings_viewport() -> ViewportId {
+    ViewportId::from_hash_of("teatime-settings")
+}
+
 enum ChildView {
     Terminal(u64),
     Settings,
@@ -453,9 +457,9 @@ impl eframe::App for DesktopApp {
         window_icons.sync(ctx, runtime.handle(), expected_windows);
         app.focus_launched_windows(ctx, frame);
         if ctx.input(|input| input.viewport().visible() == Some(false))
-            && !app.control_rx.is_empty()
+            && (!app.control_rx.is_empty() || app.preferences_pending())
         {
-            // The action dispatcher and native viewport creation run in the UI pass.
+            // Actions and preference changes can affect visible child windows.
             ctx.send_viewport_cmd(ViewportCommand::RequestPaintWhileHidden);
         }
     }
@@ -527,7 +531,9 @@ impl App {
 
     fn root_ui(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
-        self.refresh_preferences(&ctx);
+        if self.preferences_pending() {
+            self.reload_preferences(&ctx);
+        }
         self.apply_style(&ctx);
         self.apply_font(&ctx);
         if self.last_decorations != Some(self.config.window.decorations) {
@@ -661,11 +667,7 @@ impl App {
                 .with_inner_size(settings::WINDOW_SIZE)
                 .with_min_inner_size(settings::MIN_WINDOW_SIZE)
                 .with_icon(self.icon.clone());
-            children.push((
-                ViewportId::from_hash_of("teatime-settings"),
-                builder,
-                ChildView::Settings,
-            ));
+            children.push((settings_viewport(), builder, ChildView::Settings));
         }
         children
     }

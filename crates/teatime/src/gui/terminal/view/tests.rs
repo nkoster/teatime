@@ -21,6 +21,37 @@ use crate::{
 };
 
 #[test]
+fn cursor_repaints_only_at_half_second_boundaries() {
+    let ctx = egui::Context::default();
+    let frame = |time, blinking, visible| {
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                time: Some(time),
+                ..Default::default()
+            },
+            |ui| assert_eq!(cursor_visible(ui.ctx(), blinking), visible),
+        );
+        output.textures_delta.clear();
+        output.viewport_output[&egui::ViewportId::ROOT].repaint_delay
+    };
+    // Let egui consume the initial viewport repaints.
+    for _ in 0..3 {
+        frame(0.0, true, true);
+    }
+    for (time, visible, delay_ms) in [
+        (0.25, true, 250),
+        (0.499, true, 1),
+        (0.5, false, 500),
+        (0.9, false, 100),
+        (1.0, true, 500),
+        (37.625, false, 375),
+    ] {
+        assert_eq!(frame(time, true, visible), Duration::from_millis(delay_ms));
+    }
+    assert_eq!(frame(37.75, false, true), Duration::MAX);
+}
+
+#[test]
 fn terminal_context_menu_works_with_mouse_reporting_enabled() {
     use crate::gui::{
         fonts, layout::Pane, panes::PaneView, shortcuts::build_shortcut_hints, theme,

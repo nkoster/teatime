@@ -2,12 +2,13 @@
 
 use std::{
     os::unix::fs::MetadataExt as _,
-    path::Path,
+    path::{Path, PathBuf},
     time::{Duration, Instant},
 };
 
-use eframe::egui::{self, Event, Key, Ui, ViewportCommand};
+use eframe::egui::{self, Event, Key, Ui, ViewportCommand, ViewportId};
 use teatime_config::lua::Layer;
+use tokio::sync::mpsc;
 
 use super::{
     App,
@@ -26,7 +27,7 @@ const PERSIST_DELAY: Duration = Duration::from_millis(450);
 const PREFERENCES_POLL: Duration = Duration::from_millis(500);
 
 #[derive(PartialEq, Eq)]
-pub(super) struct ConfigStamp {
+struct ConfigStamp {
     device: u64,
     inode: u64,
     modified: Option<std::time::SystemTime>,
@@ -34,8 +35,8 @@ pub(super) struct ConfigStamp {
     bytes: u64,
 }
 
-fn config_stamp(path: &Path) -> Option<ConfigStamp> {
-    let file = std::fs::metadata(path).ok()?;
+async fn config_stamp(path: &Path) -> Option<ConfigStamp> {
+    let file = tokio::fs::metadata(path).await.ok()?;
     Some(ConfigStamp {
         device: file.dev(),
         inode: file.ino(),
@@ -45,11 +46,50 @@ fn config_stamp(path: &Path) -> Option<ConfigStamp> {
     })
 }
 
-pub(super) fn preference_stamps(paths: &Paths) -> [Option<ConfigStamp>; 2] {
-    [
-        config_stamp(&paths.config_file()),
-        config_stamp(&paths.lua_file()),
-    ]
+pub(super) struct PreferenceWatcher {
+    paths: [PathBuf; 2],
+    stamps: [Option<ConfigStamp>; 2],
+    changes: mpsc::Sender<()>,
+}
+
+impl PreferenceWatcher {
+    async fn stamps([json, lua]: &[PathBuf; 2]) -> [Option<ConfigStamp>; 2] {
+        [config_stamp(json).await, config_stamp(lua).await]
+    }
+
+    pub(super) async fn new(paths: &Paths) -> (Self, mpsc::Receiver<()>) {
+        let paths = [paths.config_file(), paths.lua_file()];
+        let stamps = Self::stamps(&paths).await;
+        // A single pending reload covers both files, including edits made while
+        // the settings window has an unsaved draft.
+        let (changes, rx) = mpsc::channel(1);
+        (
+            Self {
+                paths,
+                stamps,
+                changes,
+            },
+            rx,
+        )
+    }
+
+    async fn check(&mut self) -> bool {
+        let stamps = Self::stamps(&self.paths).await;
+        if stamps == self.stamps {
+            return false;
+        }
+        self.stamps = stamps;
+        self.changes.try_send(()).is_ok()
+    }
+
+    pub(super) async fn run(mut self, ctx: egui::Context) {
+        while !self.changes.is_closed() {
+            tokio::time::sleep(PREFERENCES_POLL).await;
+            if self.check().await {
+                ctx.request_repaint_of(ViewportId::ROOT);
+            }
+        }
+    }
 }
 
 pub(super) fn settings_close_key(ctx: &egui::Context) -> bool {
@@ -148,24 +188,21 @@ impl App {
         self.repaint_terminals(ctx);
     }
 
-    pub(super) fn refresh_preferences(&mut self, ctx: &egui::Context) {
-        ctx.request_repaint_after(PREFERENCES_POLL);
-        if self.preferences_checked.elapsed() < PREFERENCES_POLL {
-            return;
-        }
-        self.preferences_checked = Instant::now();
-        let stamps = preference_stamps(&self.paths);
-        if stamps != self.preferences_modified && self.preferences == self.saved_config {
-            self.reload_preferences(ctx, stamps);
-        }
+    pub(super) fn preferences_pending(&self) -> bool {
+        !self.preference_changes.is_empty() && self.preferences == self.saved_config
     }
 
-    fn reload_preferences(
-        &mut self,
-        ctx: &egui::Context,
-        stamps: [Option<ConfigStamp>; 2],
-    ) -> bool {
-        self.preferences_modified = stamps;
+    pub(super) fn reload_preferences(&mut self, ctx: &egui::Context) -> bool {
+        // Manual reload also consumes any pending notification. An edit during
+        // the read can enqueue a fresh notification.
+        let _ = self.preference_changes.try_recv();
+        if self
+            .settings_view
+            .as_ref()
+            .is_some_and(|view| !view.in_terminal)
+        {
+            ctx.request_repaint_of(super::settings_viewport());
+        }
         let result = Config::load_json(&self.paths).and_then(|base| {
             let layer = Layer::load(&self.paths)?;
             let config = layer.apply(&base)?;
@@ -190,8 +227,7 @@ impl App {
     }
 
     pub(super) fn reload_config_now(&mut self, ctx: &egui::Context) {
-        let stamps = preference_stamps(&self.paths);
-        let message = if self.reload_preferences(ctx, stamps) {
+        let message = if self.reload_preferences(ctx) {
             "Configuration reloaded.".into()
         } else {
             format!(
@@ -282,6 +318,9 @@ impl App {
         } else {
             self.config_changed = None;
         }
+        if self.preferences_pending() {
+            ctx.request_repaint_of(ViewportId::ROOT);
+        }
         if self.initialized
             && self.config.window.restore_layout
             && self.desktop != self.saved_desktop
@@ -309,5 +348,46 @@ impl App {
         } else {
             self.desktop_changed = None;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use super::PreferenceWatcher;
+    use crate::storage::tests::Temp;
+
+    #[tokio::test]
+    async fn watcher_only_wakes_for_new_pending_edits() {
+        let temp = Temp::new();
+        let paths = temp.paths();
+        let (mut watcher, mut changes) = PreferenceWatcher::new(&paths).await;
+        fs::create_dir(&paths.config).unwrap();
+        let other = paths.config.join("other");
+        fs::write(&other, "{}").unwrap();
+        assert!(!watcher.check().await);
+        assert!(changes.is_empty());
+
+        fs::write(paths.config_file(), "{}").unwrap();
+        assert!(watcher.check().await);
+        // A second file can change while a settings draft delays the reload.
+        fs::write(paths.lua_file(), "-- pending").unwrap();
+        assert!(!watcher.check().await);
+        changes.try_recv().unwrap();
+        assert!(changes.is_empty());
+        assert!(!watcher.check().await);
+
+        // Atomic replacement with the same length still changes the inode.
+        fs::rename(other, paths.config_file()).unwrap();
+        assert!(watcher.check().await);
+        changes.try_recv().unwrap();
+        fs::write(paths.lua_file(), "-- edited in place").unwrap();
+        assert!(watcher.check().await);
+        changes.try_recv().unwrap();
+        fs::remove_file(paths.lua_file()).unwrap();
+        assert!(watcher.check().await);
+        changes.try_recv().unwrap();
+        assert!(!watcher.check().await);
     }
 }

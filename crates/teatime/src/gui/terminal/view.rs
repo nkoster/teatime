@@ -38,6 +38,18 @@ fn lock_terminal_focus(ui: &Ui, response: &Response) {
     }
 }
 
+fn cursor_visible(ctx: &egui::Context, blinking: bool) -> bool {
+    if !blinking {
+        return true;
+    }
+    // Keep the 500 ms edges fixed even when input or output repaints mid-blink.
+    let phase = ctx.input(|input| input.time.fract());
+    let visible = phase < 0.5;
+    let next = if visible { 0.5 } else { 1.0 };
+    ctx.request_repaint_after(Duration::from_secs_f64(next - phase));
+    visible
+}
+
 impl Terminal {
     pub fn show(
         &mut self,
@@ -244,13 +256,7 @@ impl Terminal {
             let (cur_row, cur_col) = screen.cursor_position();
             if cur_row < rows.get() {
                 let focused = response.has_focus() && ui.input(|input| input.focused);
-                let visible = !focused
-                    || !style.config.terminal.cursor_blink
-                    || ui.input(|input| ((input.time * 2.0) as u64).is_multiple_of(2));
-                if focused && style.config.terminal.cursor_blink {
-                    ui.ctx().request_repaint_after(Duration::from_millis(240));
-                }
-                if visible {
+                if cursor_visible(ui.ctx(), focused && style.config.terminal.cursor_blink) {
                     let rect = cell_span_rect(grid.min, cell, cur_row, cur_col, cur_col + 1);
                     let color = rgb(style.config.terminal.cursor_color.resolve(theme));
                     match (style.config.terminal.cursor, focused) {

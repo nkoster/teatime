@@ -15,6 +15,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Terminal text supports strikethrough and colored single, double, curly,
   dotted and dashed underlines, including in scrollback.
 
+### Changed
+
+- The desktop checks configuration files in the background. Idle terminals
+  repaint for cursor blinking only when the focused cursor changes visibility.
+
 ## [0.1.10] - 2026-12-24
 
 ### Changed

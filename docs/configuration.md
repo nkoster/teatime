@@ -129,8 +129,10 @@ teatime.remote { label = "Dev", host = "niels@dev.example.com" }
   merge key for entries from JSON and Lua.
 
 Only the Teatime API is available globally. Use local variables and functions
-for reuse. The file watcher checks both files, including replacement and
-removal. `client.config.reload` (`Ctrl+Shift+R` by default) reloads immediately.
+for reuse. The desktop checks both files in the background every 500 ms,
+including replacement and removal. Automatic reload waits while Settings
+has unsaved edits. `client.config.reload` (`Ctrl+Shift+R` by default) reloads
+immediately.
 If a reload fails, the GUI reports the source location and continues using its
 last accepted preferences and live terminal attachments. Server scrollback
 limits are applied when the daemon starts. Open attachments keep their
