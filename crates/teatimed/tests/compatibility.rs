@@ -21,6 +21,9 @@ use tokio::{
     time::{sleep, timeout},
 };
 
+#[path = "compatibility/apps.rs"]
+mod apps;
+
 const WAIT: Duration = Duration::from_secs(10);
 static SERIAL: AtomicU32 = AtomicU32::new(0);
 
@@ -54,6 +57,9 @@ impl Daemon {
                 &scrollback.to_string(),
             ])
             .current_dir(&directory)
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .env("LANG", "C.UTF-8")
             .env("HOME", &directory)
             .env("SHELL", shell)
             .env("TERM", "xterm-256color")
@@ -145,6 +151,7 @@ impl Peer {
             } => assert_eq!(agreed, capabilities),
             other => panic!("unexpected handshake reply: {other:?}"),
         }
+        reader.set_capabilities(capabilities);
         Self { reader, writer }
     }
 
@@ -169,9 +176,18 @@ async fn wait_for_screen(
     parser: &mut vt100::Parser,
     needle: &str,
 ) -> Vec<(String, Vec<HyperlinkSpan>)> {
+    wait_until(peer, parser, needle, |s| s.contents().contains(needle)).await
+}
+
+async fn wait_until(
+    peer: &mut Peer,
+    parser: &mut vt100::Parser,
+    needle: &str,
+    matches: impl Fn(&vt100::Screen) -> bool,
+) -> Vec<(String, Vec<HyperlinkSpan>)> {
     let mut metas = Vec::new();
     timeout(WAIT, async {
-        while !parser.screen().contents().contains(needle) {
+        while !matches(parser.screen()) {
             match peer.receive().await {
                 Message::Snapshot { size, ansi, .. } => {
                     *parser = vt100::Parser::new(size.rows(), size.cols(), 0);
@@ -638,13 +654,7 @@ async fn interactive_bash_and_less_alternate_screen_restore_scrollback() {
         .await;
     wait_for_screen(&mut attached, &mut parser, "BEFORE_LESS").await;
 
-    if Command::new("less")
-        .arg("--version")
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok()
-    {
+    if apps::installed("less") {
         attached
             .send(Message::Input(b"less -R sample.txt\n".to_vec()))
             .await;
@@ -676,5 +686,90 @@ async fn interactive_bash_and_less_alternate_screen_restore_scrollback() {
         other => panic!("expected SearchResults, got {other:?}"),
     }
 
+    daemon.shutdown().await;
+}
+
+#[tokio::test]
+async fn keyboard_and_styles_follow_negotiation_across_attach_and_history() {
+    use teatime_protocol::{EXTENDED_SGR, KEYBOARD_MODES, SCROLLBACK_PAGE, ScrollbackPosition};
+
+    let mut daemon = Daemon::start(Path::new("/bin/sh"), 512).await;
+    let name: Name = "modes".parse().unwrap();
+    daemon.create(&name).await;
+    fs::write(
+        daemon.directory.join("modes.sh"),
+        r"stty -echo
+printf '\033[2J\033[H\033[>1u\033[>4;2m\033[4:3;9;58;2;3;4;5mSTYLED\033[0m'
+read -r line
+printf '\033[<u\033[>4m\r\nrow2\r\nrow3\r\nrow4\r\nSTATE_RESET'
+stty echo
+",
+    )
+    .unwrap();
+    let size = Size::new(4, 80).unwrap();
+    let attach = || Message::Attach {
+        name: name.clone(),
+        size,
+    };
+    let mut old = Peer::connect(&daemon.socket, ANSI_DISPLAY | MULTI_ATTACH).await;
+    old.send(attach()).await;
+    let mut legacy = vt100::Parser::new(size.rows(), size.cols(), 0);
+    old.send(Message::Input(b"sh modes.sh\r".to_vec())).await;
+    wait_for_screen(&mut old, &mut legacy, "STYLED").await;
+    assert_eq!(
+        legacy.screen().cell(0, 0).unwrap().underline_style(),
+        vt100::Underline::Single
+    );
+    assert!(!legacy.screen().disambiguate_keys());
+    assert_eq!(legacy.screen().modify_other_keys(), 0);
+
+    let mut gui = Peer::connect(
+        &daemon.socket,
+        ANSI_DISPLAY | MULTI_ATTACH | EXTENDED_SGR | KEYBOARD_MODES,
+    )
+    .await;
+    gui.send(attach()).await;
+    let mut parser = vt100::Parser::new(size.rows(), size.cols(), 0);
+    wait_for_screen(&mut gui, &mut parser, "STYLED").await;
+    assert!(parser.screen().disambiguate_keys());
+    assert_eq!(parser.screen().modify_other_keys(), 2);
+    let cell = parser.screen().cell(0, 0).unwrap();
+    assert!(cell.strikethrough());
+    assert_eq!(cell.underline_style(), vt100::Underline::Curly);
+    assert_eq!(cell.underline_color(), vt100::Color::Rgb(3, 4, 5));
+    gui.send(Message::Input(b"\r".to_vec())).await;
+    wait_for_screen(&mut gui, &mut parser, "STATE_RESET").await;
+    wait_for_screen(&mut old, &mut legacy, "STATE_RESET").await;
+    assert!(!parser.screen().disambiguate_keys());
+    assert_eq!(parser.screen().modify_other_keys(), 0);
+    for styles in [0, EXTENDED_SGR] {
+        let target = PaneTarget::Session(name.clone());
+        let mut history = Peer::connect(&daemon.socket, ANSI_DISPLAY | SCROLLBACK | styles).await;
+        history
+            .send(Message::ScrollbackQuery {
+                target: target.clone(),
+                offset: 0,
+                limit: 1,
+            })
+            .await;
+        let Message::ScrollbackSlice { rows, .. } = history.receive().await else {
+            panic!("missing slice")
+        };
+        let mut page = Peer::connect(&daemon.socket, ANSI_DISPLAY | SCROLLBACK_PAGE | styles).await;
+        page.send(Message::ScrollbackPageQuery {
+            target,
+            position: ScrollbackPosition::BeforeLive(1),
+            before: 0,
+            limit: 1,
+        })
+        .await;
+        let Message::ScrollbackPage(page) = page.receive().await else {
+            panic!("missing page")
+        };
+        assert_eq!(rows, page.rows);
+        assert!(rows[0].contains("STYLED"));
+        assert_eq!(rows[0].contains("\x1b[4:3m"), styles != 0);
+        assert_eq!(rows[0].contains("\x1b[58:2::3:4:5m"), styles != 0);
+    }
     daemon.shutdown().await;
 }
