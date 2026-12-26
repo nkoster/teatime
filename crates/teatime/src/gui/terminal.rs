@@ -3595,7 +3595,9 @@ mod tests {
 
     #[test]
     fn terminal_context_menu_works_with_mouse_reporting_enabled() {
-        use super::super::{Pane, PaneView, build_shortcut_hints, fonts, theme};
+        use crate::gui::{
+            fonts, layout::Pane, panes::PaneView, shortcuts::build_shortcut_hints, theme,
+        };
         use std::collections::BTreeMap;
 
         let ctx = egui::Context::default();
