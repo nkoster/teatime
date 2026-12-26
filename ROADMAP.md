@@ -10,7 +10,7 @@ what has been verified for each platform and transport.
 Since v0.1.10, the daemon [rewraps completed output on resize](#p3-terminal-and-scrollback)
 and the desktop refreshes scrollback and clears stale selections. The
 [GUI refactoring](#p12-maintenance-and-performance) is complete. Executable
-protocol examples and input latency measurements remain open.
+protocol examples, latency measurements and CPU reductions remain open.
 
 | Milestone | Status | Scope |
 | --- | --- | --- |
@@ -18,7 +18,7 @@ protocol examples and input latency measurements remain open.
 | [P9](#p9-reliability-and-release-preparation) | Implemented in v0.1.6 | Correctness fixes, installer, documentation and candidate workflow |
 | [P10](#p10-linux-release-validation) | Open | Validate the candidate packages and record the joint release decision |
 | [P11](#p11-history-and-unicode-search) | Implemented in v0.1.9 | Stable History results during output and equivalent Unicode spellings |
-| [P12](#p12-maintenance-and-performance) | In progress | GUI refactoring complete, protocol examples and latency measurements open |
+| [P12](#p12-maintenance-and-performance) | In progress | GUI refactoring complete; protocol examples, latency and CPU reductions open |
 | [P13](#p13-additional-platforms) | Proposed | Native macOS and FreeBSD validation |
 | [P14](#p14-terminal-font-rendering) | X11 matrix verified | Physical display transitions, readability and rendering performance still to test |
 
@@ -502,6 +502,43 @@ the protocol decision, compatibility limits and search benchmarks.
   the same host before changing scheduling or copying. The existing
   [terminal benchmark](crates/teatimed/benches/terminal.rs) excludes
   socket and GUI costs.
+
+### CPU reduction paths (maximized terminal workloads)
+
+Measure `teatime` (GUI) and `teatimed` (daemon) CPU separately on a
+maximized window running `top` against Terminator before and after each
+step. Preserve bit-for-bit identical [FreeType font rendering](#p14-terminal-font-rendering):
+rasterization, hinting, LCD filtering, HarfBuzz shaping and dual-source
+blending must remain unchanged.
+
+- [ ] **Eliminate idle full-screen repaints.** Move
+  [preference file checks](crates/teatime/src/gui/preferences.rs) off the
+  500 ms UI repaint loop onto a background watcher that wakes the UI only
+  on change, and schedule [cursor blinking](crates/teatime/src/gui/terminal/view.rs)
+  for the next 500 ms toggle instead of polling every 240 ms.
+- [ ] **Batch and cache terminal rendering without altering FreeType pixels.**
+  On the [FreeType path](crates/teatime/src/gui/freetype/mod.rs), paint
+  backgrounds before glyphs so each pane uses one instanced OpenGL draw
+  call instead of flushing and reallocating per row, cache the `viewport`
+  uniform location in [the GL pipeline](crates/teatime/src/gui/freetype/gpu.rs),
+  reuse instance buffers while `Arc<Screen>` and view state are unchanged
+  (drawing the cursor as an overlay), and replace per-cell mutex and hash
+  lookups for bold and italic ASCII with a flat lookup cache. On the
+  default egui path, retain the [ASCII galley cache](crates/teatime/src/gui/terminal/render.rs)
+  across frames, reuse per-row scratch buffers and skip rebuilding
+  unchanged screen geometry. Cache [hovered web-link scans](crates/teatime/src/gui/terminal/rows.rs)
+  when pointer position and screen are unchanged.
+- [ ] **Coalesce PTY bursts in the daemon.** Drain already-buffered bytes
+  with non-blocking reads (and evaluate short frame pacing) in
+  [session output handling](crates/teatimed/src/session.rs) so a single
+  multi-kilobyte `top` refresh does not trigger multiple full diffs,
+  socket frames and GUI repaints. Avoid cloning the diff string when only
+  one attachment is connected.
+- [ ] **Avoid full-grid clones on large viewports.** Evaluate copy-on-write
+  rows (`Arc<Row>`) or dirty-row tracking in `vt100` to replace full
+  `Screen::clone()` copies in [the daemon](crates/teatimed/src/terminal.rs)
+  and [the GUI projection](crates/teatime/src/gui/terminal.rs), skip
+  unchanged rows during `state_diff()`, and enable per-row render caching.
 
 ## P13 Additional platforms
 
