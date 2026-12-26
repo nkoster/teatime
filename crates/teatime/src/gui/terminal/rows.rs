@@ -3,49 +3,22 @@
 use std::ops::{Range, RangeInclusive};
 
 use teatime_protocol::{HyperlinkSpan, Size};
-use vt100::{Color, Screen};
+use vt100::{Cell, Screen};
 
 use super::is_web_link;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct StyledCell {
-    pub(super) contents: String,
-    pub(super) fg: Color,
-    pub(super) bg: Color,
-    pub(super) bold: bool,
-    pub(super) dim: bool,
-    pub(super) italic: bool,
-    pub(super) underline: bool,
-    pub(super) inverse: bool,
-    pub(super) wide: bool,
-    pub(super) wide_continuation: bool,
-}
-
 #[derive(Clone, Debug, Default)]
 pub(super) struct RenderedRow {
-    pub(super) cells: Vec<StyledCell>,
+    pub(super) cells: Vec<Cell>,
     pub(super) wrapped: bool,
 }
 
 impl RenderedRow {
     pub(super) fn from_screen_row(screen: &Screen, row: u16, cols: u16) -> Self {
-        let mut cells = Vec::with_capacity(usize::from(cols));
-        for col in 0..cols {
-            if let Some(cell) = screen.cell(row, col) {
-                cells.push(StyledCell {
-                    contents: cell.contents().to_owned(),
-                    fg: cell.fgcolor(),
-                    bg: cell.bgcolor(),
-                    bold: cell.bold(),
-                    dim: cell.dim(),
-                    italic: cell.italic(),
-                    underline: cell.underline(),
-                    inverse: cell.inverse(),
-                    wide: cell.is_wide(),
-                    wide_continuation: cell.is_wide_continuation(),
-                });
-            }
-        }
+        let cells = (0..cols)
+            .map_while(|col| screen.cell(row, col))
+            .cloned()
+            .collect();
         Self {
             cells,
             wrapped: screen.row_wrapped(row),
@@ -71,22 +44,24 @@ pub(super) enum RowSource<'a> {
 }
 
 impl RowSource<'_> {
+    pub(super) fn cell(&self, col: u16) -> Option<&Cell> {
+        match self {
+            Self::Live(screen, row) => screen.cell(*row, col),
+            Self::Scrollback(row) => row.as_ref()?.cells.get(usize::from(col)),
+        }
+    }
+
     pub(super) fn text_cells(
         &self,
         columns: Range<u16>,
     ) -> impl DoubleEndedIterator<Item = (u16, &str, u16)> {
         columns.filter_map(|col| {
-            let (contents, wide, continuation) = match self {
-                Self::Live(screen, row) => {
-                    let cell = screen.cell(*row, col)?;
-                    (cell.contents(), cell.is_wide(), cell.is_wide_continuation())
-                }
-                Self::Scrollback(row) => {
-                    let cell = row.as_ref()?.cells.get(usize::from(col))?;
-                    (cell.contents.as_str(), cell.wide, cell.wide_continuation)
-                }
-            };
-            (!continuation).then_some((col, contents, if wide { 2 } else { 1 }))
+            let cell = self.cell(col)?;
+            (!cell.is_wide_continuation()).then_some((
+                col,
+                cell.contents(),
+                if cell.is_wide() { 2 } else { 1 },
+            ))
         })
     }
 
@@ -298,9 +273,9 @@ mod tests {
             0,
         );
         let row = RenderedRow::from_basic_ansi("\x1b[1;3;31mhello\x1b[0m world", 30, &mut parser);
-        assert_eq!(row.cells[0].contents, "h");
-        assert!(row.cells[0].bold);
-        assert!(row.cells[0].italic);
-        assert_eq!(row.cells[0].fg, Color::Idx(1));
+        assert_eq!(row.cells[0].contents(), "h");
+        assert!(row.cells[0].bold());
+        assert!(row.cells[0].italic());
+        assert_eq!(row.cells[0].fgcolor(), vt100::Color::Idx(1));
     }
 }

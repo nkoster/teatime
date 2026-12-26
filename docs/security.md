@@ -34,7 +34,11 @@ synthesizes display output from parsed state. Clipboard escape requests are
 discarded. Titles and validated hyperlinks travel as structured metadata and
 opening a link requires user interaction. The wire decoder checks display
 sequences before forwarding a frame to a TTY, allowing only the projection's
-cursor, styling and input-mode operations. Scrollback styling accepts SGR;
+cursor, styling and input-mode operations. The client intersects advertised
+and returned capability bits. Only the GUI requests private keyboard
+settings. TTY attachments and scrollback rows reject those sequences.
+The decoder limits extended SGR to the [negotiated underline forms](protocol.md#keyboard-modes-and-text-decoration).
+Scrollback styling accepts SGR.
 plain history, search previews and tool diagnostics reject or remove terminal
 controls. The layout parser verifies active IDs and rejects duplicates and
 oversized trees.

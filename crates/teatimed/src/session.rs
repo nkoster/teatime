@@ -13,7 +13,6 @@ use std::{
 
 use teatime_protocol::{
     ErrorCode, HyperlinkSpan, Message, PaneInput, ScrollbackPage, ScrollbackPosition, Size,
-    pane_key_bytes,
 };
 use tokio::{
     sync::{mpsc, oneshot, watch},
@@ -151,13 +150,15 @@ impl Session {
                 "pane has an exclusive attachment",
             ));
         }
+        let key_bytes;
         let (prefix, bytes, suffix): (&[u8], &[u8], &[u8]) = match &input {
-            PaneInput::Key(key) => (
-                b"",
-                pane_key_bytes(key, self.terminal.application_cursor())
-                    .ok_or_else(|| Fault::new(ErrorCode::Invalid, "unknown pane key"))?,
-                b"",
-            ),
+            PaneInput::Key(key) => {
+                key_bytes = self
+                    .terminal
+                    .pane_key(key)
+                    .ok_or_else(|| Fault::new(ErrorCode::Invalid, "unknown pane key"))?;
+                (b"", &key_bytes, b"")
+            }
             PaneInput::Text(text) if self.terminal.bracketed_paste() => {
                 (b"\x1b[200~", text.as_bytes(), b"\x1b[201~")
             }

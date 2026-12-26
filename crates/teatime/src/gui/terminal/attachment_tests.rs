@@ -97,7 +97,7 @@ async fn check_reads(connection: &Connection, terminal: &mut Terminal, name: &Na
             && page.rows.iter().any(|r| r
                 .cells
                 .iter()
-                .map(|c| c.contents.as_str())
+                .map(vt100::Cell::contents)
                 .collect::<String>()
                 .contains(marker)),
         "attached {:?}, expected {marker}, history {history:?}, hits {}, page rows {}",

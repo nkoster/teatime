@@ -53,7 +53,15 @@ impl<CB: crate::Callbacks> vte::Perform for crate::screen::WrappedScreen<CB> {
         }
     }
 
-    fn csi_dispatch(&mut self, params: &vte::Params, intermediates: &[u8], _ignore: bool, c: char) {
+    fn csi_dispatch(&mut self, params: &vte::Params, intermediates: &[u8], ignore: bool, c: char) {
+        if ignore {
+            return;
+        }
+        if let [prefix @ (b'>' | b'<' | b'=')] = intermediates {
+            if self.screen.keyboard_mut().apply(*prefix, c, params) {
+                return;
+            }
+        }
         let unhandled = |screen: &mut Self| {
             screen.callbacks.unhandled_csi(
                 &mut screen.screen,

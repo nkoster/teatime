@@ -19,7 +19,25 @@ const TEXT_MODE_INTENSITY: u8 = 0b0000_0011;
 const TEXT_MODE_BOLD: u8 = 0b0000_0001;
 const TEXT_MODE_DIM: u8 = 0b0000_0010;
 const TEXT_MODE_ITALIC: u8 = 0b0000_0100;
-const TEXT_MODE_UNDERLINE: u8 = 0b0000_1000;
+const TEXT_MODE_STRIKE: u8 = 0b0000_1000;
+
+/// SGR underline style.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Underline {
+    /// No decoration.
+    #[default]
+    None,
+    /// A single straight line.
+    Single,
+    /// Two straight lines.
+    Double,
+    /// A wavy line.
+    Curly,
+    /// A row of dots.
+    Dotted,
+    /// A row of dashes.
+    Dashed,
+}
 const TEXT_MODE_INVERSE: u8 = 0b0001_0000;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -27,6 +45,8 @@ pub struct Attrs {
     pub fgcolor: Color,
     pub bgcolor: Color,
     pub mode: u8,
+    pub underline: Underline,
+    pub underline_color: Color,
 }
 
 impl Default for Attrs {
@@ -41,6 +61,8 @@ impl Attrs {
             fgcolor: Color::Default,
             bgcolor: Color::Default,
             mode: 0,
+            underline: Underline::None,
+            underline_color: Color::Default,
         }
     }
 
@@ -83,14 +105,18 @@ impl Attrs {
     }
 
     pub fn underline(&self) -> bool {
-        self.mode & TEXT_MODE_UNDERLINE != 0
+        self.underline != Underline::None
     }
 
-    pub fn set_underline(&mut self, underline: bool) {
-        if underline {
-            self.mode |= TEXT_MODE_UNDERLINE;
+    pub fn strike(&self) -> bool {
+        self.mode & TEXT_MODE_STRIKE != 0
+    }
+
+    pub fn set_strike(&mut self, strike: bool) {
+        if strike {
+            self.mode |= TEXT_MODE_STRIKE;
         } else {
-            self.mode &= !TEXT_MODE_UNDERLINE;
+            self.mode &= !TEXT_MODE_STRIKE;
         }
     }
 
@@ -147,10 +173,33 @@ impl Attrs {
         } else {
             attrs.italic(self.italic())
         };
-        let attrs = if self.underline() == other.underline() {
+        // Keep extended parameters in standalone sequences so legacy clients
+        // can receive a straight underline without changing adjacent colors.
+        if self.underline_color != other.underline_color {
+            match self.underline_color {
+                Color::Default => writer.write_str("\x1b[59m")?,
+                Color::Idx(i) => write!(writer, "\x1b[58:5:{i}m")?,
+                Color::Rgb(r, g, b) => write!(writer, "\x1b[58:2::{r}:{g}:{b}m")?,
+            }
+        }
+        if self.strike() != other.strike() {
+            writer.write_str(if self.strike() { "\x1b[9m" } else { "\x1b[29m" })?;
+        }
+        let attrs = if self.underline == other.underline {
             attrs
         } else {
-            attrs.underline(self.underline())
+            match self.underline {
+                Underline::None | Underline::Single => attrs.underline(self.underline()),
+                style => {
+                    writer.write_str(match style {
+                        Underline::Double => "\x1b[4:2m",
+                        Underline::Curly => "\x1b[4:3m",
+                        Underline::Dotted => "\x1b[4:4m",
+                        _ => "\x1b[4:5m",
+                    })?;
+                    attrs
+                }
+            }
         };
         let attrs = if self.inverse() == other.inverse() {
             attrs

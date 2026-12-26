@@ -1,6 +1,6 @@
 use unicode_width::{UnicodeWidthChar as _, UnicodeWidthStr as _};
 
-// chosen to make the size of the cell struct 32 bytes
+// Preserve the existing text budget even with colored decorations.
 const CONTENT_BYTES: usize = 22;
 
 const IS_WIDE: u8 = 0b1000_0000;
@@ -14,7 +14,7 @@ pub struct Cell {
     len: u8,
     attrs: crate::attrs::Attrs,
 }
-const _: () = assert!(core::mem::size_of::<Cell>() == 32);
+const _: () = assert!(core::mem::size_of::<Cell>() == 37);
 
 impl PartialEq<Self> for Cell {
     fn eq(&self, other: &Self) -> bool {
@@ -186,6 +186,24 @@ impl Cell {
     #[must_use]
     pub fn underline(&self) -> bool {
         self.attrs.underline()
+    }
+
+    /// The underline pattern for this cell.
+    #[must_use]
+    pub fn underline_style(&self) -> crate::Underline {
+        self.attrs.underline
+    }
+
+    /// An explicit underline color, or Default to follow the foreground.
+    #[must_use]
+    pub fn underline_color(&self) -> crate::Color {
+        self.attrs.underline_color
+    }
+
+    /// Whether to draw a line through the cell.
+    #[must_use]
+    pub fn strikethrough(&self) -> bool {
+        self.attrs.strike()
     }
 
     /// Returns whether the cell should be rendered with the inverse text

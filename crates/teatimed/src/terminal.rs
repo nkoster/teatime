@@ -339,6 +339,22 @@ impl Terminal {
         self.0.screen().application_cursor()
     }
 
+    pub(crate) fn pane_key(&self, key: &str) -> Option<std::borrow::Cow<'static, [u8]>> {
+        let screen = self.0.screen();
+        let cursor = self.application_cursor() && !screen.disambiguate_keys();
+        let legacy = teatime_protocol::pane_key_bytes(key, cursor)?;
+        let enhanced = match key {
+            "escape" => screen.enhanced_key(27, false, false, false),
+            _ => key.strip_prefix("ctrl-").and_then(|letter| {
+                screen.enhanced_key(*letter.as_bytes().first()?, false, false, true)
+            }),
+        };
+        Some(match enhanced {
+            Some(sequence) => sequence.into_bytes().into(),
+            None => legacy.into(),
+        })
+    }
+
     pub fn bracketed_paste(&self) -> bool {
         self.0.screen().bracketed_paste()
     }
@@ -1104,8 +1120,16 @@ impl vt100::Callbacks for State {
                 let (rows, cols) = screen.size();
                 let _ = write!(self.replies, "\x1b[8;{};{}t", rows.get(), cols.get());
             }
-            // Kitty keyboard protocol query: report 0 flags explicitly so apps don't hang.
-            (Some(b'?'), None, [] | [[0]], 'u') => self.replies.push_str("\x1b[?0u"),
+            (Some(b'?'), None, [] | [[0]], 'u') => {
+                let _ = write!(
+                    self.replies,
+                    "\x1b[?{}u",
+                    u8::from(screen.disambiguate_keys())
+                );
+            }
+            (Some(b'?'), None, [[4]], 'm') => {
+                let _ = write!(self.replies, "\x1b[>4;{}m", screen.modify_other_keys());
+            }
             // DECRQM: request DEC private mode status.
             (Some(b'?'), Some(b'$'), [[mode]], 'p') => {
                 let status = match *mode {
@@ -1261,6 +1285,76 @@ mod tests {
             terminal.advance(input, false);
             assert_eq!(terminal.display_screen().cursor_position(), expected);
         }
+    }
+
+    #[test]
+    fn keyboard_settings_are_bounded_and_scoped_to_the_active_screen() {
+        let mut t = Terminal::new(Size::DEFAULT);
+        t.advance(b"\x1b[>31u\x1b[?u\x1b[>4;2m\x1b[?4m", false);
+        assert_eq!(t.replies(), "\x1b[?1u\x1b[>4;2m");
+        t.advance(
+            b"\x1b[?1049h\x1b[?u\x1b[?4m\x1b[>0u\x1b[?1049l\x1b[?u",
+            false,
+        );
+        assert_eq!(t.replies(), "\x1b[?0u\x1b[>4;0m\x1b[?1u");
+        let mut projection = vt100::Parser::default();
+        projection.process(t.snapshot().as_bytes());
+        assert!(projection.screen().disambiguate_keys());
+        assert_eq!(&*t.pane_key("ctrl-c").unwrap(), b"\x1b[99;5u");
+        assert_eq!(&*t.pane_key("escape").unwrap(), b"\x1b[27;1u");
+        assert_eq!(projection.screen().modify_other_keys(), 2);
+        let (full, diff) = t.advance(b"\x1b[=1;3u\x1b[>4n", true).unwrap();
+        assert!(!full);
+        projection.process(diff.as_bytes());
+        assert!(!projection.screen().disambiguate_keys());
+        assert_eq!(&*t.pane_key("ctrl-c").unwrap(), b"\x03");
+        assert_eq!(projection.screen().modify_other_keys(), 0);
+        t.advance(b"\x1b[=1;2u\x1b[=2;2u\x1b[?u", false);
+        assert_eq!(t.replies(), "\x1b[?1u");
+        for _ in 0..40 {
+            t.advance(b"\x1b[>1u", false);
+        }
+        t.advance(b"\x1b[<32u\x1b[?u\x1b[<u\x1b[?u", false);
+        assert_eq!(t.replies(), "\x1b[?1u\x1b[?0u");
+        t.advance(b"\x1b[>1u\x1b[>4;1m\x1bc\x1b[?u\x1b[?4m", false);
+        assert_eq!(t.replies(), "\x1b[?0u\x1b[>4;0m");
+    }
+
+    #[test]
+    fn decorated_cells_survive_diffs_reflow_and_history() {
+        use vt100::{Color, Underline};
+        let size = Size::new(2, 12).unwrap();
+        let mut t = Terminal::new(size);
+        t.advance(b"\x1b[9;4:3;58:2::9:50:200mabc", false);
+        let mut projection = vt100::Parser::new(size.rows(), size.cols(), 0);
+        let check = |cell: &vt100::Cell| {
+            assert_eq!(cell.contents(), "a");
+            assert!(cell.strikethrough());
+            assert_eq!(cell.underline_style(), Underline::Curly);
+            assert_eq!(cell.underline_color(), Color::Rgb(9, 50, 200));
+        };
+        projection.process(t.snapshot().as_bytes());
+        check(projection.screen().cell(0, 0).unwrap());
+        let (full, diff) = t
+            .advance(b"\x1b[29;4:2;58;5;123md\x1b[59;24me", true)
+            .unwrap();
+        assert!(!full);
+        projection.process(diff.as_bytes());
+        let double = projection.screen().cell(0, 3).unwrap();
+        assert_eq!(double.underline_color(), Color::Idx(123));
+        assert_eq!(double.underline_style(), Underline::Double);
+        assert!(!double.strikethrough());
+        let reset = projection.screen().cell(0, 4).unwrap();
+        assert!(!reset.underline());
+        assert_eq!(reset.underline_color(), Color::Default);
+        t.advance(b"\r\nprompt\r\n", false);
+        assert_eq!(t.history(1), "abcde\n");
+        let page = t.scrollback_page(ScrollbackPosition::BeforeLive(1), 0, 1);
+        let mut history = vt100::Parser::default();
+        history.process(page.rows[0].as_bytes());
+        check(history.screen().cell(0, 0).unwrap());
+        t.resize(Size::new(6, 4).unwrap());
+        check(t.display_screen().cell(0, 0).unwrap());
     }
 
     #[test]

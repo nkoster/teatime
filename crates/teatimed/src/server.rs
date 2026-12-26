@@ -14,11 +14,12 @@ use std::{
 };
 
 use teatime_protocol::{
-    AGENT_IO, ANSI_DISPLAY, DEFAULT_SCROLLBACK_LINES, ErrorCode, FrameReader, HISTORY,
-    HISTORY_STREAM, Incoming, MAX_PANES, MAX_SCROLLBACK_LINES, MAX_SESSIONS, MULTI_ATTACH,
-    MULTIPLEX, Message, Name, PaneInput, PaneTarget, SCROLLBACK, SCROLLBACK_PAGE, SCROLLBACK_WRAPS,
-    SERVER_CONTROL, ScrollbackPosition, ServerStatus, SessionInfo, SessionLayout, Size, SplitAxis,
-    TERMINAL_META, VERSION, WORKING_DIRECTORY, invalid, write_frame,
+    AGENT_IO, ANSI_DISPLAY, DEFAULT_SCROLLBACK_LINES, EXTENDED_SGR, ErrorCode, FrameReader,
+    HISTORY, HISTORY_STREAM, Incoming, KEYBOARD_MODES, MAX_PANES, MAX_SCROLLBACK_LINES,
+    MAX_SESSIONS, MULTI_ATTACH, MULTIPLEX, Message, Name, PaneInput, PaneTarget, SCROLLBACK,
+    SCROLLBACK_PAGE, SCROLLBACK_WRAPS, SERVER_CONTROL, ScrollbackPosition, ServerStatus,
+    SessionInfo, SessionLayout, Size, SplitAxis, TERMINAL_META, VERSION, WORKING_DIRECTORY,
+    invalid, write_frame,
 };
 use teatime_unix::verify_peer;
 use tokio::{
@@ -729,7 +730,9 @@ async fn connection(
         | SCROLLBACK_PAGE
         | SCROLLBACK_WRAPS
         | HISTORY_STREAM
-        | WORKING_DIRECTORY;
+        | WORKING_DIRECTORY
+        | EXTENDED_SGR
+        | KEYBOARD_MODES;
     let capabilities = match hello {
         Message::Hello {
             min,
@@ -808,11 +811,10 @@ async fn connection(
             limit,
         } if scrollback_cap => {
             let request = HistoryRequest::Recent { offset, limit };
-            let stream = capabilities & HISTORY_STREAM != 0;
             return tokio::select! {
                 biased;
                 _ = shutdown.changed() => Ok(()),
-                result = send_history(&mut writer, &registry, &target, request, stream) => result,
+                result = send_history(&mut writer, &registry, &target, request, capabilities) => result,
             };
         }
         Message::ScrollbackPageQuery {
@@ -827,6 +829,7 @@ async fn connection(
                 if capabilities & SCROLLBACK_WRAPS == 0 {
                     page.wrap_cols = None;
                 }
+                project_rows(&mut page.rows, capabilities);
                 Message::ScrollbackPage(page)
             }),
         },
@@ -987,7 +990,7 @@ async fn send_history(
     registry: &Registry,
     target: &PaneTarget,
     mut request: HistoryRequest,
-    stream: bool,
+    capabilities: u32,
 ) -> io::Result<()> {
     // Keep this pane's mailbox across writes, even if the session changes
     // active panes. The PTY task never waits on the client or pins old rows.
@@ -996,7 +999,7 @@ async fn send_history(
         Err(fault) => return send(writer, fault.message()).await,
     };
     loop {
-        let chunk = match read_history(&entry, request).await {
+        let mut chunk = match read_history(&entry, request).await {
             Ok(chunk) => chunk,
             Err(fault) if fault.code == ErrorCode::Missing => {
                 let missing = Fault::new(
@@ -1007,6 +1010,7 @@ async fn send_history(
             }
             Err(fault) => return send(writer, fault.message()).await,
         };
+        project_rows(&mut chunk.rows, capabilities);
         send(
             writer,
             Message::ScrollbackSlice {
@@ -1017,7 +1021,7 @@ async fn send_history(
         )
         .await?;
         match chunk.next {
-            Some(next) if stream => request = next,
+            Some(next) if capabilities & HISTORY_STREAM != 0 => request = next,
             _ => return Ok(()),
         }
     }
@@ -1113,6 +1117,64 @@ async fn search_pane(
         .map_err(|_| Fault::gone())?
 }
 
+// The VT formatter emits extended underline parameters as standalone SGR.
+// Older parsers reject colons, including on scrollback connections.
+fn legacy_underlines(ansi: &mut String) {
+    if !ansi.contains("\x1b[4:") && !ansi.contains("\x1b[58:") {
+        return;
+    }
+    let mut plain = String::with_capacity(ansi.len());
+    let mut parts = ansi.split("\x1b[");
+    plain.push_str(parts.next().unwrap_or_default());
+    for part in parts {
+        if (part.starts_with("4:") || part.starts_with("58:"))
+            && let Some((_, tail)) = part.split_once('m')
+        {
+            if part.starts_with("4:") {
+                plain.push_str("\x1b[4m");
+            }
+            plain.push_str(tail);
+        } else {
+            plain.push_str("\x1b[");
+            plain.push_str(part);
+        }
+    }
+    *ansi = plain;
+}
+
+fn project_rows(rows: &mut [String], capabilities: u32) {
+    if capabilities & EXTENDED_SGR == 0 {
+        rows.iter_mut().for_each(legacy_underlines);
+    }
+}
+
+async fn send_display(
+    writer: &mut (impl AsyncWrite + Unpin),
+    mut message: Message,
+    capabilities: u32,
+) -> io::Result<()> {
+    if let Message::Snapshot { ansi, .. } | Message::Update { ansi, .. } = &mut message {
+        if capabilities & KEYBOARD_MODES == 0 {
+            // The VT formatter appends at most one setting of each kind.
+            for suffix in [
+                "\x1b[>4;0m",
+                "\x1b[>4;1m",
+                "\x1b[>4;2m",
+                "\x1b[=0u",
+                "\x1b[=1u",
+            ] {
+                if ansi.ends_with(suffix) {
+                    ansi.truncate(ansi.len() - suffix.len());
+                }
+            }
+        }
+        if capabilities & EXTENDED_SGR == 0 {
+            legacy_underlines(ansi);
+        }
+    }
+    send(writer, message).await
+}
+
 async fn attach(
     id: u64,
     size: Size,
@@ -1154,14 +1216,14 @@ async fn attach(
         if capabilities & WORKING_DIRECTORY != 0 {
             send(writer, Message::AttachedPane(entry.pane_id)).await?;
         }
-        send(writer, first).await?;
+        send_display(writer, first, capabilities).await?;
         let mut deadline = None;
         loop {
             tokio::select! {
                 event = display.recv() => {
                     let Some(event) = event else { return Ok(()) };
                     let final_event = matches!(event, Message::Exit(_) | Message::Error { .. });
-                    send(writer, event).await?;
+                    send_display(writer, event, capabilities).await?;
                     if final_event {
                         return Ok(());
                     }
@@ -1194,7 +1256,7 @@ async fn attach(
                         // Once the shell exits, deliver queued output and the Exit frame.
                         if fault.code == ErrorCode::Missing {
                             while let Some(event) = display.recv().await {
-                                send(writer, event).await?;
+                                send_display(writer, event, capabilities).await?;
                             }
                             return Ok(());
                         }
@@ -1269,7 +1331,7 @@ mod tests {
                 offset: 0,
                 limit: 2,
             };
-            let stream = send_history(&mut writer, &registry, &target, request, true);
+            let stream = send_history(&mut writer, &registry, &target, request, HISTORY_STREAM);
             let pane = async {
                 let Some(Command::ReadHistory { reply, .. }) = mailbox.recv().await else {
                     panic!("expected first history read");

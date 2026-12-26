@@ -23,7 +23,7 @@ teatimed = { path = "../teatimed" }
 tokio = { workspace = true, features = ["fs", "io-std", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
 tracing.workspace = true
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt"] }
-vt100 = { version = "0.18.1", default-features = false, optional = true }
+vt100 = { package = "teatime-vt100", path = "../vendor/vt100", default-features = false, optional = true }
 
 [build-dependencies]
 cc = { version = "1.6", optional = true }

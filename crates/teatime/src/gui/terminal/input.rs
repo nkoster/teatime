@@ -132,7 +132,8 @@ impl Terminal {
         }
         let mut middle_press = None;
         let mut alt_text = false;
-        for event in events {
+        let mut events = events.into_iter().peekable();
+        while let Some(event) = events.next() {
             let focused =
                 style.active && response.has_focus() && self.paste.is_none() && style.accept_input;
             match event {
@@ -290,7 +291,21 @@ impl Terminal {
                     } else if key == Key::Paste {
                         self.trigger_paste(ui);
                     } else if let Some(bytes) = key_bytes(screen, key, modifiers) {
+                        if (modifiers.alt || modifiers.ctrl)
+                            && (screen.disambiguate_keys() || screen.modify_other_keys() > 0)
+                            && let Some(ascii) = ascii_key(key).filter(|a| (32..127).contains(a))
+                            && let Some(Event::Text(text)) = events.peek()
+                        {
+                            // Preserve composed and AltGr text. Consume only the
+                            // matching printable echo of the encoded chord.
+                            if !text.as_bytes().eq_ignore_ascii_case(&[ascii]) {
+                                alt_text = false;
+                                continue;
+                            }
+                            events.next();
+                        }
                         self.send_raw(bytes);
+                        alt_text = false;
                     } else {
                         alt_text = modifiers.alt && !modifiers.ctrl && !modifiers.command;
                     }
@@ -479,8 +494,53 @@ fn format_dropped_files<'a>(paths: impl IntoIterator<Item = &'a Path>) -> Option
     (!formatted.is_empty()).then_some(formatted)
 }
 
+fn ascii_key(key: Key) -> Option<u8> {
+    match egui_key_stroke(key, Modifiers::NONE)?.key {
+        KeyCode::Enter => Some(13),
+        KeyCode::Tab => Some(9),
+        KeyCode::Backspace => Some(127),
+        KeyCode::Escape => Some(27),
+        KeyCode::Space => Some(b' '),
+        KeyCode::Char(ch) if ch.is_ascii() => Some(ch.to_ascii_lowercase() as u8),
+        _ => None,
+    }
+}
+
 fn key_bytes(screen: &Screen, key: Key, modifiers: Modifiers) -> Option<Vec<u8>> {
-    let altered = modifiers.shift || modifiers.alt || modifiers.ctrl;
+    let code =
+        1 + u8::from(modifiers.shift) + 2 * u8::from(modifiers.alt) + 4 * u8::from(modifiers.ctrl);
+    let altered = code != 1;
+    let kitty = screen.disambiguate_keys();
+    let level = screen.modify_other_keys();
+    if kitty || level != 0 {
+        if let Some(ascii) = ascii_key(key)
+            && let Some(sequence) =
+                screen.enhanced_key(ascii, modifiers.shift, modifiers.alt, modifiers.ctrl)
+        {
+            return Some(sequence.into_bytes());
+        }
+        if altered {
+            let number = match key {
+                Key::Insert => Some(2),
+                Key::Delete => Some(3),
+                Key::PageUp => Some(5),
+                Key::PageDown => Some(6),
+                Key::F3 if kitty => Some(13),
+                Key::F5 => Some(15),
+                Key::F6 => Some(17),
+                Key::F7 => Some(18),
+                Key::F8 => Some(19),
+                Key::F9 => Some(20),
+                Key::F10 => Some(21),
+                Key::F11 => Some(23),
+                Key::F12 => Some(24),
+                _ => None,
+            };
+            if let Some(number) = number {
+                return Some(format!("\x1b[{number};{code}~").into_bytes());
+            }
+        }
+    }
     let suffix = match key {
         Key::ArrowUp => Some('A'),
         Key::ArrowDown => Some('B'),
@@ -488,20 +548,20 @@ fn key_bytes(screen: &Screen, key: Key, modifiers: Modifiers) -> Option<Vec<u8>>
         Key::ArrowLeft => Some('D'),
         Key::Home => Some('H'),
         Key::End => Some('F'),
+        Key::F1 if kitty || (level > 0 && altered) => Some('P'),
+        Key::F2 if kitty || (level > 0 && altered) => Some('Q'),
+        Key::F3 if level > 0 && altered => Some('R'),
+        Key::F4 if kitty || (level > 0 && altered) => Some('S'),
         _ => None,
     };
     if let Some(suffix) = suffix {
         if altered {
-            let code = 1
-                + u8::from(modifiers.shift)
-                + 2 * u8::from(modifiers.alt)
-                + 4 * u8::from(modifiers.ctrl);
             return Some(format!("\x1b[1;{code}{suffix}").into_bytes());
         }
         return Some(
             format!(
                 "\x1b{}{suffix}",
-                if screen.application_cursor() {
+                if screen.application_cursor() && !kitty {
                     'O'
                 } else {
                     '['
@@ -525,6 +585,7 @@ fn key_bytes(screen: &Screen, key: Key, modifiers: Modifiers) -> Option<Vec<u8>>
         Key::PageDown => b"\x1b[6~",
         Key::F1 => b"\x1bOP",
         Key::F2 => b"\x1bOQ",
+        Key::F3 if kitty => b"\x1b[13~",
         Key::F3 => b"\x1bOR",
         Key::F4 => b"\x1bOS",
         Key::F5 => b"\x1b[15~",
@@ -610,6 +671,37 @@ mod tests {
                 "{modifiers:?}"
             );
         }
+    }
+
+    #[test]
+    fn enhanced_keys_respect_modes_precedence_and_reset() {
+        let mut parser = vt100::Parser::new(Size::DEFAULT.rows(), Size::DEFAULT.cols(), 0);
+        let check = |s: &Screen, k, m, expected: &[u8]| {
+            assert_eq!(key_bytes(s, k, m).as_deref(), Some(expected))
+        };
+        parser.process(b"\x1b[>4;1m");
+        check(parser.screen(), Key::Tab, Modifiers::ALT, b"\x1b[27;3;9~");
+        check(parser.screen(), Key::C, Modifiers::CTRL, b"\x03");
+        parser.process(b"\x1b[>4;2m");
+        check(parser.screen(), Key::Tab, Modifiers::SHIFT, b"\x1b[27;2;9~");
+        check(parser.screen(), Key::C, Modifiers::CTRL, b"\x1b[27;5;99~");
+        parser.process(b"\x1b[>1u");
+        check(parser.screen(), Key::C, Modifiers::CTRL, b"\x1b[99;5u");
+        check(
+            parser.screen(),
+            Key::OpenBracket,
+            Modifiers::ALT,
+            b"\x1b[91;3u",
+        );
+        check(parser.screen(), Key::Escape, Modifiers::NONE, b"\x1b[27;1u");
+        check(parser.screen(), Key::Enter, Modifiers::NONE, b"\r");
+        check(parser.screen(), Key::Enter, Modifiers::SHIFT, b"\x1b[13;2u");
+        check(parser.screen(), Key::F3, Modifiers::ALT, b"\x1b[13;3~");
+        assert_eq!(key_bytes(parser.screen(), Key::A, Modifiers::SHIFT), None);
+        parser.process(b"\x1b[<u");
+        check(parser.screen(), Key::C, Modifiers::CTRL, b"\x1b[27;5;99~");
+        parser.process(b"\x1b[>4m");
+        check(parser.screen(), Key::C, Modifiers::CTRL, b"\x03");
     }
 
     #[test]

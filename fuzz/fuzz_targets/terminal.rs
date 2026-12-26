@@ -1,7 +1,9 @@
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use teatime_protocol::{MAX_RESPONSE, Size, validate_display_ansi};
+use teatime_protocol::{
+    EXTENDED_SGR, KEYBOARD_MODES, MAX_RESPONSE, Size, validate_display_with_capabilities,
+};
 use teatimed::terminal::Terminal;
 
 fuzz_target!(|input: &[u8]| {
@@ -15,7 +17,8 @@ fuzz_target!(|input: &[u8]| {
         }
         if let Some((_, diff)) = terminal.advance(chunk, true) {
             assert!(diff.len() < MAX_RESPONSE);
-            validate_display_ansi(&diff).expect("projection emits only allowed display operations");
+            validate_display_with_capabilities(&diff, EXTENDED_SGR | KEYBOARD_MODES)
+                .expect("projection emits only allowed display operations");
         }
         assert!(terminal.scrollback_len() <= LINES);
         assert!(terminal.scrollback_bytes() <= BYTES);
@@ -23,5 +26,6 @@ fuzz_target!(|input: &[u8]| {
     }
     let snapshot = terminal.snapshot();
     assert!(snapshot.len() < MAX_RESPONSE);
-    validate_display_ansi(&snapshot).expect("snapshot emits only allowed display operations");
+    validate_display_with_capabilities(&snapshot, EXTENDED_SGR | KEYBOARD_MODES)
+        .expect("snapshot emits only allowed display operations");
 });

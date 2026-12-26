@@ -7,7 +7,7 @@ use eframe::egui::{
     text::LayoutJob, vec2,
 };
 use teatime_protocol::{HyperlinkSpan, MAX_COLS, MAX_ROWS, Size};
-use vt100::{Color, Screen};
+use vt100::{Color, Screen, Underline};
 
 use super::{SearchMatch, rgb, rows::RowSource};
 use crate::config::{self, Theme};
@@ -21,7 +21,9 @@ struct ResolvedCell<'a> {
     bg: Option<Color32>,
     bold: bool,
     italic: bool,
-    underline: bool,
+    underline: Underline,
+    underline_color: Option<Color32>,
+    strike: bool,
     wide: bool,
     wide_continuation: bool,
 }
@@ -30,7 +32,7 @@ impl ResolvedCell<'_> {
     fn has_foreground(&self) -> bool {
         !self.wide_continuation
             && !self.contents.is_empty()
-            && (self.contents != " " || self.underline)
+            && (self.contents != " " || self.underline != Underline::None || self.strike)
     }
 }
 
@@ -194,41 +196,11 @@ fn resolve_cell<'a>(
         row_links,
         hover_link,
     } = *ctx;
-    let (contents, fg_raw, bg_raw, bold, dim, italic, mut underline, inverse, wide, wide_cont) =
-        match source {
-            RowSource::Live(screen, row) => {
-                let c = screen.cell(*row, col)?;
-                (
-                    c.contents(),
-                    c.fgcolor(),
-                    c.bgcolor(),
-                    c.bold(),
-                    c.dim(),
-                    c.italic(),
-                    c.underline(),
-                    c.inverse(),
-                    c.is_wide(),
-                    c.is_wide_continuation(),
-                )
-            }
-            RowSource::Scrollback(Some(row)) => {
-                let c = row.cells.get(usize::from(col))?;
-                (
-                    c.contents.as_str(),
-                    c.fg,
-                    c.bg,
-                    c.bold,
-                    c.dim,
-                    c.italic,
-                    c.underline,
-                    c.inverse,
-                    c.wide,
-                    c.wide_continuation,
-                )
-            }
-            RowSource::Scrollback(None) => return None,
-        };
-
+    let cell = source.cell(col)?;
+    let mut underline = cell.underline_style();
+    let underline_color = cell.underline_color();
+    let bg_raw = cell.bgcolor();
+    let inverse = cell.inverse();
     let selected = selection
         .as_ref()
         .is_some_and(|columns| columns.contains(&col));
@@ -239,7 +211,7 @@ fn resolve_cell<'a>(
         })
     });
 
-    let mut fg = terminal_color(fg_raw, theme.foreground, theme);
+    let mut fg = terminal_color(cell.fgcolor(), theme.foreground, theme);
     let mut bg_color = terminal_color(bg_raw, theme.background, theme);
     if inverse {
         std::mem::swap(&mut fg, &mut bg_color);
@@ -254,7 +226,7 @@ fn resolve_cell<'a>(
             fg = rgb(theme.background);
         }
     }
-    if dim {
+    if cell.dim() {
         fg = fg.gamma_multiply(0.65);
     }
     if selected {
@@ -264,27 +236,30 @@ fn resolve_cell<'a>(
             std::mem::swap(&mut fg, &mut bg_color);
         }
     }
-    if hover_link
+    let linked = hover_link
         .is_some_and(|link| link.row == vrow && col >= link.start_col && col < link.end_col)
         || row_links
             .iter()
-            .any(|link| link.row == vrow && col >= link.start_col && col < link.end_col)
-    {
-        underline = true;
+            .any(|link| link.row == vrow && col >= link.start_col && col < link.end_col);
+    if linked && underline == Underline::None {
+        underline = Underline::Single;
     }
 
     let bg = (selected || search_hit.is_some() || inverse || bg_raw != Color::Default)
         .then_some(bg_color);
 
     Some(ResolvedCell {
-        contents,
+        contents: cell.contents(),
         fg,
         bg,
-        bold,
-        italic,
+        bold: cell.bold(),
+        italic: cell.italic(),
         underline,
-        wide,
-        wide_continuation: wide_cont,
+        underline_color: (underline_color != Color::Default)
+            .then(|| terminal_color(underline_color, theme.foreground, theme)),
+        strike: cell.strikethrough(),
+        wide: cell.is_wide(),
+        wide_continuation: cell.is_wide_continuation(),
     })
 }
 
@@ -344,7 +319,17 @@ fn joined_emoji(
                 first.bold,
                 first.italic,
                 first.underline,
-            ) != (next.fg, next.bg, next.bold, next.italic, next.underline)
+                first.underline_color,
+                first.strike,
+            ) != (
+                next.fg,
+                next.bg,
+                next.bold,
+                next.italic,
+                next.underline,
+                next.underline_color,
+                next.strike,
+            )
         {
             return None;
         }
@@ -481,6 +466,70 @@ fn paint_cell_foreground(
     cell: &ResolvedCell<'_>,
     text: &mut CellText<'_>,
 ) {
+    paint_glyph(painter, rect, cell_height, scale, cell, text);
+    if cell.underline != Underline::None || cell.strike {
+        paint_decoration(&mut text.shapes, rect.round_to_pixels(scale), scale, cell);
+    }
+}
+
+fn paint_decoration(shapes: &mut Vec<Shape>, bounds: Rect, scale: f32, cell: &ResolvedCell<'_>) {
+    let pixel = scale.recip();
+    let weight = scale.round().max(1.0) * pixel;
+    if cell.strike {
+        shapes.push(Shape::hline(
+            bounds.x_range(),
+            bounds.center().y,
+            Stroke::new(weight, cell.fg),
+        ));
+    }
+    let stroke = Stroke::new(weight, cell.underline_color.unwrap_or(cell.fg));
+    let y = bounds.bottom() - weight;
+    match cell.underline {
+        Underline::None => {}
+        Underline::Single => shapes.push(Shape::hline(bounds.x_range(), y, stroke)),
+        Underline::Double => {
+            shapes.push(Shape::hline(bounds.x_range(), y - 2.0 * weight, stroke));
+            shapes.push(Shape::hline(bounds.x_range(), y, stroke));
+        }
+        Underline::Curly => {
+            // Complete each wave at the cell boundary, including wide glyphs.
+            let waves = (bounds.width() / (6.0 * weight)).round().clamp(1.0, 16.0) as usize;
+            let steps = 4 * waves;
+            let points = (0..=steps)
+                .map(|i| {
+                    let x = bounds.left() + bounds.width() * i as f32 / steps as f32;
+                    let offset = [1.0, 0.0, 1.0, 2.0][i % 4];
+                    pos2(x, y - offset * weight)
+                })
+                .collect();
+            shapes.push(Shape::line(points, stroke));
+        }
+        Underline::Dotted | Underline::Dashed => {
+            let period = if cell.underline == Underline::Dotted {
+                2.0
+            } else {
+                6.0
+            };
+            let count = (bounds.width() / (period * weight))
+                .round()
+                .clamp(1.0, 64.0) as usize;
+            let step = bounds.width() / count as f32;
+            for i in 0..count {
+                let x = bounds.left() + step * i as f32;
+                shapes.push(Shape::hline(x..=x + step * 0.5, y, stroke));
+            }
+        }
+    }
+}
+
+fn paint_glyph(
+    painter: &egui::Painter,
+    rect: Rect,
+    cell_height: f32,
+    scale: f32,
+    cell: &ResolvedCell<'_>,
+    text: &mut CellText<'_>,
+) {
     if !cell.contents.is_ascii() {
         // Graphics can draw immediately using a different clip rectangle.
         text.flush_shapes(painter);
@@ -493,13 +542,6 @@ fn paint_cell_foreground(
             cell.bold,
             cell.italic,
         ) {
-            if cell.underline {
-                painter.hline(
-                    rect.x_range(),
-                    rect.bottom() - 1.0,
-                    Stroke::new(1.0, cell.fg),
-                );
-            }
             return;
         }
     }
@@ -511,13 +553,6 @@ fn paint_cell_foreground(
             italic: cell.italic,
         };
         if batch.push(painter.ctx(), cell.contents, rect, style) {
-            if cell.underline {
-                text.shapes.push(Shape::hline(
-                    rect.round_to_pixels(scale).x_range(),
-                    rect.bottom() - 1.0,
-                    Stroke::new(1.0, cell.fg),
-                ));
-            }
             return;
         }
         batch.flush(painter);
@@ -548,30 +583,11 @@ fn paint_cell_foreground(
             let origin = bounds.center() - ink.center().to_vec2();
             painter.extend(layout.shapes(origin.round_to_pixels(scale), cell.fg, scale));
         }
-        if cell.underline {
-            painter.hline(
-                bounds.x_range(),
-                bounds.bottom() - 1.,
-                Stroke::new(1., cell.fg),
-            );
-        }
         return;
     }
     let galley = &layout.galley;
     let top = rect.top() + ((cell_height - galley.size().y) / 2.0).max(0.0);
     let pos = pos2(rect.left(), top);
-    if cell.underline
-        && let Some(row) = galley.rows.first()
-        && let Some(glyph) = row.glyphs.first()
-    {
-        // End underlines at the same pixel boundary as the next cell.
-        let y = top.round_to_pixels(scale) + row.pos.y + glyph.font_rect().bottom();
-        text.shapes.push(Shape::hline(
-            rect.round_to_pixels(scale).x_range(),
-            y,
-            Stroke::new(1.0, cell.fg),
-        ));
-    }
     if !galley.is_empty() {
         text.shapes.extend(layout.shapes(pos, cell.fg, scale));
     }

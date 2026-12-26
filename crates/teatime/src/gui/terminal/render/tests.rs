@@ -108,7 +108,9 @@ fn emoji_join_preserves_model_columns_and_splits_at_cursor_or_selection() {
                 wide_continuation: c.is_wide_continuation(),
                 bold: false,
                 italic: false,
-                underline: false,
+                underline: Underline::None,
+                underline_color: None,
+                strike: false,
                 fg: Color32::WHITE,
                 bg: None,
             })
@@ -747,4 +749,49 @@ fn terminal_draws_missing_braille_glyphs_inside_their_cells() {
         ],
     );
     assert_eq!(text, ["A"]);
+}
+
+#[test]
+fn live_and_cached_decorations_share_style_color_and_geometry() {
+    let mut parser = vt100::Parser::default();
+    let ansi = "\x1b[9;58;2;21;42;63;4m \x1b[4:2mB\x1b[4:3mC\x1b[4:4mD\x1b[4:5mE";
+    parser.process(ansi.as_bytes());
+    let cached = RenderedRow::from_basic_ansi(ansi, 5, &mut vt100::Parser::default());
+    let ctx = RowRenderContext {
+        vrow: 0,
+        global_line: 0,
+        theme: config::fallback_theme(true),
+        selection: None,
+        selection_background: None,
+        search: None,
+        row_links: &[],
+        hover_link: None,
+    };
+    let bounds = Rect::from_min_size(Pos2::ZERO, vec2(12., 22.));
+    for source in [
+        RowSource::Live(parser.screen(), 0),
+        RowSource::Scrollback(Some(&cached)),
+    ] {
+        for (col, count) in [1, 2, 1, 6, 2].into_iter().enumerate() {
+            let cell = resolve_cell(&source, col as u16, &ctx).unwrap();
+            assert!(cell.has_foreground());
+            let mut shapes = Vec::new();
+            paint_decoration(&mut shapes, bounds, 1., &cell);
+            assert_eq!(shapes.len(), count + 1);
+            assert!(
+                matches!(shapes[0], Shape::LineSegment{points, stroke} if points[0].y == bounds.center().y && stroke.color == cell.fg)
+            );
+            let color = Color32::from_rgb(21, 42, 63);
+            for shape in &shapes[1..] {
+                match shape {
+                    Shape::LineSegment { stroke, .. } => assert_eq!(stroke.color, color),
+                    Shape::Path(path) => {
+                        assert_eq!(col, 2);
+                        assert_eq!(path.stroke.color, egui::epaint::ColorMode::Solid(color));
+                    }
+                    _ => panic!("unexpected decoration"),
+                }
+            }
+        }
+    }
 }

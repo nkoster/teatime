@@ -466,6 +466,30 @@ fn terminal_views_route_input_and_tint_unfocused_panes() {
     }
     frame(&mut panes, &mut ids, 2, false, Vec::new());
     frame(&mut panes, &mut ids, 2, true, Vec::new());
+    projection.parser.process(b"\x1b[>1u");
+    panes[2].1.send_modify(|display| {
+        display.screen = Some(Arc::new(projection.parser.screen().clone()));
+    });
+    // A printable Alt chord can generate both Key and Text. Preserve
+    // composed text and send no duplicate character after a CSI u key.
+    for (text, expected) in [("a", "\x1b[97;3u"), ("á", "á")] {
+        let press = Event::Key {
+            key: Key::A,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::ALT,
+        };
+        frame(
+            &mut panes,
+            &mut ids,
+            2,
+            true,
+            vec![press, Event::Text(text.into())],
+        );
+        assert_eq!(panes[2].2.try_recv().unwrap().1, expected.as_bytes());
+        assert!(panes[2].2.try_recv().is_err());
+    }
 }
 
 #[test]

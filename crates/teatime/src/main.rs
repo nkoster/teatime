@@ -22,9 +22,9 @@ use std::{
 
 use serde_json::json;
 use teatime_protocol::{
-    AGENT_IO, ANSI_DISPLAY, ErrorCode, HISTORY, HISTORY_STREAM, LayoutNode, MAX_HISTORY, MAX_INPUT,
-    MULTI_ATTACH, MULTIPLEX, Message, Name, PaneTarget, SCROLLBACK, SEARCH_CASE_SENSITIVE,
-    SEARCH_REGEX, SessionLayout, SplitAxis, VERSION, invalid,
+    AGENT_IO, ANSI_DISPLAY, EXTENDED_SGR, ErrorCode, HISTORY, HISTORY_STREAM, LayoutNode,
+    MAX_HISTORY, MAX_INPUT, MULTI_ATTACH, MULTIPLEX, Message, Name, PaneTarget, SCROLLBACK,
+    SEARCH_CASE_SENSITIVE, SEARCH_REGEX, SessionLayout, SplitAxis, VERSION, invalid,
 };
 use teatime_unix::default_socket;
 use tokio::{
@@ -579,7 +579,7 @@ async fn run_session_command(
             let mut client = Client::connect_auto_negotiated(
                 &target,
                 ANSI_DISPLAY,
-                SCROLLBACK | HISTORY | HISTORY_STREAM,
+                SCROLLBACK | HISTORY | HISTORY_STREAM | EXTENDED_SGR,
                 options.timeout,
                 state_dir,
                 auto_start,
@@ -738,7 +738,7 @@ async fn run_session_command(
                     }
                 }
             };
-            let optional = if options.exclusive { 0 } else { MULTI_ATTACH };
+            let optional = EXTENDED_SGR | if options.exclusive { 0 } else { MULTI_ATTACH };
             let client = Client::connect_auto_negotiated(
                 &target,
                 ANSI_DISPLAY,
@@ -809,7 +809,7 @@ async fn run_session_command(
                     }
                 }
             };
-            let optional = if options.exclusive { 0 } else { MULTI_ATTACH };
+            let optional = EXTENDED_SGR | if options.exclusive { 0 } else { MULTI_ATTACH };
             let client = Client::connect_auto_negotiated(
                 &target,
                 ANSI_DISPLAY,
@@ -1021,7 +1021,7 @@ async fn run_session_command(
                     }
                 }
                 PaneCommand::Attach { pane_id } => {
-                    let optional = if options.exclusive { 0 } else { MULTI_ATTACH };
+                    let optional = EXTENDED_SGR | if options.exclusive { 0 } else { MULTI_ATTACH };
                     let client = Client::connect_auto_negotiated(
                         &target,
                         ANSI_DISPLAY | MULTIPLEX,

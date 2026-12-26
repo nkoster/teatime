@@ -195,7 +195,8 @@ impl Client {
                     version: VERSION,
                     capabilities,
                 } if capabilities & required == required => {
-                    client.negotiated = capabilities;
+                    client.negotiated = advertised & capabilities;
+                    client.reader.set_capabilities(client.negotiated);
                     Ok(())
                 }
                 _ => Err(invalid(
@@ -270,8 +271,13 @@ impl Client {
             if !streaming {
                 let timeout = self.timeout;
                 drop(self);
-                self =
-                    Self::connect_with_timeout(server, ANSI_DISPLAY | SCROLLBACK, timeout).await?;
+                self = Self::connect_negotiated(
+                    server,
+                    ANSI_DISPLAY | SCROLLBACK,
+                    teatime_protocol::EXTENDED_SGR,
+                    timeout,
+                )
+                .await?;
             }
         }
     }

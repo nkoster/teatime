@@ -154,7 +154,12 @@ same curve applies to both when their palettes differ.
   in the GUI or running `teatime history --ansi`. Storing compact basic SGR
   takes only `~0.33 MiB` for 10,000 typical lines and preserves visual fidelity.
 
-## Known limitations
+## Known limitations at the time of this decision
+
+[ADR 0029](0029-primary-screen-reflow.md) adds bounded reflow near the live
+screen. [ADR 0030](0030-terminal-input-and-decoration.md) extends the local
+VT model with text decorations and keyboard state, including Kitty query
+replies that report the active disambiguation flag.
 
 - `vt100 0.18` does not model SGR strikethrough or underline color/style
   variants; those remain subject to upstream `vt100` support or a future

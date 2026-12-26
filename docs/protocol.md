@@ -70,7 +70,9 @@ bit 0, the ANSI display format. The following bits are optional.
 - bit 8 (`SCROLLBACK_PAGE`) for anchored scrollback pages (tags 38–39),
 - bit 9 (`WORKING_DIRECTORY`) for session creation from a source pane and attachment pane IDs (tags 40–41),
 - bit 10 (`HISTORY_STREAM`) with bit 5 for one anchored history range across multiple responses (tags 31–32),
-- bit 11 (`SCROLLBACK_WRAPS`) with bit 8 for scrollback pages with wrap widths (tags 38 and 42).
+- bit 11 (`SCROLLBACK_WRAPS`) with bit 8 for scrollback pages with wrap widths (tags 38 and 42),
+- bit 12 (`EXTENDED_SGR`) for underline styles and colors (tags 13, 14, 32, 39 and 42),
+- bit 13 (`KEYBOARD_MODES`) for clients encoding key events (tags 13 and 14).
 
 Welcome advertises supported requested bits. Unknown bits are
 ignored. Error codes are 1 invalid request, 2 incompatible version or
@@ -247,6 +249,36 @@ The width must match the client's rendering width for the rows to join.
 A truncated row has width zero. The width list counts towards the 4 MiB
 response limit. Legacy pages carry no wrap information.
 
+## Keyboard modes and text decoration
+
+The daemon interprets application requests and projects the resulting state
+to each attachment. Enable only the intersection of Hello and Welcome bits
+on the frame reader. Capabilities are independent on history connections.
+
+With `KEYBOARD_MODES`, a Snapshot or Update may include these absolute
+settings at the end of the display stream, in the order shown.
+
+| Sequence | Meaning |
+| --- | --- |
+| `CSI = 0 u` or `CSI = 1 u` | Disable or enable Kitty escape-code disambiguation |
+| `CSI > 4 ; N m` | Set xterm `modifyOtherKeys` to 0, 1 or 2 |
+
+Each snapshot starts with both settings off. A diff includes changes only.
+Kitty takes precedence while enabled. The daemon keeps up to 32 saved
+Kitty settings per screen, discards the oldest on overflow and resets on
+underflow. It handles queries and stack operations locally. Other Kitty
+flags remain zero. Neither history rows nor TTY attachments accept private
+keyboard settings. A mode-only update can have an empty ANSI body for a
+legacy client and still advances the sequence number.
+
+With `EXTENDED_SGR`, the projection may contain standalone SGR parameters
+`4:2` (double), `4:3` (curly), `4:4` (dotted), `4:5` (dashed),
+`58:5:I` (palette) or `58:2::R:G:B` (RGB). Each color component or index
+is a decimal byte. Without this bit the daemon substitutes single underlines
+and omits the explicit color. Numeric SGR 4/24, 9/29 and 59 select or clear
+underlining, select or clear strikethrough and reset underline color.
+The existing byte limits and plain-text fallbacks apply.
+
 ## Terminal metadata and synchronized output
 
 Clients negotiating bit 6 (`TERMINAL_META`) during an attachment may receive
@@ -285,8 +317,9 @@ attachment returns `Attached`. A successful acknowledgment confirms queueing.
 Clients must account for ambiguous delivery if the acknowledgment is lost.
 The key names are lowercase ASCII `enter`, `tab`, `escape`, `backspace`,
 `delete`, `page-up`, `page-down`, `up`, `down`, `left`, `right`,
-`home`, `end`, and `ctrl-a` through `ctrl-z`. The pane's current cursor
-mode determines cursor-key encoding. A text event contains 1–4084 UTF-8
+`home`, `end`, and `ctrl-a` through `ctrl-z`. The daemon encodes named keys
+using the pane's cursor and [keyboard modes](#keyboard-modes-and-text-decoration).
+A text event contains 1–4084 UTF-8
 bytes and excludes control characters and Unicode line and paragraph
 separators. The actor adds bracketed paste markers when that mode is active.
 
