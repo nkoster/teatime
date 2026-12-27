@@ -35,6 +35,22 @@ use selection::Selection;
 pub use connection::{Connection, Launch};
 pub use input::egui_key_stroke;
 
+pub(super) fn fits_cell(
+    painter: &egui::Painter,
+    region: egui::Rect,
+    config: &Config,
+    #[cfg(target_os = "linux")] batch: Option<&super::freetype::Batch>,
+) -> bool {
+    let grid = render::CellGrid::new(
+        painter,
+        region,
+        config,
+        #[cfg(target_os = "linux")]
+        batch,
+    );
+    grid.bounds.width() >= grid.step.x && grid.bounds.height() >= grid.step.y
+}
+
 const INPUT_QUEUE: usize = 32;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -290,6 +306,8 @@ pub struct Presentation<'a> {
     pub opacity: f32,
     pub active: bool,
     pub accept_input: bool,
+    pub pane_drag: bool,
+    pub is_split: bool,
     pub find_open: bool,
     pub pane_number: Option<usize>,
     pub search: Option<(Attachment, &'a [SearchMatch], usize)>,

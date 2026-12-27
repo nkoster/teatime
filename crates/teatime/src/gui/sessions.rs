@@ -173,6 +173,7 @@ impl App {
     }
 
     fn forget_window_ui(&mut self, window_id: u64) {
+        self.pane_drags.remove(&window_id);
         self.launch_focus.remove(&window_id);
         self.window_titles.remove(&window_id);
         if self.pane_overlay == Some(window_id) {

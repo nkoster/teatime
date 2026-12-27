@@ -1,5 +1,8 @@
 //! Draw the split tree, route pane interactions and handle divider drags.
 
+mod drag;
+pub(super) use drag::PaneDrag;
+
 use std::collections::BTreeMap;
 
 use eframe::egui::{self, Align, Layout, Rect, Sense, Stroke, StrokeKind, Ui, pos2};
@@ -19,7 +22,7 @@ use crate::{
 
 pub(super) struct PaneView<'a> {
     #[cfg(target_os = "linux")]
-    pub(super) renderer: Option<&'a mut freetype::Renderer>,
+    pub(super) batch: Option<freetype::Batch>,
     pub(super) config: &'a Config,
     pub(super) theme: &'a crate::config::Theme,
     pub(super) opacity: f32,
@@ -40,28 +43,43 @@ pub(super) struct PaneView<'a> {
 }
 
 impl PaneView<'_> {
-    pub(super) fn show(&mut self, ui: &mut Ui, pane: &mut Pane, region: Rect) {
+    pub(super) fn show(
+        &mut self,
+        ui: &mut Ui,
+        pane: &mut Pane,
+        region: Rect,
+        drag: &mut PaneDrag,
+        tab: usize,
+    ) -> Option<Session> {
+        let enabled = self.is_split
+            && self.accept_input
+            && !egui::Popup::is_any_open(ui.ctx())
+            && !ui.ctx().any_popup_open()
+            && !self
+                .active
+                .and_then(|s| self.terminals.get(s))
+                .is_some_and(Terminal::confirming_paste);
+        let captured = drag.update(ui, enabled, tab, pane, region, self);
+        self.draw(ui, pane, region, captured);
+        drag.finish(ui, pane, region, self, enabled)
+    }
+
+    fn draw(&mut self, ui: &mut Ui, pane: &mut Pane, region: Rect, captured: bool) {
         match pane {
             Pane::Terminal(session) => {
                 if let Some(terminal) = self.terminals.get_mut(session) {
                     let is_active = self.active == Some(session);
                     let style = Presentation {
                         #[cfg(target_os = "linux")]
-                        batch: self.renderer.as_mut().and_then(|renderer| {
-                            let terminal = &self.config.terminal;
-                            renderer.batch(
-                                ui.ctx(),
-                                terminal.font_size,
-                                terminal.line_height,
-                                self.opacity,
-                            )
-                        }),
+                        batch: self.batch.clone(),
                         config: self.config,
                         theme: self.theme,
                         chrome: self.chrome,
                         opacity: self.opacity,
                         active: is_active,
                         accept_input: self.accept_input,
+                        pane_drag: captured,
+                        is_split: self.is_split,
                         find_open: self.find_open && is_active,
                         pane_number: self.pane_numbers.get(session).copied(),
                         search: if is_active { self.search } else { None },
@@ -73,7 +91,7 @@ impl PaneView<'_> {
                     };
                     let mut child = ui.new_child(
                         egui::UiBuilder::new()
-                            .id_salt(session.name.as_str())
+                            .scope_id(ui.scope_id().with(("terminal", &*session)))
                             .max_rect(region)
                             .layout(Layout::top_down(Align::Min)),
                     );
@@ -83,21 +101,24 @@ impl PaneView<'_> {
                         && terminal.mouse_tracking_active();
                     let shift = ui.input(|i| i.modifiers.shift);
                     let (response, link) = terminal.show(&mut child, region, &style);
-                    if response.clicked()
-                        || response.middle_clicked()
-                        || response.secondary_clicked()
-                        || response.drag_started()
+                    if !captured
+                        && (response.clicked()
+                            || response.middle_clicked()
+                            || response.secondary_clicked()
+                            || response.drag_started())
                     {
                         self.focused = Some(session.clone());
                     }
-                    if self.accept_input
+                    if !captured
+                        && self.accept_input
                         && response.clicked()
                         && ui.input(|i| i.modifiers.ctrl || i.modifiers.mac_cmd)
                         && let Some(uri) = link.as_ref().filter(|uri| terminal::is_web_link(uri))
                     {
                         self.open_link = Some(uri.clone());
                     }
-                    if self.accept_input
+                    if !captured
+                        && self.accept_input
                         && (!report_right_click || shift || response.context_menu_opened())
                     {
                         let link_id = response.id.with("context-link");
@@ -277,56 +298,22 @@ impl PaneView<'_> {
                 first,
                 second,
             } => {
-                // Crisp 1px hairline visual divider with a comfortable 6px drag hit target.
-                const VISUAL_GAP: f32 = 1.0;
-                const HIT_WIDTH: f32 = 6.0;
-                let (mut front, mut back) = (region, region);
-                let (divider_rect, hit_rect) = match axis {
-                    Axis::Horizontal => {
-                        let boundary = (region.left() + region.width() * *share).round();
-                        front.max.x = boundary;
-                        back.min.x = boundary + VISUAL_GAP;
-                        (
-                            Rect::from_min_max(
-                                pos2(boundary, region.top()),
-                                pos2(boundary + VISUAL_GAP, region.bottom()),
-                            ),
-                            Rect::from_min_max(
-                                pos2(boundary - HIT_WIDTH * 0.5, region.top()),
-                                pos2(boundary + HIT_WIDTH * 0.5, region.bottom()),
-                            ),
-                        )
-                    }
-                    Axis::Vertical => {
-                        let boundary = (region.top() + region.height() * *share).round();
-                        front.max.y = boundary;
-                        back.min.y = boundary + VISUAL_GAP;
-                        (
-                            Rect::from_min_max(
-                                pos2(region.left(), boundary),
-                                pos2(region.right(), boundary + VISUAL_GAP),
-                            ),
-                            Rect::from_min_max(
-                                pos2(region.left(), boundary - HIT_WIDTH * 0.5),
-                                pos2(region.right(), boundary + HIT_WIDTH * 0.5),
-                            ),
-                        )
-                    }
-                };
+                let SplitRects {
+                    front,
+                    back,
+                    divider_rect,
+                    hit_rect,
+                } = split_rects(region, *axis, *share);
                 if front.is_positive() {
-                    self.show(ui, first, front);
+                    self.draw(ui, first, front, captured);
                 }
                 if back.is_positive() {
-                    self.show(ui, second, back);
+                    self.draw(ui, second, back, captured);
                 }
                 let response = ui
                     .interact(
                         hit_rect,
-                        ui.scope_id().with((
-                            "split",
-                            first.first().name.as_str(),
-                            second.first().name.as_str(),
-                        )),
+                        ui.scope_id().with(("split", first.first(), second.first())),
                         Sense::drag(),
                     )
                     .on_hover_cursor(match axis {
@@ -339,7 +326,7 @@ impl PaneView<'_> {
                     self.chrome.edge
                 };
                 ui.painter().rect_filled(divider_rect, 0, divider_color);
-                if response.dragged() {
+                if !captured && response.dragged() {
                     let delta = ui.input(|input| input.pointer.delta());
                     let proportion = match axis {
                         Axis::Horizontal => delta.x / region.width().max(1.0),
@@ -349,5 +336,57 @@ impl PaneView<'_> {
                 }
             }
         }
+    }
+}
+
+struct SplitRects {
+    front: Rect,
+    back: Rect,
+    divider_rect: Rect,
+    hit_rect: Rect,
+}
+
+fn split_rects(region: Rect, axis: Axis, share: f32) -> SplitRects {
+    // Crisp 1px hairline visual divider with a comfortable 6px drag hit target.
+    const VISUAL_GAP: f32 = 1.0;
+    const HIT_WIDTH: f32 = 6.0;
+    let (mut front, mut back) = (region, region);
+    let (divider_rect, hit_rect) = match axis {
+        Axis::Horizontal => {
+            let boundary = (region.left() + region.width() * share).round();
+            front.max.x = boundary;
+            back.min.x = boundary + VISUAL_GAP;
+            (
+                Rect::from_min_max(
+                    pos2(boundary, region.top()),
+                    pos2(boundary + VISUAL_GAP, region.bottom()),
+                ),
+                Rect::from_min_max(
+                    pos2(boundary - HIT_WIDTH * 0.5, region.top()),
+                    pos2(boundary + HIT_WIDTH * 0.5, region.bottom()),
+                ),
+            )
+        }
+        Axis::Vertical => {
+            let boundary = (region.top() + region.height() * share).round();
+            front.max.y = boundary;
+            back.min.y = boundary + VISUAL_GAP;
+            (
+                Rect::from_min_max(
+                    pos2(region.left(), boundary),
+                    pos2(region.right(), boundary + VISUAL_GAP),
+                ),
+                Rect::from_min_max(
+                    pos2(region.left(), boundary - HIT_WIDTH * 0.5),
+                    pos2(region.right(), boundary + HIT_WIDTH * 0.5),
+                ),
+            )
+        }
+    };
+    SplitRects {
+        front,
+        back,
+        divider_rect,
+        hit_rect,
     }
 }

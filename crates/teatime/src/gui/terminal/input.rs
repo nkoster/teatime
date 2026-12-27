@@ -69,6 +69,9 @@ impl Terminal {
         layout: CellGrid,
         style: &Presentation<'_>,
     ) {
+        // Raw mouse reports bypass egui widget ownership. All panes must
+        // ignore the reserved gesture, including the release frame.
+        let pointer_input = style.accept_input && !style.pane_drag;
         let config = style.config;
         let (rows, cols) = screen.size();
         let grid = layout.bounds / layout.scale;
@@ -81,8 +84,8 @@ impl Terminal {
         let shift = ui.input(|input| input.modifiers.shift);
         let primary = PointerButton::Primary;
         let primary_down = ui.input(|input| input.pointer.primary_down());
-        let allow_select = style.accept_input && self.paste.is_none() && (!tracking || shift);
-        let active_drag = self.selection.as_ref().is_some_and(|s| s.dragging);
+        let allow_select = pointer_input && self.paste.is_none() && (!tracking || shift);
+        let active_drag = !style.pane_drag && self.selection.as_ref().is_some_and(|s| s.dragging);
         let pointer = response.interact_pointer_pos().or_else(|| {
             active_drag
                 .then(|| ui.input(|i| i.pointer.latest_pos()))
@@ -142,7 +145,7 @@ impl Terminal {
                     button,
                     pressed,
                     modifiers,
-                } if style.accept_input
+                } if pointer_input
                     && grid.contains(pos)
                     && ui.ctx().layer_id_at(pos) == Some(response.layer_id) =>
                 {
@@ -165,13 +168,13 @@ impl Terminal {
                 Event::MiddleClickPaste { pos, text }
                     if middle_press.take() == Some(pos)
                         && response.contains_pointer()
-                        && style.accept_input
+                        && pointer_input
                         && self.paste.is_none() =>
                 {
                     self.paste_text(screen, text, Vec::new(), config);
                 }
                 Event::PointerMoved(pos)
-                    if style.accept_input
+                    if pointer_input
                         && tracking
                         && !shift
                         && self.scroll.requested.is_none()
@@ -206,7 +209,7 @@ impl Terminal {
                     unit,
                     modifiers,
                     ..
-                } if style.accept_input
+                } if pointer_input
                     && (response.hovered()
                         || response.dragged_by(primary)
                         || self.selection.as_ref().is_some_and(|s| s.dragging))
@@ -251,7 +254,7 @@ impl Terminal {
                 Event::Ime(egui::ImeEvent::Commit(text)) if focused => {
                     self.send_raw(text.into_bytes());
                 }
-                Event::Paste(text) if focused => {
+                Event::Paste(text) if focused && !style.pane_drag => {
                     let after = self
                         .clipboard
                         .take()
@@ -289,7 +292,9 @@ impl Terminal {
                     if key == Key::Copy {
                         self.copy(ui, screen);
                     } else if key == Key::Paste {
-                        self.trigger_paste(ui);
+                        if !style.pane_drag {
+                            self.trigger_paste(ui);
+                        }
                     } else if let Some(bytes) = key_bytes(screen, key, modifiers) {
                         if (modifiers.alt || modifiers.ctrl)
                             && (screen.disambiguate_keys() || screen.modify_other_keys() > 0)
@@ -313,7 +318,7 @@ impl Terminal {
                 _ => {}
             }
         }
-        if style.active && style.accept_input && self.paste.is_none() {
+        if style.active && pointer_input && self.paste.is_none() {
             let dropped = ui.input_mut(|input| {
                 if input.raw.dropped_files.is_empty() {
                     None

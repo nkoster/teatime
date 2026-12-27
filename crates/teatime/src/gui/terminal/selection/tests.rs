@@ -283,6 +283,8 @@ fn selection_frame(
         accept_input: true,
         find_open: false,
         pane_number: None,
+        pane_drag: false,
+        is_split: false,
         search: None,
         search_total_scrollback: None,
     };
@@ -538,6 +540,8 @@ fn drag_selection_auto_scrolls_and_extends_until_mouse_release() {
         accept_input: true,
         find_open: false,
         pane_number: None,
+        pane_drag: false,
+        is_split: false,
         search: None,
         search_total_scrollback: None,
     };
@@ -734,6 +738,8 @@ fn drag_selection_persists_across_mouse_wheel_scrolling_and_pages() {
         accept_input: true,
         find_open: false,
         pane_number: None,
+        pane_drag: false,
+        is_split: false,
         search: None,
         search_total_scrollback: None,
     };

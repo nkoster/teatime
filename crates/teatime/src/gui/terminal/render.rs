@@ -59,6 +59,38 @@ pub(super) struct CellGrid {
 }
 
 impl CellGrid {
+    pub(super) fn new(
+        painter: &egui::Painter,
+        region: Rect,
+        config: &config::Config,
+        #[cfg(target_os = "linux")] batch: Option<&crate::gui::freetype::Batch>,
+    ) -> Self {
+        let bounds = region.shrink(f32::from(config.appearance.padding));
+        #[cfg(target_os = "linux")]
+        if let Some(batch) = batch {
+            let scale = painter.pixels_per_point();
+            return CellGrid {
+                bounds: (bounds * scale).round(),
+                step: batch.cell_pixels(),
+                scale,
+            };
+        }
+        let font = FontId::monospace(config.terminal.font_size);
+        let width = painter
+            .layout_no_wrap("M".into(), font.clone(), Color32::WHITE)
+            .size()
+            .x
+            .max(1.0);
+        CellGrid {
+            bounds,
+            step: vec2(
+                width,
+                (font.size * config.terminal.line_height).max(font.size),
+            ),
+            scale: 1.0,
+        }
+    }
+
     pub(super) fn size(self) -> Size {
         let cells = self.bounds.size() / self.step;
         Size::new(
@@ -102,28 +134,6 @@ impl<'a> CellText<'a> {
             bold_font: crate::gui::fonts::bold_id(font.size),
             ascii: [const { None }; 4 * PRINTABLE_ASCII],
             shapes: Vec::new(),
-        }
-    }
-
-    pub(super) fn grid(&self, painter: &egui::Painter, bounds: Rect, line_height: f32) -> CellGrid {
-        #[cfg(target_os = "linux")]
-        if let Some(batch) = &self.batch {
-            let scale = painter.pixels_per_point();
-            return CellGrid {
-                bounds: (bounds * scale).round(),
-                step: batch.cell_pixels(),
-                scale,
-            };
-        }
-        let width = painter
-            .layout_no_wrap("M".into(), self.font.clone(), Color32::WHITE)
-            .size()
-            .x
-            .max(1.0);
-        CellGrid {
-            bounds,
-            step: vec2(width, (self.font.size * line_height).max(self.font.size)),
-            scale: 1.0,
         }
     }
 

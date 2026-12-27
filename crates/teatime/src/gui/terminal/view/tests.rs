@@ -109,7 +109,7 @@ fn terminal_context_menu_works_with_mouse_reporting_enabled() {
     let region = Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0));
     let mut view = PaneView {
         #[cfg(target_os = "linux")]
-        renderer: None,
+        batch: None,
         config: &config,
         theme: palette,
         opacity: 1.0,
@@ -138,7 +138,9 @@ fn terminal_context_menu_works_with_mouse_reporting_enabled() {
                 screen_rect: Some(region),
                 ..Default::default()
             },
-            |ui| view.show(ui, &mut pane, region),
+            |ui| {
+                view.show(ui, &mut pane, region, &mut Default::default(), 0);
+            },
         );
         output.textures_delta.clear();
         output
@@ -429,6 +431,8 @@ fn terminal_views_route_input_and_tint_unfocused_panes() {
                     accept_input: true,
                     find_open: false,
                     pane_number: None,
+                    pane_drag: false,
+                    is_split: false,
                     search: None,
                     search_total_scrollback: None,
                 };
@@ -612,6 +616,8 @@ fn terminal_file_drop_routes_to_active_pane_even_when_unfocused() {
                     accept_input,
                     find_open: false,
                     pane_number: None,
+                    pane_drag: false,
+                    is_split: false,
                     search: None,
                     search_total_scrollback: None,
                 };
@@ -689,3 +695,5 @@ fn terminal_file_drop_routes_to_active_pane_even_when_unfocused() {
     assert!(panes[1].1.try_recv().is_err());
     assert!(panes[1].0.paste.is_some());
 }
+
+mod drag;

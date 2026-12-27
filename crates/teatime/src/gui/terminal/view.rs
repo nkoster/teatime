@@ -9,7 +9,9 @@ use teatime_protocol::HyperlinkSpan;
 
 use super::{
     Presentation, Status, Terminal, is_web_link,
-    render::{CellText, RowRenderContext, cell_span_rect, render_block_cursor, render_row},
+    render::{
+        CellGrid, CellText, RowRenderContext, cell_span_rect, render_block_cursor, render_row,
+    },
     rgb,
     rows::RowSource,
     with_opacity,
@@ -51,6 +53,34 @@ fn cursor_visible(ctx: &egui::Context, blinking: bool) -> bool {
 }
 
 impl Terminal {
+    pub(in crate::gui) fn confirming_paste(&self) -> bool {
+        self.paste.is_some()
+    }
+
+    fn live_label(&self, painter: &egui::Painter) -> std::sync::Arc<egui::Galley> {
+        painter.layout_no_wrap(
+            format!(
+                "↑ {}/{}  ·  Live",
+                self.scroll.offset(),
+                self.scroll.page.retained()
+            ),
+            FontId::proportional(11.5),
+            Color32::PLACEHOLDER,
+        )
+    }
+
+    pub(in crate::gui) fn grip_rect(&self, painter: &egui::Painter, region: Rect) -> Option<Rect> {
+        let inset = region.shrink(6.);
+        let grip = Rect::from_min_size(inset.right_top() - vec2(24., 0.), vec2(24., 24.));
+        if !inset.contains_rect(grip)
+            || (self.scroll.offset() > 0
+                && grip.left() - 6. - self.live_label(painter).size().x - 18. < inset.left())
+        {
+            return None;
+        }
+        Some(grip)
+    }
+
     pub fn show(
         &mut self,
         ui: &mut Ui,
@@ -59,12 +89,15 @@ impl Terminal {
     ) -> (Response, Option<String>) {
         let response = ui.allocate_rect(region, Sense::click_and_drag());
         if style.accept_input
-            && (response.clicked()
-                || response.middle_clicked()
-                || response.secondary_clicked()
-                || response.drag_started()
+            && ((!style.pane_drag
+                && (response.clicked()
+                    || response.middle_clicked()
+                    || response.secondary_clicked()
+                    || response.drag_started()))
                 || (style.active
-                    && (self.focus_pending || ui.memory(|memory| memory.focused().is_none()))))
+                    && (style.pane_drag
+                        || self.focus_pending
+                        || ui.memory(|memory| memory.focused().is_none()))))
         {
             response.request_focus();
             self.focus_pending = false;
@@ -110,20 +143,21 @@ impl Terminal {
         };
 
         let font = FontId::monospace(style.config.terminal.font_size);
-        let pad = f32::from(style.config.appearance.padding);
         let mut text = CellText::new(&font);
         #[cfg(target_os = "linux")]
         {
             text.batch = style.batch.clone();
         }
-        let layout = text.grid(
+        let layout = CellGrid::new(
             &painter,
-            region.shrink(pad),
-            style.config.terminal.line_height,
+            region,
+            style.config,
+            #[cfg(target_os = "linux")]
+            style.batch.as_ref(),
         );
+        let desired = layout.size();
         let grid = layout.bounds / layout.scale;
         let cell = layout.step / layout.scale;
-        let desired = layout.size();
         self.size.send_if_modified(|previous| {
             if *previous == desired {
                 false
@@ -141,7 +175,9 @@ impl Terminal {
         self.scroll.update(&cache, rows.get(), cols.get());
         self.sync_selection(screen, cols.get());
 
-        let pointer = if response.clicked() || response.secondary_clicked() {
+        let pointer = if style.pane_drag {
+            None
+        } else if response.clicked() || response.secondary_clicked() {
             response.interact_pointer_pos()
         } else if response.hovered() {
             ui.input(|i| i.pointer.hover_pos())
@@ -165,7 +201,7 @@ impl Terminal {
                 .web_link_at(row, col, cols.get())
         });
 
-        if response.hovered() {
+        if !style.pane_drag && response.hovered() {
             if style.accept_input
                 && hover_link
                     .as_ref()
@@ -186,6 +222,7 @@ impl Terminal {
             .filter(|req| Some(req.attachment) == display.attachment());
         self.sync_selection(screen, cols.get());
         if matches!(display.status, Status::Attached)
+            && !style.pane_drag
             && self.selection.as_ref().is_some_and(|s| s.dragging)
         {
             let pointer = response
@@ -378,10 +415,15 @@ impl Terminal {
         }
 
         if scroll_offset > 0 {
-            let pill_text = format!("↑ {scroll_offset}/{}  ·  Live", self.scroll.page.retained());
             let top_offset = if style.find_open { 56.0 } else { 10.0 };
-            let pill_pos = region.right_top() + vec2(-10.0, top_offset);
-            let galley = painter.layout_no_wrap(pill_text, FontId::proportional(11.5), chrome.text);
+            let mut pill_pos = region.right_top() + vec2(-10.0, top_offset);
+            if style.is_split
+                && !style.find_open
+                && let Some(grip) = self.grip_rect(&painter, region)
+            {
+                pill_pos.x = grip.left() - 6.;
+            }
+            let galley = self.live_label(&painter);
             let pill_size = galley.size() + vec2(18.0, 8.0);
             let pill_rect =
                 Rect::from_min_size(pos2(pill_pos.x - pill_size.x, pill_pos.y), pill_size);
@@ -400,10 +442,11 @@ impl Terminal {
                 galley,
                 chrome.text,
             );
-            if ui
-                .interact(pill_rect, response.id.with("jump-live"), Sense::click())
-                .on_hover_cursor(egui::CursorIcon::PointingHand)
-                .clicked()
+            if !style.pane_drag
+                && ui
+                    .interact(pill_rect, response.id.with("jump-live"), Sense::click())
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .clicked()
             {
                 self.scroll.follow_live();
                 if style.active && style.accept_input {
@@ -414,6 +457,7 @@ impl Terminal {
         }
 
         if style.active
+            && !style.pane_drag
             && style.accept_input
             && self.paste.is_none()
             && matches!(display.status, Status::Attached)

@@ -70,10 +70,13 @@ impl App {
         let ctx = ui.ctx().clone();
         let window_id = self.desktop.windows[index].id;
         update_geometry(&mut self.desktop.windows[index], &ctx);
+        let drag = self.pane_drags.entry(window_id).or_default();
+        drag.consume_escape(&ctx);
         if let Some(view) = &mut self.settings_view
             && view.window_id == window_id
             && (view.in_terminal || ctx.input(|input| input.viewport().fullscreen == Some(true)))
         {
+            drag.hide(&ctx);
             if !view.in_terminal {
                 view.in_terminal = true;
                 ctx.request_repaint_of(ViewportId::ROOT);
@@ -94,6 +97,14 @@ impl App {
         let opacity = self.opacity();
         let mut key_action = None;
         for action in self.consume_keyboard(&ctx, window_id) {
+            // Deferred shortcuts (including zoom and tab changes) can arrive
+            // in the same frame as a release. Never commit over that action.
+            if let Some(drag) = self.pane_drags.get_mut(&window_id).filter(|d| d.captured()) {
+                if action == Action::ClipboardPaste {
+                    continue;
+                }
+                drag.cancel();
+            }
             if updates_pane_focus(&action) {
                 self.dispatch(&ctx, ui, index, action);
             } else {
@@ -257,6 +268,8 @@ impl App {
             && !self.find.as_ref().is_some_and(|f| f.window_id == window_id);
 
         // Edge-to-edge terminal canvas: zero wasted outer margin.
+        let mut moved = None;
+        let mut split_visible = false;
         let mut canvas_rect = ui.available_rect_before_wrap();
         egui::CentralPanel::default()
             .frame(Frame::NONE)
@@ -267,6 +280,7 @@ impl App {
                         .insert(window_id, [canvas_rect.width(), canvas_rect.height()]);
                 }
                 let window = &mut self.desktop.windows[index];
+                let drag = self.pane_drags.entry(window_id).or_default();
                 if let Some(tab) = window.tabs.get_mut(window.active) {
                     let theme = selected_theme(ui.ctx(), &self.config);
                     let mut leaves = Vec::new();
@@ -282,10 +296,19 @@ impl App {
                     };
                     let zoomed = tab.zoomed.clone();
                     let is_split = zoomed.is_none() && leaves.len() > 1;
+                    split_visible = is_split;
                     let find_open = self.find.as_ref().is_some_and(|f| f.window_id == window_id);
                     let mut view = PaneView {
                         #[cfg(target_os = "linux")]
-                        renderer: self.renderer.as_mut(),
+                        batch: self.renderer.as_mut().and_then(|renderer| {
+                            let terminal = &self.config.terminal;
+                            renderer.batch(
+                                ui.ctx(),
+                                terminal.font_size,
+                                terminal.line_height,
+                                opacity,
+                            )
+                        }),
                         config: &self.config,
                         theme,
                         opacity,
@@ -308,9 +331,9 @@ impl App {
                     };
                     if let Some(zoomed_session) = zoomed {
                         let mut zoomed_pane = Pane::Terminal(zoomed_session);
-                        view.show(ui, &mut zoomed_pane, canvas_rect);
+                        view.show(ui, &mut zoomed_pane, canvas_rect, drag, window.active);
                     } else {
-                        view.show(ui, &mut tab.root, canvas_rect);
+                        moved = view.show(ui, &mut tab.root, canvas_rect, drag, window.active);
                     }
                     if let Some(session) = view.focused {
                         self.focused.insert(window_id, session);
@@ -325,6 +348,7 @@ impl App {
                         self.browser.open(&ctx, self.runtime.handle(), uri);
                     }
                 } else {
+                    drag.hide(&ctx);
                     ui.painter().rect_filled(
                         canvas_rect,
                         0,
@@ -352,6 +376,11 @@ impl App {
                     });
                 }
             });
+
+        if let Some(source) = moved {
+            self.focus_pane(window_id, source);
+            ctx.request_repaint();
+        }
 
         // Floating Find overlay — never shifts layout or resizes the PTY grid.
         if let Some(find) = &mut self.find
@@ -502,10 +531,15 @@ impl App {
 
         // Minimal corner trigger when auto-hide single-tab bar is active.
         if !chrome_visible {
+            // Leave the upper-right pane grip and Live button unobstructed.
+            let mut trigger_area = canvas_rect;
+            if split_visible {
+                trigger_area.min.y += 32.;
+            }
             let corner_action = hidden_chrome_trigger(
                 &ctx,
                 window_id,
-                canvas_rect,
+                trigger_area,
                 &self.config,
                 &self.shortcut_hints,
                 self.chrome,
