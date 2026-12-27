@@ -1,16 +1,17 @@
 # Teatime roadmap
 
-**Latest pre-release · v0.1.10 · Roadmap updated 2026-12-26**
+**Latest pre-release · v0.1.10 · Roadmap updated 2026-12-27**
 
 The next milestone is to validate one Linux release candidate on **x86_64
 and aarch64**. The desktop, headless CLI and daemon are available for
 testing. The [support matrix](docs/packaging.md#support-matrix) describes
 what has been verified for each platform and transport.
 
-Since v0.1.10, the daemon [rewraps completed output on resize](#p3-terminal-and-scrollback)
-and the desktop refreshes scrollback and clears stale selections. The
-[GUI refactoring](#p12-maintenance-and-performance) is complete. Executable
-protocol examples, latency measurements and CPU reductions remain open.
+Since v0.1.10, you can [drag desktop panes within a tab](#p6-native-desktop).
+The daemon [rewraps completed output on resize](#p3-terminal-and-scrollback)
+and the desktop refreshes scrollback and clears stale selections.
+The [GUI refactoring, idle repaint changes and FreeType batching](#p12-maintenance-and-performance)
+are complete. Executable protocol examples and latency measurements remain open.
 
 | Milestone | Status | Scope |
 | --- | --- | --- |
@@ -52,8 +53,10 @@ macOS and FreeBSD have packaging scripts and remain unsupported.
   and verify that an explicit daemon stop ends the sessions.
 - [ ] **Exercise X11 and Wayland separately.** Record the compositor and
   rendering environment. Check first launch, regular and bold text, scaling,
-  focus, input, selection, clipboard, splits and multiple windows. After
-  closing or forcibly stopping the client, reconnect and check shell PIDs
+  focus, input, selection, clipboard, splits and multiple windows.
+  [Rearrange panes](docs/desktop.md#rearranging-panes) in a tab with local
+  and SSH sessions. Verify that each attachment keeps its original shell.
+  After closing or forcibly stopping the client, reconnect and check shell PIDs
   and screen contents against the [desktop criteria](docs/desktop.md#desktop-acceptance-criteria).
 - [ ] **Run interactive applications.** Exercise Bash, Zsh, Vim, Neovim,
   less, htop and interactive SSH. Check resize, alternate screen, mouse input,
@@ -121,7 +124,7 @@ feature. Open proposals and deferred alternatives are separate from the
 | [P3 · Terminal and scrollback](#p3-terminal-and-scrollback) | Terminal compatibility, rendering and synchronization |
 | [P4 · Configuration](#p4-configuration) | Lua, migration and desktop integration |
 | [P5 · Remote sessions](#p5-remote-sessions) | Reconnect, remote installation and experimental Tailscale SSH |
-| [P6 · Native desktop](#p6-native-desktop) | Layout, dialogs and terminal space |
+| [P6 · Native desktop](#p6-native-desktop) | Layout, pane dragging, dialogs and terminal space |
 | [P7 · Automation and distribution](#p7-automation-and-distribution) | Agent adapters, scripting and platform validation |
 | [P8 · Keyboard workflows](#p8-keyboard-workflows) | Direct shortcuts, prefix bindings and focus |
 
@@ -130,7 +133,9 @@ feature. Open proposals and deferred alternatives are separate from the
 [ADR 0006](docs/adr/0006-server-lifecycle-and-cli.md) defines the shared
 CLI and desktop transport. Both builds accept local paths, `unix://` URIs,
 configured host labels and SSH targets through `-S/--server`. The headless
-CLI uses the same remote `teatime proxy` as the GUI.
+CLI uses the same remote `teatime proxy` as the GUI. Since v0.1.10, the
+daemon and GUI [publish private Unix sockets](crates/teatime-unix/src/lib.rs)
+atomically with mode `0600` (commit `9a266f2`).
 
 **Acceptance criteria**
 
@@ -355,6 +360,21 @@ and Glow. The client owns themes, appearance, native windows and layout.
 The [desktop guide](docs/desktop.md#desktop-acceptance-criteria) describes
 the first-launch, layout and integration checks.
 
+**Implemented since v0.1.10**
+
+- [x] [Drag panes within a tab](docs/desktop.md#rearranging-panes) to swap
+  views or place one along any edge of another. Commit `0294186` keeps
+  previews local to the window and preserves attachments. Moving between
+  tabs or native windows is outside the [design](docs/adr/0035-desktop-pane-drag.md).
+- [x] Center full terminal rows vertically in split panes. Commit `81e6bfe`
+  keeps painting and mouse coordinates aligned without changing the PTY size.
+
+Development checks on Linux x86_64 used Xephyr for X11 and nested Muffin
+for Wayland at 100% and 120% UI scale. Local shell PIDs, pane IDs and
+attachment counts stayed stable. The preview caused no resizes. The
+[release checklist](#candidate-checklist) still covers mixed local and SSH
+sessions on both Linux architectures.
+
 **Acceptance criteria**
 
 - Check neutral light and dark palettes, legible contrast in Classic and
@@ -365,6 +385,9 @@ the first-launch, layout and integration checks.
   configurable padding, single-tab auto-hide and thin split dividers.
   Check that the active pane stays identifiable and moving the bar
   preserves the layout and attachments.
+- [Check pane dragging](docs/pane-drag-and-drop.md#acceptance-tests) with
+  unequal splits, scrollback and inactive panes. Verify cancellation,
+  focus after release, final `stty size` and saved layout restoration.
 - Open Find, prefix hints, pane numbers, reconnect indicators and transient
   messages. Verify that overlays leave the PTY dimensions unchanged.
 - Exercise the grouped settings window, host sidebar and pane and tab
@@ -505,13 +528,12 @@ the protocol decision, compatibility limits and search benchmarks.
 
 ### CPU reduction paths (maximized terminal workloads)
 
-Measure `teatime` (GUI) and `teatimed` (daemon) CPU separately on a
-maximized window running `top` against Terminator before and after each
-step. Preserve bit-for-bit identical [FreeType font rendering](#p14-terminal-font-rendering):
-rasterization, hinting, LCD filtering, HarfBuzz shaping and dual-source
-blending must remain unchanged.
+Both client changes were measured on X11 with Mesa llvmpipe and a
+189 × 53 terminal grid. The tests compared release builds at idle with
+cursor blinking on and off and with interactive `top -d 1`. They tracked
+window updates and measured GUI and daemon CPU use separately.
 
-- [x] **Eliminate idle full-screen repaints.** The background
+- [x] **Eliminate unnecessary repaints.** The background
   [preference watcher](crates/teatime/src/gui/preferences.rs) wakes the UI
   when `config.json` or `init.lua` changes. [Cursor blinking](crates/teatime/src/gui/terminal/view.rs)
   schedules the next 500 ms visibility change. The
@@ -524,22 +546,15 @@ blending must remain unchanged.
   on unchanged views. [X11 measurements](docs/adr/0032-freetype-batching.md)
   recorded one instanced grid draw for 189 × 53 ASCII cells and zero
   pixel differences on the reference row and all 16 display cases.
-- [ ] **Cache egui terminal rendering.** On the default path,
-  retain the [ASCII galley cache](crates/teatime/src/gui/terminal/render.rs)
-  across frames, reuse per-row scratch buffers and skip rebuilding
-  unchanged screen geometry. Cache [hovered web-link scans](crates/teatime/src/gui/terminal/rows.rs)
-  when pointer position and screen are unchanged.
-- [ ] **Coalesce PTY bursts in the daemon.** Drain already-buffered bytes
-  with non-blocking reads (and evaluate short frame pacing) in
-  [session output handling](crates/teatimed/src/session.rs) so a single
-  multi-kilobyte `top` refresh does not trigger multiple full diffs,
-  socket frames and GUI repaints. Avoid cloning the diff string when only
-  one attachment is connected.
-- [ ] **Avoid full-grid clones on large viewports.** Evaluate copy-on-write
-  rows (`Arc<Row>`) or dirty-row tracking in `vt100` to replace full
-  `Screen::clone()` copies in [the daemon](crates/teatimed/src/terminal.rs)
-  and [the GUI projection](crates/teatime/src/gui/terminal.rs), skip
-  unchanged rows during `state_diff()`, and enable per-row render caching.
+
+With FreeType enabled, the GUI main thread used less CPU per frame in
+the blink and `top` tests. Total GUI process CPU under `top` varied between
+runs. For future comparisons, repeat the same workloads with egui, FreeType
+and Terminator on the same host. Keep rasterization, hinting, LCD filtering,
+HarfBuzz shaping and dual-source blending unchanged during performance
+work. Check [FreeType output](#p14-terminal-font-rendering) against the
+[reference fixture and display matrix](crates/teatime/tests/fixtures/fonts/README.md)
+and require zero differing pixels under identical conditions.
 
 ## P13 Additional platforms
 
@@ -557,8 +572,8 @@ blending must remain unchanged.
 ## P14 Terminal font rendering
 
 Match the sharpness of Terminator on Linux while preserving the terminal
-grid across displays. Keep egui for the interface and prototype a switchable
-terminal text renderer in the GUI client. The daemon, headless client and
+grid across displays. The GUI uses egui by default and offers an opt-in
+FreeType terminal renderer on Linux. The daemon, headless client and
 wire protocol remain unchanged.
 
 ### Linux reference and prototype
@@ -598,6 +613,11 @@ wire protocol remain unchanged.
   Exercise bold, italic, combining marks, wide CJK, joined emoji and fallback
   fonts. [ADR 0026](docs/adr/0026-linux-display-and-shaping.md) describes
   glyph fitting, fallback and the proposed CoreText interface.
+- [x] Render [color emoji and joined sequences](docs/adr/0033-emoji-presentation.md)
+  when a suitable color font is available. Preserve explicit text presentation.
+- [x] Draw [Braille and block elements](docs/adr/0034-procedural-braille-and-block-elements.md)
+  directly on the terminal grid in both renderers. Keep Braille dot spacing
+  uniform across fractional cells.
 - [ ] Move a window between physical displays with different scales and
   verify text, selections and hit targets after each transition.
 - [ ] Evaluate CoreText on native Apple hardware as part of

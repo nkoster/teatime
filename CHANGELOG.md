@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- [Drag a desktop pane](docs/desktop.md#rearranging-panes) by its six-dot
+  grip to swap it with another pane or place it along an edge in the same tab.
 - Applications can request Kitty keyboard disambiguation or xterm
   `modifyOtherKeys` levels 1 and 2 in the desktop client. TTY attachments
   keep their existing input behavior.
@@ -17,6 +19,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Split panes share leftover space above and below the terminal rows,
+  keeping the cursor and mouse input aligned with the text.
 - The desktop checks configuration files in the background. Idle terminals
   repaint for cursor blinking only when the focused cursor changes visibility.
 

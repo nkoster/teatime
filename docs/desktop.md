@@ -26,6 +26,29 @@ by any attached client. For example, 30 × 100 and 40 × 80 share a 30 × 80
 terminal. A CLI attachment with `--exclusive` requires an unattached pane
 and blocks other attachments to that pane until it disconnects.
 
+## Rearranging panes
+
+When a tab shows two or more panes, hover over any pane to reveal a six-dot
+grip in its upper-right corner. Drag the grip with the left mouse button.
+The highlight shows where the dragged terminal will end up.
+
+- Drop in the center of another pane to swap the two terminals.
+- Drop in the outer quarter along an edge to place the terminal left,
+  right, above or below the target. The two panes share the target's space
+  equally after the old gap closes. In a corner, the nearest edge relative
+  to the pane's width and height wins. A tie favors left or right.
+
+Release to focus the moved terminal. To cancel, press Escape or release
+over the source, a divider or outside the pane area. Clicking the grip alone
+leaves focus unchanged. Hold Shift to select text beneath the grip.
+
+Dragging stays within the current tab and keeps local and SSH attachments
+open. In a split layout, each pane divides the space left over after fitting
+whole terminal rows between the top and bottom margins.
+
+Zooming a pane hides the grips. In scrollback, **Live** takes priority
+if both controls cannot fit. See [ADR 0035](adr/0035-desktop-pane-drag.md).
+
 ## History and scrolling
 
 History, Find and scrolling follow the shell shown in the view, even when
