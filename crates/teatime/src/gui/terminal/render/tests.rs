@@ -729,7 +729,7 @@ fn terminal_draws_braille_procedurally_with_seamless_cell_spacing() {
     let ctx = egui::Context::default();
     let font = FontId::monospace(16.0);
     let theme = config::fallback_theme(true);
-    let cell = vec2(11.0, 23.0);
+    let cell = vec2(10.25, 25.2);
     let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
         let painter = ui.painter();
         let mut text = CellText::new(&font);
@@ -768,7 +768,7 @@ fn terminal_draws_braille_procedurally_with_seamless_cell_spacing() {
     assert_eq!(dots.len(), 28);
     assert_eq!(text, ["A"]);
 
-    // Verify horizontal continuity across adjacent full Braille cells on row 1.
+    // Verify exact horizontal continuity across adjacent full Braille cells on row 1.
     let row1_top_dots: Vec<_> = dots
         .iter()
         .filter(|r| r.top() >= cell.y && r.top() < cell.y + cell.y / 4.0)
@@ -777,8 +777,7 @@ fn terminal_draws_braille_procedurally_with_seamless_cell_spacing() {
     assert_eq!(row1_top_dots.len(), 4);
     let inner_gap = row1_top_dots[1].left() - row1_top_dots[0].right();
     let cross_cell_gap = row1_top_dots[2].left() - row1_top_dots[1].right();
-    assert!(inner_gap >= 1.0 && cross_cell_gap >= 1.0);
-    assert!((inner_gap - cross_cell_gap).abs() <= 1.0);
+    assert!((inner_gap - cross_cell_gap).abs() < 1e-3);
 }
 
 #[test]

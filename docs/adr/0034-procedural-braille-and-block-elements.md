@@ -21,13 +21,14 @@ Elements (`U+2580..=U+259F`) unconditionally in
 `crates/teatime/src/gui/box_drawing.rs`, ahead of both the default egui text
 renderer and the Linux FreeType renderer:
 
-1. **Braille (`U+2800..=U+28FF`):** Draw each set dot on a physical-pixel
-   2 × 4 cell grid (`(rect * scale).round()`) as a crisp filled rectangle with
-   uniform dot dimensions (~60% of the subcell pitch, leaving at least 1 px of
-   separation on each axis) centered in each subcell. This keeps cross-cell and
-   intra-cell gaps equal within at most one physical pixel both horizontally
-   and vertically and prevents dots from touching across cell boundaries.
-   `U+2800` (blank Braille) returns `true` without emitting shapes.
+1. **Braille (`U+2800..=U+28FF`):** Draw each set dot on the exact unrounded
+   2 × 4 cell pitch (`rect.width() / 2.0`, `rect.height() / 4.0`) as a filled
+   rectangle sized to 60% of the subcell pitch with `round_to_pixels = Some(false)`.
+   Keeping exact fractional coordinates with GPU anti-aliasing avoids periodic
+   1 px grid seams across multi-cell Braille graphics when cell dimensions are
+   fractional (default egui renderer) or not divisible by 2 or 4, while still
+   landing on exact pixels when the grid divides evenly. `U+2800` (blank
+   Braille) returns `true` without emitting shapes.
 2. **Block Elements (`U+2580..=U+259F`):** Draw half blocks, fractional
    eighths, non-overlapping merged quadrants (`▖`–`▟`), and translucent shades
    (`░`/`▒`/`▓` at 25%/50%/75% foreground alpha) on the same rounded physical

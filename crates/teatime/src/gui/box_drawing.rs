@@ -1,4 +1,8 @@
-use eframe::egui::{Color32, Painter, Rangef, Rect, Shape, Stroke, epaint::CubicBezierShape, pos2};
+use eframe::egui::{
+    Color32, Painter, Rangef, Rect, Shape, Stroke,
+    epaint::{CubicBezierShape, RectShape},
+    pos2, vec2,
+};
 
 pub(super) fn paint(painter: &Painter, rect: Rect, text: &str, size: f32, color: Color32) -> bool {
     let mut chars = text.chars();
@@ -10,6 +14,7 @@ pub(super) fn paint(painter: &Painter, rect: Rect, text: &str, size: f32, color:
     }
 
     let scale = painter.pixels_per_point();
+    let unrounded = rect;
     let rect = (rect * scale).round();
     match symbol {
         '─'..='╿' => {
@@ -38,7 +43,7 @@ pub(super) fn paint(painter: &Painter, rect: Rect, text: &str, size: f32, color:
             true
         }
         '\u{2800}'..='\u{28ff}' => {
-            paint_braille(painter, rect, scale, color, symbol);
+            paint_braille(painter, unrounded, color, symbol);
             true
         }
         _ => false,
@@ -132,49 +137,29 @@ fn paint_block(painter: &Painter, rect: Rect, scale: f32, color: Color32, symbol
     }
 }
 
-fn paint_braille(painter: &Painter, rect: Rect, scale: f32, color: Color32, symbol: char) {
+fn paint_braille(painter: &Painter, rect: Rect, color: Color32, symbol: char) {
     let dots = u32::from(symbol) - 0x2800;
-    if dots == 0 {
+    if dots == 0 || !rect.is_positive() {
         return;
     }
-    let w = rect.width() as i32;
-    let h = rect.height() as i32;
-    if w < 1 || h < 1 {
-        return;
-    }
-    // Divide the cell into a uniform 2x4 physical-pixel grid (~60% fill) so the
-    // gap across neighboring cells matches the gap between dots inside a cell.
-    let dot_w = ((w as f32 / 2.0) * 0.6)
-        .round()
-        .clamp(1.0, ((w / 2) - 1).max(1) as f32) as i32;
-    let dot_h = ((h as f32 / 4.0) * 0.6)
-        .round()
-        .clamp(1.0, ((h / 4) - 1).max(1) as f32) as i32;
-    let cols: [i32; 2] = std::array::from_fn(|col| {
-        let center = (col as f32 + 0.5) * (w as f32 / 2.0);
-        (center - dot_w as f32 / 2.0)
-            .round()
-            .clamp(0.0, (w - dot_w) as f32) as i32
-    });
-    let rows: [i32; 4] = std::array::from_fn(|row| {
-        let center = (row as f32 + 0.5) * (h as f32 / 4.0);
-        (center - dot_h as f32 / 2.0)
-            .round()
-            .clamp(0.0, (h - dot_h) as f32) as i32
-    });
+    // Place dots on the exact unrounded 2x4 cell pitch with subpixel AA so
+    // fractional cell sizes do not produce periodic 1 px seams across columns or rows.
+    let pitch_x = rect.width() / 2.0;
+    let pitch_y = rect.height() / 4.0;
+    let dot_size = vec2(pitch_x, pitch_y) * 0.6;
     // Unicode numbers the first three dots down each column, then the bottom pair.
     for (row, masks) in [[1, 8], [2, 16], [4, 32], [64, 128]]
         .into_iter()
         .enumerate()
     {
+        let center_y = rect.top() + (row as f32 + 0.5) * pitch_y;
         for (col, mask) in masks.into_iter().enumerate() {
             if dots & mask != 0 {
-                let min = pos2(
-                    rect.left() + cols[col] as f32,
-                    rect.top() + rows[row] as f32,
-                );
-                let max = pos2(min.x + dot_w as f32, min.y + dot_h as f32);
-                painter.rect_filled(Rect::from_min_max(min, max) / scale, 0, color);
+                let center = pos2(rect.left() + (col as f32 + 0.5) * pitch_x, center_y);
+                let mut shape =
+                    RectShape::filled(Rect::from_center_size(center, dot_size), 0, color);
+                shape.round_to_pixels = Some(false);
+                painter.add(Shape::Rect(shape));
             }
         }
     }
@@ -454,21 +439,21 @@ mod tests {
     }
 
     #[test]
-    fn braille_grid_is_pixel_aligned_and_uniform_across_cells_and_scales() {
+    fn braille_grid_has_exact_uniform_pitch_across_fractional_cells_and_scales() {
         for scale in [1.0, 1.25, 1.5, 2.0] {
             let ctx = eframe::egui::Context::default();
             ctx.set_pixels_per_point(scale);
             let origin = pos2(7.5, 5.5);
-            let cell = eframe::egui::vec2(11.0, 23.0);
+            // Fractional cell dimensions (as in the default egui renderer) must
+            // not introduce periodic seam gaps across 4-column or 5-row spans.
+            let cell = vec2(10.25, 25.2);
             let mut output = ctx.run_ui(Default::default(), |ui| {
-                // Empty braille returns true without drawing anything.
                 let empty = Rect::from_min_size(origin, cell);
                 assert!(paint(ui.painter(), empty, "\u{2800}", 16.0, Color32::WHITE));
-                // 2x2 grid of full braille cells ⣿ to verify both X and Y boundaries.
                 for row in 0..2 {
-                    for col in 0..2 {
+                    for col in 0..4 {
                         let rect = Rect::from_min_size(
-                            origin + eframe::egui::vec2(col as f32 * cell.x, row as f32 * cell.y),
+                            origin + vec2(col as f32 * cell.x, row as f32 * cell.y),
                             cell,
                         );
                         assert!(paint(ui.painter(), rect, "\u{28ff}", 16.0, Color32::WHITE));
@@ -480,59 +465,48 @@ mod tests {
                 .shapes
                 .iter()
                 .filter_map(|shape| match &shape.shape {
-                    Shape::Rect(rect) if rect.fill == Color32::WHITE => Some(rect.rect),
+                    Shape::Rect(rect) if rect.fill == Color32::WHITE => {
+                        assert_eq!(rect.round_to_pixels, Some(false));
+                        Some(rect.rect)
+                    }
                     _ => None,
                 })
                 .collect();
-            assert_eq!(rects.len(), 32, "scale {scale}");
-            for rect in &rects {
-                let px = *rect * scale;
-                assert!(
-                    (px.left() - px.left().round()).abs() < 1e-3
-                        && (px.top() - px.top().round()).abs() < 1e-3
-                        && (px.right() - px.right().round()).abs() < 1e-3
-                        && (px.bottom() - px.bottom().round()).abs() < 1e-3,
-                    "not pixel aligned at scale {scale}: {px:?}"
-                );
-            }
-            // Check top row of dots across cell (0,0) and cell (0,1).
-            let mut xs: Vec<(i32, i32)> = rects[..16]
+            assert_eq!(rects.len(), 64, "scale {scale}");
+
+            // Check top row of dots across 4 horizontal cells (8 dots).
+            let mut xs: Vec<(f32, f32)> = rects
                 .iter()
                 .filter(|r| (r.top() - rects[0].top()).abs() < 1e-3)
-                .map(|r| {
-                    (
-                        (r.left() * scale).round() as i32,
-                        (r.right() * scale).round() as i32,
-                    )
-                })
+                .map(|r| (r.left(), r.right()))
                 .collect();
-            xs.sort_by_key(|&(l, _)| l);
-            assert_eq!(xs.len(), 4, "scale {scale}");
-            let inner_x = xs[1].0 - xs[0].1;
-            let cross_x = xs[2].0 - xs[1].1;
-            assert!(inner_x >= 1 && cross_x >= 1, "scale {scale}: {xs:?}");
-            assert!((inner_x - cross_x).abs() <= 1, "scale {scale}: {xs:?}");
+            xs.sort_by(|a, b| a.0.total_cmp(&b.0));
+            assert_eq!(xs.len(), 8, "scale {scale}");
+            let expected_gap_x = (cell.x / 2.0) * 0.4;
+            for pair in xs.windows(2) {
+                let gap = pair[1].0 - pair[0].1;
+                assert!(
+                    (gap - expected_gap_x).abs() < 1e-3,
+                    "scale {scale}: horizontal gap {gap} != {expected_gap_x}"
+                );
+            }
 
-            // Check leftmost column of dots across cell (0,0) and cell (1,0).
-            let mut ys: Vec<(i32, i32)> = rects
+            // Check leftmost column of dots across 2 vertical cells (8 dots).
+            let mut ys: Vec<(f32, f32)> = rects
                 .iter()
                 .filter(|r| (r.left() - rects[0].left()).abs() < 1e-3)
-                .map(|r| {
-                    (
-                        (r.top() * scale).round() as i32,
-                        (r.bottom() * scale).round() as i32,
-                    )
-                })
+                .map(|r| (r.top(), r.bottom()))
                 .collect();
-            ys.sort_by_key(|&(t, _)| t);
+            ys.sort_by(|a, b| a.0.total_cmp(&b.0));
             assert_eq!(ys.len(), 8, "scale {scale}");
+            let expected_gap_y = (cell.y / 4.0) * 0.4;
             for pair in ys.windows(2) {
                 let gap = pair[1].0 - pair[0].1;
-                assert!(gap >= 1, "vertical dots touch at scale {scale}: {ys:?}");
+                assert!(
+                    (gap - expected_gap_y).abs() < 1e-3,
+                    "scale {scale}: vertical gap {gap} != {expected_gap_y}"
+                );
             }
-            let min_gap = ys.windows(2).map(|p| p[1].0 - p[0].1).min().unwrap();
-            let max_gap = ys.windows(2).map(|p| p[1].0 - p[0].1).max().unwrap();
-            assert!(max_gap - min_gap <= 1, "scale {scale}: {ys:?}");
         }
     }
 
