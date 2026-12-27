@@ -411,3 +411,25 @@ fn grip_reserves_link_click_and_middle_paste_until_release() {
     d.release(CENTER);
     assert_eq!(d.moved.as_ref(), Some(&d.source));
 }
+
+#[test]
+fn moved_pane_centers_rows_for_painting_and_mouse_reports() {
+    let mut d = Desktop::new(true);
+    d.config.terminal.font_size = 16.;
+    d.config.terminal.line_height = 1.25;
+    d.config.appearance.padding = 4;
+    d.region.max.y = 410.;
+    d.frame(vec![]);
+    d.start();
+    d.release(pos2(180., 380.));
+
+    // The lower pane spans y=206..410. Nine 20-point rows leave 12
+    // points on each side, including padding. The first row ends at 238.
+    let output = d.frame(vec![]);
+    assert_eq!(d.terminals[&d.source].size.borrow().rows().get(), 9);
+    assert!(output.shapes.iter().any(|s| matches!(&s.shape,
+        egui::Shape::Rect(r) if r.rect.top() == 218. && r.rect.bottom() == 238.
+    )));
+    d.frame(vec![button(pos2(6., 233.), true)]);
+    assert_eq!(d.inboxes[1].try_recv().unwrap().1, b"\x1b[<0;1;1M");
+}

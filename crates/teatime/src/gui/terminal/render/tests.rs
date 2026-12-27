@@ -956,3 +956,36 @@ fn color_emoji_centers_on_baseline_and_scales_down_only_on_overflow() {
         );
     }
 }
+
+#[test]
+fn split_rows_share_spare_pixels_and_keep_pointer_coordinates() {
+    for pixels_per_point in [1., 1.25, 1.5, 2.] {
+        for (scale, row_height) in [(pixels_per_point, 21.), (1., 20.8)] {
+            let step = vec2(10., row_height);
+            for spare in [0., 1., 11., 20.] {
+                let bounds =
+                    Rect::from_min_size(pos2(4., 371.), vec2(800., 15. * row_height + spare));
+                let mut grid = CellGrid {
+                    bounds,
+                    step,
+                    scale,
+                };
+                let size = grid.size();
+                assert_eq!(size, Size::new(15, 80).unwrap());
+                grid.center_rows(size, pixels_per_point);
+                let top = grid.bounds.top() - bounds.top();
+                let bottom = bounds.bottom() - grid.bounds.bottom();
+                assert!((top - bottom).abs() * pixels_per_point / scale <= 1.001);
+                assert_eq!(grid.bounds.x_range(), bounds.x_range());
+                assert_eq!(
+                    grid.position((grid.bounds.min + vec2(5., 1.)) / scale),
+                    (0, 0)
+                );
+                assert_eq!(
+                    grid.position((grid.bounds.max - vec2(5., 1.)) / scale),
+                    (14, 79)
+                );
+            }
+        }
+    }
+}
