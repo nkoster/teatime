@@ -76,7 +76,10 @@ output. See [ADR 0027](adr/0027-stable-history-and-unicode-search.md).
 
 Each pane has a 16-command mailbox and up to 32 KiB of pending PTY input.
 Each attachment can queue sixteen display messages plus one in flight.
-If a display queue fills, the daemon evicts only that lagging connection and keeps
-processing the PTY and healthy peers. Handshake, writes and completion of started
-frames have deadlines. The benchmark measures terminal parsing, deep scrollback
+The daemon reserves one additional slot for the shell's
+[exit status](adr/0036-attachment-exit-status.md).
+If another display message would exceed the limit, the daemon evicts only
+that lagging connection and keeps processing the PTY and healthy peers.
+Handshake, writes and completion of started frames have deadlines.
+The benchmark measures terminal parsing, deep scrollback
 retention, ANSI projection and server-side search and excludes socket and UI costs.

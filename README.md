@@ -6,6 +6,7 @@
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Rust Edition 2024](https://img.shields.io/badge/Rust-edition%202024-orange?logo=rust)](Cargo.toml)
 [![Platform: Linux](https://img.shields.io/badge/platform-Linux%20%28x86__64%20%7C%20aarch64%29-lightgrey?logo=linux&logoColor=white)](.github/workflows/platforms.yml)
+[![GitHub Release](https://img.shields.io/github/v/release/nkoster/teatime?include_prereleases&logo=github)](https://github.com/nkoster/teatime/releases)
 
 **It's terminal o'clock!**
 

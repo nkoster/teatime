@@ -118,8 +118,10 @@ Attaching by name can now select a different shell.
 
 The client continues with `Input`, `Resize` or `Detach`. A successful `Detach`
 receives `Ok` and ends the connection. Neither detach nor connection loss
-terminates the shell. A shell exit may send `Exit` after any final display
-frames. Closing the last pane ends the session.
+terminates the shell. On shell exit, the daemon queues `Exit` after the final
+display frames for each remaining attachment. A reserved slot keeps the status
+in order even when the last frame fills the display queue. Closing the last
+pane ends the session.
 
 Up to 8 clients may share a pane when every attachment negotiates bit 3
 (`MULTI_ATTACH`). The daemon takes the minimum row count and minimum column
@@ -330,7 +332,8 @@ include the tag and exclude the four-byte length prefix.
 The receiver checks the length and tag before allocating the body. The daemon
 gives Hello and the first request up to five seconds each. It allows idle
 attachments and applies a five-second completion deadline once it starts reading
-a frame. It closes a stalled writer or an attachment whose output queue fills.
+a frame. It closes a stalled writer or an attachment whose next display
+message would exceed the queue limit.
 Such a close can interrupt a frame in flight. Each replacement frame resets
 display attributes, cursor and supported input modes before redrawing. Display
 streams are generated from the server-owned terminal state.

@@ -42,7 +42,6 @@ use crate::{
 
 const MAX_CONNECTIONS: usize = 64;
 const COMMAND_QUEUE: usize = 16;
-const DISPLAY_QUEUE: usize = 16;
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
 const DIRECTORY_TIMEOUT: Duration = Duration::from_millis(250);
 
@@ -1183,24 +1182,18 @@ async fn attach(
     reader: &mut FrameReader<tokio::net::unix::OwnedReadHalf>,
     writer: &mut tokio::net::unix::OwnedWriteHalf,
 ) -> io::Result<()> {
-    let (events, mut display) = mpsc::channel(DISPLAY_QUEUE);
     let (done, ready) = oneshot::channel();
     let (lagging, lagged) = oneshot::channel();
+    let (client, mut display) = session::Attachment::channel(
+        id,
+        size,
+        capabilities & MULTI_ATTACH != 0,
+        capabilities & TERMINAL_META != 0,
+        lagging,
+        session::DISPLAY_QUEUE,
+    )?;
     let exchange = async {
-        if let Err(fault) = send_command(
-            &entry,
-            Command::Attach {
-                id,
-                size,
-                shared: capabilities & MULTI_ATTACH != 0,
-                meta: capabilities & TERMINAL_META != 0,
-                events,
-                done,
-                lagging,
-            },
-        )
-        .await
-        {
+        if let Err(fault) = send_command(&entry, Command::Attach { client, done }).await {
             return send(writer, fault.message()).await;
         }
         match timeout(IO_TIMEOUT, ready).await? {
