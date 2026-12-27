@@ -7,22 +7,46 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.11] - 2026-12-27
+
 ### Added
 
-- [Drag a desktop pane](docs/desktop.md#rearranging-panes) by its six-dot
-  grip to swap it with another pane or place it along an edge in the same tab.
-- Applications can request Kitty keyboard disambiguation or xterm
-  `modifyOtherKeys` levels 1 and 2 in the desktop client. TTY attachments
-  keep their existing input behavior.
-- Terminal text supports strikethrough and colored single, double, curly,
-  dotted and dashed underlines, including in scrollback.
+- **Drag panes within a tab.** Drag a desktop pane by its six-dot grip to
+  swap it with another pane or place it along an edge in the same tab while
+  keeping its terminal attachment intact.
+- **Enhanced keyboard modes.** Applications can request Kitty keyboard
+  disambiguation or xterm `modifyOtherKeys` levels 1 and 2 in the desktop
+  client. TTY attachments keep their existing input behavior.
+- **Strikethrough and styled underlines.** Terminal text supports
+  strikethrough and colored single, double, curly, dotted and dashed
+  underlines across live output, resize and scrollback.
+- **Procedural Braille and block elements.** The desktop client draws
+  Braille patterns and block elements directly on the cell grid with
+  uniform dot pitch across fractional cell sizes.
 
 ### Changed
 
-- Split panes share leftover space above and below the terminal rows,
-  keeping the cursor and mouse input aligned with the text.
-- The desktop checks configuration files in the background. Idle terminals
-  repaint for cursor blinking only when the focused cursor changes visibility.
+- **Vertical alignment in split panes.** Split panes share leftover space
+  above and below the terminal rows, keeping the cursor and mouse input
+  aligned with the text.
+- **Lower desktop CPU usage.** The desktop watches configuration files in
+  the background, repaints idle terminals for cursor blinking only when the
+  focused cursor changes visibility, and batches FreeType rows while
+  reusing pane instances across repaints.
+
+### Fixed
+
+- **Reflow on resize.** On the primary screen, the daemon rewraps completed
+  shell output above the active line when a pane resizes and restores recent
+  history as space opens up. The desktop matches cached scrollback pages to
+  both grid dimensions and clears stale selections when width changes.
+- **Color emoji rendering.** The desktop client renders Unicode emoji
+  presentation sequences and ZWJ clusters in color.
+
+### Security
+
+- **Atomic private Unix sockets.** The daemon and desktop control server
+  now publish private Unix domain sockets atomically with mode `0600`.
 
 ## [0.1.10] - 2026-12-24
 
@@ -316,7 +340,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   multi-client attach with backpressure, and Linux release packaging (tarballs
   and `.deb`).
 
-[Unreleased]: https://github.com/nkoster/teatime/compare/v0.1.10...HEAD
+[Unreleased]: https://github.com/nkoster/teatime/compare/v0.1.11...HEAD
+[0.1.11]: https://github.com/nkoster/teatime/compare/v0.1.10...v0.1.11
 [0.1.10]: https://github.com/nkoster/teatime/compare/v0.1.9...v0.1.10
 [0.1.9]: https://github.com/nkoster/teatime/compare/v0.1.8...v0.1.9
 [0.1.8]: https://github.com/nkoster/teatime/compare/v0.1.7...v0.1.8

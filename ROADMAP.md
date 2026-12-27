@@ -1,13 +1,13 @@
 # Teatime roadmap
 
-**Latest pre-release · v0.1.10 · Roadmap updated 2026-12-27**
+**Latest pre-release · v0.1.11 · Roadmap updated 2026-12-27**
 
 The next milestone is to validate one Linux release candidate on **x86_64
 and aarch64**. The desktop, headless CLI and daemon are available for
 testing. The [support matrix](docs/packaging.md#support-matrix) describes
 what has been verified for each platform and transport.
 
-Since v0.1.10, you can [drag desktop panes within a tab](#p6-native-desktop).
+In v0.1.11, you can [drag desktop panes within a tab](#p6-native-desktop).
 The daemon [rewraps completed output on resize](#p3-terminal-and-scrollback)
 and the desktop refreshes scrollback and clears stale selections.
 The [GUI refactoring, idle repaint changes and FreeType batching](#p12-maintenance-and-performance)
@@ -133,7 +133,7 @@ feature. Open proposals and deferred alternatives are separate from the
 [ADR 0006](docs/adr/0006-server-lifecycle-and-cli.md) defines the shared
 CLI and desktop transport. Both builds accept local paths, `unix://` URIs,
 configured host labels and SSH targets through `-S/--server`. The headless
-CLI uses the same remote `teatime proxy` as the GUI. Since v0.1.10, the
+CLI uses the same remote `teatime proxy` as the GUI. In v0.1.11, the
 daemon and GUI [publish private Unix sockets](crates/teatime-unix/src/lib.rs)
 atomically with mode `0600` (commit `9a266f2`).
 
@@ -239,7 +239,7 @@ from 0 to 50,000, with a 16 MiB limit on stored row data per pane.
   In scrollback this requires negotiated `SCROLLBACK_WRAPS` and a matching
   wrap width. Explicit newlines remain word boundaries. See
   [ADR 0028](docs/adr/0028-scrollback-wraps.md).
-- **Since v0.1.10.** On the primary screen, the daemon rewraps completed
+- **v0.1.11.** On the primary screen, the daemon rewraps completed
   output above the active logical line and restores recent history as
   space opens up. The shell controls the input line. The alternate screen
   keeps its physical layout. If restoration could reuse line numbers, the
@@ -270,7 +270,7 @@ from 0 to 50,000, with a 16 MiB limit on stored row data per pane.
   and after optimizations on busy output and large grids. Check glyph
   positions across color boundaries, font fallback and scaling changes.
 
-**Implemented since v0.1.10**
+**Implemented in v0.1.11**
 
 - [x] Extend the [automated PTY suite](crates/teatimed/tests/compatibility/apps.rs)
   to Zsh, Vim, Neovim and htop. Check resizing, bracketed paste, mouse input,
@@ -360,7 +360,7 @@ and Glow. The client owns themes, appearance, native windows and layout.
 The [desktop guide](docs/desktop.md#desktop-acceptance-criteria) describes
 the first-launch, layout and integration checks.
 
-**Implemented since v0.1.10**
+**Implemented in v0.1.11**
 
 - [x] [Drag panes within a tab](docs/desktop.md#rearranging-panes) to swap
   views or place one along any edge of another. Commit `0294186` keeps
