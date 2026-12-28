@@ -7,6 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.12] - 2026-12-29
+
+### Added
+
+- **Mouse wheel scrolling in alternate-screen pagers.** With **Mouse
+  reporting** enabled, scrolling over alternate-screen applications that
+  do not request mouse tracking (such as `less` or `glow -p`) sends
+  unmodified Up and Down arrows without changing pane focus. Hold Shift to
+  suppress forwarding. Requires a daemon that negotiates the
+  `ALTERNATE_SCREEN` protocol capability so snapshots preserve the active
+  screen buffer.
+
+### Fixed
+
+- **Shell exit status under full display queues.** The daemon now reserves
+  an attachment channel slot for `Exit` so clients still receive the final
+  shell exit status after queued display output instead of seeing EOF when
+  the display queue is full.
+- **Non-finite mouse wheel input.** The desktop client filters non-finite
+  mouse wheel deltas before egui processes them.
+
 ## [0.1.11] - 2026-12-27
 
 ### Added
@@ -340,7 +361,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   multi-client attach with backpressure, and Linux release packaging (tarballs
   and `.deb`).
 
-[Unreleased]: https://github.com/nkoster/teatime/compare/v0.1.11...HEAD
+[Unreleased]: https://github.com/nkoster/teatime/compare/v0.1.12...HEAD
+[0.1.12]: https://github.com/nkoster/teatime/compare/v0.1.11...v0.1.12
 [0.1.11]: https://github.com/nkoster/teatime/compare/v0.1.10...v0.1.11
 [0.1.10]: https://github.com/nkoster/teatime/compare/v0.1.9...v0.1.10
 [0.1.9]: https://github.com/nkoster/teatime/compare/v0.1.8...v0.1.9
