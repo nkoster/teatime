@@ -2,11 +2,12 @@ use std::{collections::VecDeque, fmt::Write as _, num::NonZeroU16, time::Instant
 
 use regex::RegexBuilder;
 use teatime_protocol::{
-    DEFAULT_SCROLLBACK_LINES, HyperlinkSpan, MAX_CAPTURE_BYTES, MAX_HISTORY_ROW_BYTES,
-    MAX_HYPERLINKS, MAX_RESPONSE, MAX_SCROLLBACK_LINES, MAX_SCROLLBACK_SLICE, MAX_SEARCH_PREVIEW,
-    MAX_TITLE, RESET_ANSI_MODES, SCROLLBACK_PAGE_HEADER_BYTES, SCROLLBACK_ROW_PREFIX_BYTES,
-    SCROLLBACK_SLICE_HEADER_BYTES, SEARCH_CASE_SENSITIVE, SEARCH_REGEX, ScrollbackPage,
-    ScrollbackPosition, SearchHit, Size, validate_hyperlink_uri,
+    ALTERNATE_SCREEN_PREFIX, DEFAULT_SCROLLBACK_LINES, HyperlinkSpan, MAX_CAPTURE_BYTES,
+    MAX_HISTORY_ROW_BYTES, MAX_HYPERLINKS, MAX_RESPONSE, MAX_SCROLLBACK_LINES,
+    MAX_SCROLLBACK_SLICE, MAX_SEARCH_PREVIEW, MAX_TITLE, RESET_ANSI_MODES,
+    SCROLLBACK_PAGE_HEADER_BYTES, SCROLLBACK_ROW_PREFIX_BYTES, SCROLLBACK_SLICE_HEADER_BYTES,
+    SEARCH_CASE_SENSITIVE, SEARCH_REGEX, ScrollbackPage, ScrollbackPosition, SearchHit, Size,
+    validate_hyperlink_uri,
 };
 use unicode_normalization::{UnicodeNormalization, char::canonical_combining_class};
 use unicode_width::{UnicodeWidthChar as _, UnicodeWidthStr as _};
@@ -55,20 +56,24 @@ impl Terminal {
     pub fn snapshot(&self) -> String {
         let screen = self.display_screen();
         let formatted = screen.state_formatted();
-        let needed = RESET_ANSI_MODES.len().saturating_add(formatted.len());
+        let prefix = if screen.alternate_screen() {
+            ALTERNATE_SCREEN_PREFIX
+        } else {
+            ""
+        };
+        let needed = (prefix.len() + RESET_ANSI_MODES.len()).saturating_add(formatted.len());
+        let mut ansi = String::with_capacity(needed.min(MAX_SNAPSHOT_ANSI));
+        ansi.push_str(prefix);
+        ansi.push_str(RESET_ANSI_MODES);
         if needed <= MAX_SNAPSHOT_ANSI {
-            let mut ansi = String::with_capacity(needed);
-            ansi.push_str(RESET_ANSI_MODES);
             ansi.push_str(&formatted);
             return ansi;
         }
-        Self::plain_fallback_snapshot(screen)
+        Self::plain_fallback_snapshot(screen, ansi)
     }
 
-    fn plain_fallback_snapshot(screen: &vt100::Screen) -> String {
+    fn plain_fallback_snapshot(screen: &vt100::Screen, mut ansi: String) -> String {
         let (rows, cols) = screen.size();
-        let mut ansi = String::new();
-        ansi.push_str(RESET_ANSI_MODES);
         ansi.push_str("\x1b[2J\x1b[H");
         let suffix = format!(
             "{}{}",
@@ -1381,6 +1386,25 @@ mod tests {
     }
 
     #[test]
+    fn snapshots_follow_the_visible_buffer_during_synchronized_redraws() {
+        let mut terminal = Terminal::new(Size::DEFAULT);
+        terminal.advance(b"shell", false);
+        assert!(
+            terminal
+                .advance(b"\x1b[?2026h\x1b[?1049hpage", true)
+                .is_none()
+        );
+        let frozen = terminal.snapshot();
+        assert!(frozen.starts_with(RESET_ANSI_MODES) && frozen.contains("shell"));
+        let (full, page) = terminal.advance(b"\x1b[?2026l", true).unwrap();
+        assert!(full && page.starts_with(ALTERNATE_SCREEN_PREFIX) && page.contains("page"));
+        assert!(terminal.advance(b"\x1b[?2026h\x1b[?1049l", true).is_none());
+        assert_eq!(terminal.snapshot(), page);
+        let (full, shell) = terminal.flush_synchronized_output(true).unwrap();
+        assert!(full && shell.starts_with(RESET_ANSI_MODES) && shell.contains("shell"));
+    }
+
+    #[test]
     fn synchronized_redraw_keeps_text_and_links_at_the_last_visible_state() {
         let size = Size::DEFAULT;
         let mut terminal = Terminal::new(size);
@@ -2151,15 +2175,21 @@ mod tests {
         // Even an extreme 500x1000 colorful grid falls back cleanly within MAX_RESPONSE.
         let huge = Size::new(500, 1000).unwrap();
         let mut huge_term = Terminal::new(huge);
-        let row_payload = "\x1b[38;2;10;20;30;48;2;40;50;60mX".repeat(1000);
+        huge_term.advance(b"\x1b[?1049h\x1b[?1h", false);
+        // Change style at every cell so the formatter cannot coalesce runs.
+        let row_payload = "\x1b[38;2;10;20;30mX\x1b[38;2;40;50;60mY".repeat(500);
         for _ in 0..500 {
             huge_term.advance(row_payload.as_bytes(), false);
         }
+        let ansi = huge_term.snapshot();
+        assert!(ansi.len() <= MAX_SNAPSHOT_ANSI);
+        assert!(ansi.starts_with(ALTERNATE_SCREEN_PREFIX));
+        assert!(ansi.contains("XYXY") && ansi.contains("\x1b[?1h"));
         assert!(
             Message::Snapshot {
                 seq: 0,
                 size: huge,
-                ansi: huge_term.snapshot()
+                ansi
             }
             .encode()
             .is_ok()

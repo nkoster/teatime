@@ -4,10 +4,10 @@ use std::{io, path::PathBuf, sync::Arc};
 
 use eframe::egui;
 use teatime_protocol::{
-    ANSI_DISPLAY, EXTENDED_SGR, ErrorCode, HISTORY, HISTORY_STREAM, KEYBOARD_MODES, MAX_HISTORY,
-    MAX_INPUT, MAX_SCROLLBACK_SLICE, MULTI_ATTACH, Message, Name, PaneTarget, SCROLLBACK,
-    SCROLLBACK_PAGE, SCROLLBACK_WRAPS, SEARCH_CASE_SENSITIVE, SEARCH_REGEX, ScrollbackPage, Size,
-    TERMINAL_META, WORKING_DIRECTORY, invalid,
+    ALTERNATE_SCREEN, ANSI_DISPLAY, EXTENDED_SGR, ErrorCode, HISTORY, HISTORY_STREAM,
+    KEYBOARD_MODES, MAX_HISTORY, MAX_INPUT, MAX_SCROLLBACK_SLICE, MULTI_ATTACH, Message, Name,
+    PaneTarget, SCROLLBACK, SCROLLBACK_PAGE, SCROLLBACK_WRAPS, SEARCH_CASE_SENSITIVE, SEARCH_REGEX,
+    ScrollbackPage, Size, TERMINAL_META, WORKING_DIRECTORY, invalid,
 };
 use tokio::{
     runtime::Handle,
@@ -380,7 +380,12 @@ async fn drive(
         }
     }
     let attachment = AttachTarget::Session(name);
-    let optional = MULTI_ATTACH | TERMINAL_META | WORKING_DIRECTORY | EXTENDED_SGR | KEYBOARD_MODES;
+    let optional = MULTI_ATTACH
+        | TERMINAL_META
+        | WORKING_DIRECTORY
+        | EXTENDED_SGR
+        | KEYBOARD_MODES
+        | ALTERNATE_SCREEN;
     let mut client =
         Client::connect_negotiated(&connection.target, ANSI_DISPLAY, optional, IO_TIMEOUT).await?;
     let size = *sizes.borrow_and_update();

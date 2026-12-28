@@ -26,6 +26,9 @@ pub const SCROLLBACK_WRAPS: u32 = 2048;
 pub const EXTENDED_SGR: u32 = 4096;
 /// Project keyboard settings to clients that encode their own key events.
 pub const KEYBOARD_MODES: u32 = 8192;
+/// Preserve the displayed buffer on clients that rebuild their parser for each snapshot.
+pub const ALTERNATE_SCREEN: u32 = 1 << 14;
+pub const ALTERNATE_SCREEN_PREFIX: &str = "\x1b[?1049h";
 pub const SCROLLBACK_PAGE_HEADER_BYTES: usize = 1 + 3 * size_of::<u64>() + size_of::<u16>();
 pub const MAX_ROWS: u16 = 500;
 pub const MAX_COLS: u16 = 1000;
@@ -63,8 +66,8 @@ pub fn validate_display_ansi(input: &str) -> io::Result<()> {
     validate_display_with_capabilities(input, 0)
 }
 
-/// Validate a complete display projection for a negotiated connection.
-/// Physical TTY clients must leave KEYBOARD_MODES disabled.
+/// Validate display ANSI after any snapshot-only prefix has been handled.
+/// Physical TTY clients must leave KEYBOARD_MODES and ALTERNATE_SCREEN disabled.
 pub fn validate_display_with_capabilities(input: &str, capabilities: u32) -> io::Result<()> {
     validate_ansi(input, false, capabilities)
 }
@@ -141,7 +144,12 @@ fn validate_ansi(mut input: &str, sgr_only: bool, capabilities: u32) -> io::Resu
 
 fn display_text(fields: &[u8], capabilities: u32) -> io::Result<String> {
     let ansi = text(fields)?;
-    validate_display_with_capabilities(ansi, capabilities)?;
+    let body = if capabilities & ALTERNATE_SCREEN != 0 {
+        ansi.strip_prefix(ALTERNATE_SCREEN_PREFIX).unwrap_or(ansi)
+    } else {
+        ansi
+    };
+    validate_display_with_capabilities(body, capabilities)?;
     Ok(ansi.to_owned())
 }
 
@@ -1334,7 +1342,10 @@ impl Message {
             },
             14 => Self::Update {
                 seq: u64::from_be_bytes(take(&mut fields)?),
-                ansi: display_text(std::mem::take(&mut fields), capabilities)?,
+                ansi: display_text(
+                    std::mem::take(&mut fields),
+                    capabilities & !ALTERNATE_SCREEN,
+                )?,
             },
             15 => Self::Exit(i32::from_be_bytes(take(&mut fields)?)),
             16 => {
@@ -1943,6 +1954,55 @@ pub async fn write_frame<W: AsyncWrite + Unpin>(
 mod tests {
     use super::*;
     use tokio::io::AsyncWriteExt;
+
+    #[test]
+    fn only_negotiated_snapshots_accept_one_leading_buffer_switch() {
+        let decode = |message: &Message, capabilities| {
+            let frame = message.encode().unwrap();
+            Message::decode_with_capabilities(&frame[4..], Incoming::Responses, capabilities)
+        };
+        let snapshot = |ansi: &str| Message::Snapshot {
+            seq: 0,
+            size: Size::DEFAULT,
+            ansi: ansi.into(),
+        };
+        let valid = snapshot("\x1b[?1049h\x1b[0mpage");
+        assert_eq!(decode(&valid, ALTERNATE_SCREEN).unwrap(), valid);
+        assert!(decode(&valid, KEYBOARD_MODES | EXTENDED_SGR).is_err());
+        for ansi in [
+            "\x1b[?1049h\x1b[?1049h",
+            "x\x1b[?1049h",
+            "\x1b[?1049l",
+            "\x1b[?1049",
+            "\x1b[?1049;1h",
+            "\x1b[?47h",
+            "\x1b[?1047h",
+            "\x1b[?1049h\x1b]52;bad\x07",
+        ] {
+            assert!(decode(&snapshot(ansi), u32::MAX).is_err(), "{ansi:?}");
+        }
+        for message in [
+            Message::Update {
+                seq: 1,
+                ansi: ALTERNATE_SCREEN_PREFIX.into(),
+            },
+            Message::ScrollbackSlice {
+                total_lines: 1,
+                offset: 0,
+                rows: vec![ALTERNATE_SCREEN_PREFIX.into()],
+            },
+            Message::ScrollbackPage(ScrollbackPage {
+                first: 0,
+                live: 0,
+                start: 0,
+                rows: vec![ALTERNATE_SCREEN_PREFIX.into()],
+                wrap_cols: None,
+            }),
+            Message::HistoryText(ALTERNATE_SCREEN_PREFIX.into()),
+        ] {
+            assert!(decode(&message, u32::MAX).is_err());
+        }
+    }
 
     #[test]
     fn private_keyboard_settings_and_extended_styles_require_negotiation() {

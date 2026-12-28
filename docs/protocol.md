@@ -72,7 +72,8 @@ bit 0, the ANSI display format. The following bits are optional.
 - bit 10 (`HISTORY_STREAM`) with bit 5 for one anchored history range across multiple responses (tags 31–32),
 - bit 11 (`SCROLLBACK_WRAPS`) with bit 8 for scrollback pages with wrap widths (tags 38 and 42),
 - bit 12 (`EXTENDED_SGR`) for underline styles and colors (tags 13, 14, 32, 39 and 42),
-- bit 13 (`KEYBOARD_MODES`) for clients encoding key events (tags 13 and 14).
+- bit 13 (`KEYBOARD_MODES`) for clients encoding key events (tags 13 and 14),
+- bit 14 (`ALTERNATE_SCREEN`) for clients that rebuild a fresh display on every snapshot (tag 13).
 
 Welcome advertises supported requested bits. Unknown bits are
 ignored. Error codes are 1 invalid request, 2 incompatible version or
@@ -250,6 +251,26 @@ wrap **after** that row, including a wrap from history into the live screen.
 The width must match the client's rendering width for the rows to join.
 A truncated row has width zero. The width list counts towards the 4 MiB
 response limit. Legacy pages carry no wrap information.
+
+## Active screen buffer
+
+With `ALTERNATE_SCREEN`, an alternate-screen `Snapshot` begins with exactly
+one `CSI ? 1049 h` (bytes `1b 5b 3f 31 30 34 39 68`) before the usual mode
+reset. A primary snapshot starts directly with the reset. The receiver
+creates a fresh primary screen for every snapshot and feeds the entire
+validated stream to its parser, including any prefix. Switching back to
+primary therefore needs no exit sequence.
+
+The daemon sends a replacement snapshot when the displayed buffer changes.
+The same rule applies to initial attachment, resize, synchronized redraws
+and plain-text fallback. The prefix counts toward the response limit.
+Reject all other buffer switches, including repeated or misplaced prefixes,
+prefixes in updates or history, and any prefix without negotiation.
+
+The desktop requests this capability on attach and reconnect. Physical TTY
+attachments manage their outer terminal independently and omit the bit.
+Without negotiation the daemon omits the prefix for both screens.
+See [ADR 0037](adr/0037-alternate-screen-snapshots.md).
 
 ## Keyboard modes and text decoration
 

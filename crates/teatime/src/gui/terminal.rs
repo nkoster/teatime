@@ -359,6 +359,39 @@ mod tests {
     }
 
     #[test]
+    fn daemon_snapshots_preserve_the_displayed_buffer() {
+        let size = Size::new(4, 20).unwrap();
+        let mut daemon = teatimed::terminal::Terminal::new(size);
+        let mut projection = Projection::new();
+        daemon.advance(b"shell\r\nprompt", false);
+        for (seq, input, contents, alternate) in [
+            (0, "", "shell\nprompt", false),
+            (1, "\x1b[?1049h\x1b[?1hpage\r\ntwo", "page\ntwo", true),
+            (2, "\x1b[?1l\x1b[?1049l", "shell\nprompt", false),
+        ] {
+            let ansi = if seq == 0 {
+                daemon.snapshot()
+            } else {
+                let (full, ansi) = daemon.advance(input.as_bytes(), true).unwrap();
+                assert!(full);
+                ansi
+            };
+            let frame = Message::Snapshot { seq, size, ansi }.encode().unwrap();
+            let message = Message::decode_with_capabilities(
+                &frame[4..],
+                teatime_protocol::Incoming::Responses,
+                teatime_protocol::ALTERNATE_SCREEN,
+            )
+            .unwrap();
+            projection.apply(message).unwrap();
+            let screen = projection.parser.screen();
+            assert_eq!(screen.contents(), contents);
+            assert_eq!(screen.application_cursor(), alternate);
+            assert_eq!(screen.alternate_screen(), alternate);
+        }
+    }
+
+    #[test]
     fn projection_applies_ordered_screen_changes_and_rejects_gaps() {
         let size = Size::new(4, 20).unwrap();
         let mut model = Projection::new();

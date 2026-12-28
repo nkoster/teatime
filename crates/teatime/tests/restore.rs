@@ -96,7 +96,7 @@ impl Client {
                 min: VERSION,
                 max: VERSION,
                 capabilities,
-            }) if capabilities & ANSI_DISPLAY != 0
+            }) if capabilities & ANSI_DISPLAY != 0 && capabilities & teatime_protocol::ALTERNATE_SCREEN == 0
         ));
         write_frame(
             &mut writer,

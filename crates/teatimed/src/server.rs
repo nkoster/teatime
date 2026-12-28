@@ -14,12 +14,12 @@ use std::{
 };
 
 use teatime_protocol::{
-    AGENT_IO, ANSI_DISPLAY, DEFAULT_SCROLLBACK_LINES, EXTENDED_SGR, ErrorCode, FrameReader,
-    HISTORY, HISTORY_STREAM, Incoming, KEYBOARD_MODES, MAX_PANES, MAX_SCROLLBACK_LINES,
-    MAX_SESSIONS, MULTI_ATTACH, MULTIPLEX, Message, Name, PaneInput, PaneTarget, SCROLLBACK,
-    SCROLLBACK_PAGE, SCROLLBACK_WRAPS, SERVER_CONTROL, ScrollbackPosition, ServerStatus,
-    SessionInfo, SessionLayout, Size, SplitAxis, TERMINAL_META, VERSION, WORKING_DIRECTORY,
-    invalid, write_frame,
+    AGENT_IO, ALTERNATE_SCREEN, ALTERNATE_SCREEN_PREFIX, ANSI_DISPLAY, DEFAULT_SCROLLBACK_LINES,
+    EXTENDED_SGR, ErrorCode, FrameReader, HISTORY, HISTORY_STREAM, Incoming, KEYBOARD_MODES,
+    MAX_PANES, MAX_SCROLLBACK_LINES, MAX_SESSIONS, MULTI_ATTACH, MULTIPLEX, Message, Name,
+    PaneInput, PaneTarget, SCROLLBACK, SCROLLBACK_PAGE, SCROLLBACK_WRAPS, SERVER_CONTROL,
+    ScrollbackPosition, ServerStatus, SessionInfo, SessionLayout, Size, SplitAxis, TERMINAL_META,
+    VERSION, WORKING_DIRECTORY, invalid, write_frame,
 };
 use teatime_unix::verify_peer;
 use tokio::{
@@ -731,7 +731,8 @@ async fn connection(
         | HISTORY_STREAM
         | WORKING_DIRECTORY
         | EXTENDED_SGR
-        | KEYBOARD_MODES;
+        | KEYBOARD_MODES
+        | ALTERNATE_SCREEN;
     let capabilities = match hello {
         Message::Hello {
             min,
@@ -1152,6 +1153,12 @@ async fn send_display(
     mut message: Message,
     capabilities: u32,
 ) -> io::Result<()> {
+    if capabilities & ALTERNATE_SCREEN == 0
+        && let Message::Snapshot { ansi, .. } = &mut message
+        && ansi.starts_with(ALTERNATE_SCREEN_PREFIX)
+    {
+        ansi.drain(..ALTERNATE_SCREEN_PREFIX.len());
+    }
     if let Message::Snapshot { ansi, .. } | Message::Update { ansi, .. } = &mut message {
         if capabilities & KEYBOARD_MODES == 0 {
             // The VT formatter appends at most one setting of each kind.

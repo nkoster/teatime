@@ -9,9 +9,9 @@ use std::{
 };
 
 use teatime_protocol::{
-    ANSI_DISPLAY, ErrorCode, FrameReader, HyperlinkSpan, Incoming, MULTI_ATTACH, Message, Name,
-    PaneTarget, SCROLLBACK, SEARCH_CASE_SENSITIVE, SEARCH_REGEX, Size, TERMINAL_META, VERSION,
-    write_frame,
+    ALTERNATE_SCREEN, ANSI_DISPLAY, ErrorCode, FrameReader, HyperlinkSpan, Incoming, MULTI_ATTACH,
+    Message, Name, PaneTarget, SCROLLBACK, SEARCH_CASE_SENSITIVE, SEARCH_REGEX, Size,
+    TERMINAL_META, VERSION, write_frame,
 };
 use tokio::{
     net::{
@@ -634,13 +634,13 @@ async fn interactive_bash_and_less_alternate_screen_restore_scrollback() {
     fs::write(&sample, body).unwrap();
 
     let size = Size::new(12, 80).unwrap();
-    let mut attached = Peer::connect(&daemon.socket, ANSI_DISPLAY | SCROLLBACK).await;
-    attached
-        .send(Message::Attach {
-            name: name.clone(),
-            size,
-        })
-        .await;
+    let shared = ANSI_DISPLAY | MULTI_ATTACH;
+    let attach = |size| Message::Attach {
+        name: name.clone(),
+        size,
+    };
+    let mut attached = Peer::connect(&daemon.socket, shared | ALTERNATE_SCREEN).await;
+    attached.send(attach(size)).await;
     let mut parser = vt100::Parser::new(size.rows(), size.cols(), 0);
     if let Message::Snapshot { ansi, .. } = attached.receive().await {
         parser.process(ansi.as_bytes());
@@ -659,10 +659,43 @@ async fn interactive_bash_and_less_alternate_screen_restore_scrollback() {
             .send(Message::Input(b"less -R sample.txt\n".to_vec()))
             .await;
         wait_for_screen(&mut attached, &mut parser, "LESS_LINE_001").await;
-        // Page forward inside less, then quit cleanly.
-        attached.send(Message::Input(b" ".to_vec())).await;
-        wait_for_screen(&mut attached, &mut parser, "LESS_LINE_015").await;
+        assert!(parser.screen().alternate_screen());
+        assert!(parser.screen().application_cursor());
+        attached.send(Message::Input(b"\x1bOB".repeat(6))).await;
+        wait_for_screen(&mut attached, &mut parser, "LESS_LINE_017").await;
+        assert!(!parser.screen().contents().contains("LESS_LINE_001"));
+
+        // A TTY peer shares the display and causes a resize, but never sees a buffer switch.
+        let small = Size::new(10, 78).unwrap();
+        let mut legacy = Peer::connect(&daemon.socket, shared).await;
+        legacy.send(attach(small)).await;
+        let mut tty = vt100::Parser::new(small.rows(), small.cols(), 0);
+        wait_for_screen(&mut legacy, &mut tty, "LESS_LINE_007").await;
+        assert!(!tty.screen().alternate_screen());
+        wait_until(&mut attached, &mut parser, "resize", |screen| {
+            screen.size() == (small.rows(), small.cols())
+        })
+        .await;
+        assert!(parser.screen().alternate_screen());
+
+        drop(attached);
+        attached = Peer::connect(&daemon.socket, shared | ALTERNATE_SCREEN).await;
+        attached.send(attach(small)).await;
+        let Message::Snapshot { seq: 0, ansi, .. } = attached.receive().await else {
+            panic!("missing initial pager snapshot");
+        };
+        parser = vt100::Parser::new(small.rows(), small.cols(), 0);
+        parser.process(ansi.as_bytes());
+        assert!(parser.screen().alternate_screen() && parser.screen().application_cursor());
+        attached.send(Message::Input(b"\x1bOA".repeat(8))).await;
+        wait_for_screen(&mut attached, &mut parser, "LESS_LINE_001").await;
         attached.send(Message::Input(b"q".to_vec())).await;
+        wait_until(&mut attached, &mut parser, "shell", |s| {
+            !s.alternate_screen()
+        })
+        .await;
+        wait_for_screen(&mut legacy, &mut tty, "BEFORE_LESS").await;
+        assert!(!tty.screen().alternate_screen());
         attached
             .send(Message::Input(b"echo AFTER_LESS\n".to_vec()))
             .await;
