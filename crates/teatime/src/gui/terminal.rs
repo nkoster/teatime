@@ -226,6 +226,7 @@ pub struct Terminal {
     focus_pending: bool,
     selection: Option<Selection>,
     drag_scroll_fraction: f32,
+    alternate_scroll_fraction: f32,
     paste: Option<Paste>,
     clipboard: Option<ClipboardRequest>,
     input_notice: Option<&'static str>,
@@ -248,6 +249,7 @@ impl Terminal {
     fn sync_attachment(&mut self, display: &Display) {
         if self.generation != display.generation {
             self.generation = display.generation;
+            self.alternate_scroll_fraction = 0.0;
             self.clipboard = None;
             self.paste = None;
             self.clear_selection();

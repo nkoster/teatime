@@ -16,6 +16,8 @@ use crate::{
     storage::tests::Temp,
 };
 
+mod wheel;
+
 async fn control(connection: &Connection, message: Message) -> Message {
     let mut client = Client::connect_with_timeout(
         &connection.target,
@@ -107,15 +109,7 @@ async fn check_reads(connection: &Connection, terminal: &mut Terminal, name: &Na
     );
 }
 
-#[tokio::test]
-async fn reads_follow_the_attached_pane_across_external_layout_changes() {
-    // Run the foreground server with an isolated, predictable interactive shell.
-    if std::env::var_os("TEATIME_TEST_PANE_SERVER").is_some() {
-        teatimed::serve(&std::env::current_dir().unwrap().join("control.sock"))
-            .await
-            .unwrap();
-        return;
-    }
+async fn start_session() -> (Temp, tokio::process::Child, Connection, Session) {
     let temp = Temp::new();
     let mut daemon = tokio::process::Command::new(std::env::current_exe().unwrap())
         .arg("::reads_follow_the_attached_pane_across_external_layout_changes")
@@ -151,6 +145,20 @@ async fn reads_follow_the_attached_pane_across_external_layout_changes() {
         control(&connection, Message::New(name.clone())).await,
         Message::Ok
     );
+    (temp, daemon, connection, session)
+}
+
+#[tokio::test]
+async fn reads_follow_the_attached_pane_across_external_layout_changes() {
+    // Run the foreground server with an isolated, predictable interactive shell.
+    if std::env::var_os("TEATIME_TEST_PANE_SERVER").is_some() {
+        teatimed::serve(&std::env::current_dir().unwrap().join("control.sock"))
+            .await
+            .unwrap();
+        return;
+    }
+    let (_temp, mut daemon, connection, session) = start_session().await;
+    let name: Name = session.name.parse().unwrap();
     let mut first = attach(&connection, &session).await;
     let original = first.attachment().unwrap();
     let a = original.pane_id.unwrap();

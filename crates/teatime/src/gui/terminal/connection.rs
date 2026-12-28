@@ -268,6 +268,7 @@ impl Terminal {
             focus_pending: true,
             selection: None,
             drag_scroll_fraction: 0.0,
+            alternate_scroll_fraction: 0.0,
             paste: None,
             clipboard: None,
             input_notice: None,

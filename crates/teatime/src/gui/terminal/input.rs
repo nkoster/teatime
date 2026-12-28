@@ -7,7 +7,9 @@ use teatime_protocol::ScrollbackPosition;
 use tokio::time::Instant;
 use vt100::{MouseProtocolEncoding, MouseProtocolMode, Screen};
 
-use super::{Presentation, ScrollbackCache, Status, Terminal, render::CellGrid};
+use super::{
+    Presentation, ScrollbackCache, Status, Terminal, render::CellGrid, scrollback::wheel_rows,
+};
 use crate::{
     config::Config,
     keybind::{KeyCode, KeyStroke, ModMask},
@@ -78,14 +80,23 @@ impl Terminal {
         let cell = layout.step / layout.scale;
         let position = |pointer| layout.clamped_position(pointer, screen);
         let events = ui.input(|input| input.events.clone());
-        let tracking = config.terminal.mouse_reporting
-            && screen.mouse_protocol_mode() != MouseProtocolMode::None;
+        let tracking_requested = screen.mouse_protocol_mode() != MouseProtocolMode::None;
+        let tracking = config.terminal.mouse_reporting && tracking_requested;
         let report_right_click = config.terminal.mouse_reporting_right_click;
         let shift = ui.input(|input| input.modifiers.shift);
         let primary = PointerButton::Primary;
         let primary_down = ui.input(|input| input.pointer.primary_down());
         let allow_select = pointer_input && self.paste.is_none() && (!tracking || shift);
         let active_drag = !style.pane_drag && self.selection.as_ref().is_some_and(|s| s.dragging);
+        let alternate_scroll = screen.alternate_screen()
+            && config.terminal.mouse_reporting
+            && !tracking_requested
+            && pointer_input
+            && !primary_down
+            && !active_drag;
+        if !alternate_scroll || self.paste.is_some() || self.clipboard.is_some() {
+            self.alternate_scroll_fraction = 0.0;
+        }
         let pointer = response.interact_pointer_pos().or_else(|| {
             active_drag
                 .then(|| ui.input(|i| i.pointer.latest_pos()))
@@ -213,6 +224,7 @@ impl Terminal {
                     && (response.hovered()
                         || response.dragged_by(primary)
                         || self.selection.as_ref().is_some_and(|s| s.dragging))
+                    && delta.is_finite()
                     && delta.y != 0.0 =>
                 {
                     let drag_active = self.selection.as_ref().is_some_and(|s| s.dragging);
@@ -243,6 +255,17 @@ impl Terminal {
                             self.select_with_drag(origin, origin, cols.get(), true);
                         }
                         self.scroll.wheel(unit, delta.y, cell.y, rows.get());
+                    } else if alternate_scroll
+                        && modifiers.is_none()
+                        && !drag_active
+                        && self.paste.is_none()
+                        && self.clipboard.is_none()
+                        && self.scroll.requested.is_none()
+                        && response.hovered()
+                        && ui.input(|i| i.pointer.hover_pos().is_some_and(|pos| grid.contains(pos)))
+                    {
+                        let lines = wheel_rows(unit, delta.y, cell.y, rows.get());
+                        self.send_wheel_keys(screen, lines);
                     }
                 }
                 Event::Text(text) if focused => {
@@ -340,6 +363,25 @@ impl Terminal {
             } else if let Some(request) = self.clipboard.take() {
                 self.send(request.after);
             }
+        }
+    }
+
+    fn send_wheel_keys(&mut self, screen: &Screen, lines: f32) {
+        // Unlike primary scrollback, motion in either direction can start at the live edge.
+        let limit = f32::from(screen.size().0.get());
+        let accumulated = (self.alternate_scroll_fraction + lines).clamp(-limit, limit);
+        self.alternate_scroll_fraction = accumulated.fract();
+        let count = accumulated.abs() as usize;
+        if count == 0 {
+            return;
+        }
+        let key = if accumulated > 0.0 {
+            Key::ArrowUp
+        } else {
+            Key::ArrowDown
+        };
+        if let Some(bytes) = key_bytes(screen, key, Modifiers::NONE) {
+            self.send(bytes.repeat(count));
         }
     }
 

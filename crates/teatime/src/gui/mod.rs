@@ -436,7 +436,19 @@ enum ChildView {
     Settings,
 }
 
+// egui accumulates wheel motion before widgets see individual events. A NaN
+// can poison the accumulator and trigger a debug assertion during that pass.
+fn filter_wheel_motion(input: &mut egui::RawInput) {
+    input.events.retain(
+        |event| !matches!(event, egui::Event::MouseWheel { delta, .. } if !delta.is_finite()),
+    );
+}
+
 impl eframe::App for DesktopApp {
+    fn raw_input_hook(&mut self, _ctx: &egui::Context, input: &mut egui::RawInput) {
+        filter_wheel_motion(input);
+    }
+
     fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         let mut app = lock_app(&self.0);
         #[cfg(any(target_os = "linux", target_os = "freebsd"))]

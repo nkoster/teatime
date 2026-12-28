@@ -68,6 +68,20 @@ dialog to the configured row count and the negotiated
 zero disables the dialog. The daemon reads its retention setting at startup.
 Use the mouse wheel or **Shift+PageUp** to browse earlier retained rows.
 
+With **Mouse reporting** enabled, scroll over a document in `less` or
+`glow -p` to navigate it without changing pane focus. Press **q** to return
+to the shell and scroll through its history again. Applications that request
+mouse tracking continue to receive wheel reports.
+
+For any alternate-screen application without mouse tracking, Teatime sends
+Up or Down arrows for unmodified vertical scrolling. An editor can move its
+cursor as a result. Each wheel line sends three arrows, with a limit of one
+screenful per event. Trackpad motion accumulates separately in each pane.
+Hold Shift to suppress the arrows or turn off **Mouse reporting**
+(`terminal.mouse_reporting`) to disable wheel forwarding. Primary-screen
+pagers such as `less -X` retain the usual scrollback behavior. This feature
+requires a daemon that supports [`ALTERNATE_SCREEN`](protocol.md#active-screen-buffer).
+
 With `HISTORY_STREAM`, the dialog and `teatime history` keep the same pane
 and rows while output continues. If the pane closes or an unread row
 expires, reopen History to request a fresh range. Older daemons can skip

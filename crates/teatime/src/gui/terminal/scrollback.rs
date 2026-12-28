@@ -13,6 +13,14 @@ use super::{
 
 const SCROLL_WHEEL_LINES: f32 = 3.0;
 
+pub(super) fn wheel_rows(unit: MouseWheelUnit, delta: f32, cell_height: f32, rows: u16) -> f32 {
+    match unit {
+        MouseWheelUnit::Point => delta / cell_height,
+        MouseWheelUnit::Line => delta * SCROLL_WHEEL_LINES,
+        MouseWheelUnit::Page => delta * f32::from(rows),
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub(super) struct ScrollbackCache {
     pub(super) first: u64,
@@ -128,11 +136,7 @@ impl ScrollViewport {
     }
 
     pub(super) fn wheel(&mut self, unit: MouseWheelUnit, delta: f32, cell_height: f32, rows: u16) {
-        let lines = match unit {
-            MouseWheelUnit::Point => delta / cell_height,
-            MouseWheelUnit::Line => delta * SCROLL_WHEEL_LINES,
-            MouseWheelUnit::Page => delta * f32::from(rows),
-        };
+        let lines = wheel_rows(unit, delta, cell_height, rows);
         if lines.is_finite() {
             let mut accumulated = self.fraction + lines;
             if self.requested.is_none() {
