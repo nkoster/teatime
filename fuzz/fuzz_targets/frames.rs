@@ -7,13 +7,18 @@ use std::{
 };
 
 use libfuzzer_sys::fuzz_target;
-use teatime_protocol::{EXTENDED_SGR, FrameReader, Incoming, KEYBOARD_MODES, Message};
+use teatime_protocol::{
+    ALTERNATE_SCREEN, EXTENDED_SGR, FrameReader, Incoming, KEYBOARD_MODES, Message,
+};
 
 fuzz_target!(|input: &[u8]| {
     for (direction, capabilities) in [
         (Incoming::Requests, 0),
         (Incoming::Responses, 0),
-        (Incoming::Responses, EXTENDED_SGR | KEYBOARD_MODES),
+        (
+            Incoming::Responses,
+            EXTENDED_SGR | KEYBOARD_MODES | ALTERNATE_SCREEN,
+        ),
     ] {
         let mut reader = FrameReader::new(input, direction);
         reader.set_capabilities(capabilities);
