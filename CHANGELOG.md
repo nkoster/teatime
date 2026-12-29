@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.13] - 2026-12-29
+
+### Fixed
+
+- **Fuzz smoke tests for alternate-screen snapshots.** Updated the
+  `terminal` and `frames` fuzz targets and seed corpora to validate
+  display projections through negotiated `ALTERNATE_SCREEN` protocol
+  frames so `Snapshot` prefixes and `Update` restrictions are checked
+  against the wire decoder.
+
 ## [0.1.12] - 2026-12-29
 
 ### Added
@@ -361,7 +371,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   multi-client attach with backpressure, and Linux release packaging (tarballs
   and `.deb`).
 
-[Unreleased]: https://github.com/nkoster/teatime/compare/v0.1.12...HEAD
+[Unreleased]: https://github.com/nkoster/teatime/compare/v0.1.13...HEAD
+[0.1.13]: https://github.com/nkoster/teatime/compare/v0.1.12...v0.1.13
 [0.1.12]: https://github.com/nkoster/teatime/compare/v0.1.11...v0.1.12
 [0.1.11]: https://github.com/nkoster/teatime/compare/v0.1.10...v0.1.11
 [0.1.10]: https://github.com/nkoster/teatime/compare/v0.1.9...v0.1.10
