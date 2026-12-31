@@ -10,8 +10,8 @@ When a tab shows at least two panes, reveal a small six-dot grip in the
 upper-right corner of the pane under the pointer. Include inactive panes.
 Use a 24 × 24 logical point hit area inset 6 points from the edges, with a
 subtle background and the tooltip “Drag to move pane”. Keep the grid size
-fixed. Leave the divider hit area clear and place the scrollback **Live**
-button to the left of the grip. Give **Live** priority if both cannot fit.
+fixed. Leave the divider hit area clear and place the scroll-to-bottom
+button to the left of the grip. Give the button priority if both cannot fit.
 
 1. Show an open hand (`Grab`) over the grip. A left press reserves the
    gesture. After 4 logical points of movement, show a closed hand
@@ -97,7 +97,7 @@ operation, protocol message or saved layout format is needed.
 | Layout | Two panes, nested splits, unequal ratios and same-name sessions on different hosts retain each session exactly once. Test all four edges, sibling moves, corners and invalid targets. |
 | Input | Simulate press, movement and release across frames. No selection, link opening, paste, stray Escape or mouse reports reach either terminal during a pane drag. Verify ordinary selection, resizing and file drops separately. |
 | Cancellation | A click, Escape, focus loss or invalid drop leaves the tree and focus intact. A tab change or shell exit during a drag cannot restore stale panes. |
-| Desktop | Check both hands, preview and **Live** at normal and fractional scaling on X11 and Wayland. Verify one pane and zoom hide the grip. Check keyboard movement and saved layout restoration. |
+| Desktop | Check both hands, preview and the scroll-to-bottom button at normal and fractional scaling on X11 and Wayland. Verify one pane and zoom hide the grip. Check keyboard movement and saved layout restoration. |
 | Sessions | With a foreground daemon in a private temporary directory, compare pane IDs, shell PIDs and attachment counts before and after a drop. Check for zero drag-induced resizes during preview and correct final `stty size` after release. |
 
 The [frame tests](../crates/teatime/src/gui/terminal/view/tests/drag.rs)

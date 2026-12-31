@@ -531,7 +531,7 @@ impl App {
 
         // Minimal corner trigger when auto-hide single-tab bar is active.
         if !chrome_visible {
-            // Leave the upper-right pane grip and Live button unobstructed.
+            // Leave the upper-right pane grip and scroll button unobstructed.
             let mut trigger_area = canvas_rect;
             if split_visible {
                 trigger_area.min.y += 32.;

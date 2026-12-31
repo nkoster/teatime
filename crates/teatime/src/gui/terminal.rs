@@ -223,6 +223,7 @@ pub struct Terminal {
     scroll_req: watch::Sender<Option<ScrollRequest>>,
     scroll_cache: watch::Receiver<Arc<ScrollbackCache>>,
     scroll: ScrollViewport,
+    scroll_hint_seen: bool,
     focus_pending: bool,
     selection: Option<Selection>,
     drag_scroll_fraction: f32,

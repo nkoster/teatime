@@ -22,6 +22,8 @@ use crate::{
 };
 
 const INACTIVE_PANE_TINT: Color32 = Color32::from_rgba_unmultiplied_const(128, 128, 128, 40);
+const SCROLL_ICON_WIDTH: f32 = 26.0;
+const SCROLL_LABEL_PADDING: f32 = 9.0;
 const TERMINAL_FOCUS_FILTER: EventFilter = EventFilter {
     tab: true,
     horizontal_arrows: true,
@@ -52,21 +54,41 @@ fn cursor_visible(ctx: &egui::Context, blinking: bool) -> bool {
     visible
 }
 
+fn paint_scroll_icon(painter: &egui::Painter, rect: Rect, chrome: theme::Chrome) {
+    let divider = rect.right() - SCROLL_ICON_WIDTH;
+    let y = rect.center().y;
+    painter.vline(
+        divider,
+        y - 6.0..=y + 6.0,
+        Stroke::new(1.0, chrome.edge_strong),
+    );
+
+    let x = divider + SCROLL_ICON_WIDTH * 0.5;
+    let stroke = Stroke::new(1.4, chrome.text);
+    let tip = pos2(x, y + 2.0);
+    painter.line_segment([pos2(x, y - 5.0), tip], stroke);
+    for dx in [-3.5, 3.5] {
+        painter.line_segment([tip, tip + vec2(dx, -3.5)], stroke);
+    }
+    painter.hline(x - 4.5..=x + 4.5, y + 5.0, stroke);
+}
+
 impl Terminal {
     pub(in crate::gui) fn confirming_paste(&self) -> bool {
         self.paste.is_some()
     }
 
-    fn live_label(&self, painter: &egui::Painter) -> std::sync::Arc<egui::Galley> {
-        painter.layout_no_wrap(
-            format!(
-                "↑ {}/{}  ·  Live",
-                self.scroll.offset(),
-                self.scroll.page.retained()
-            ),
+    fn scroll_button_layout(
+        &self,
+        painter: &egui::Painter,
+    ) -> (std::sync::Arc<egui::Galley>, egui::Vec2) {
+        let label = painter.layout_no_wrap(
+            format!("↑ {}/{}", self.scroll.offset(), self.scroll.page.retained()),
             FontId::proportional(11.5),
             Color32::PLACEHOLDER,
-        )
+        );
+        let size = label.size() + vec2(2.0 * SCROLL_LABEL_PADDING + SCROLL_ICON_WIDTH, 8.0);
+        (label, size)
     }
 
     pub(in crate::gui) fn grip_rect(&self, painter: &egui::Painter, region: Rect) -> Option<Rect> {
@@ -74,7 +96,7 @@ impl Terminal {
         let grip = Rect::from_min_size(inset.right_top() - vec2(24., 0.), vec2(24., 24.));
         if !inset.contains_rect(grip)
             || (self.scroll.offset() > 0
-                && grip.left() - 6. - self.live_label(painter).size().x - 18. < inset.left())
+                && grip.left() - 6. - self.scroll_button_layout(painter).1.x < inset.left())
         {
             return None;
         }
@@ -424,8 +446,7 @@ impl Terminal {
             {
                 pill_pos.x = grip.left() - 6.;
             }
-            let galley = self.live_label(&painter);
-            let pill_size = galley.size() + vec2(18.0, 8.0);
+            let (galley, pill_size) = self.scroll_button_layout(&painter);
             let pill_rect =
                 Rect::from_min_size(pos2(pill_pos.x - pill_size.x, pill_pos.y), pill_size);
             painter.rect_filled(pill_rect, RADIUS_MD, chrome.surface_raised);
@@ -437,23 +458,30 @@ impl Terminal {
             );
             painter.galley(
                 pos2(
-                    pill_rect.left() + 9.0,
+                    pill_rect.left() + SCROLL_LABEL_PADDING,
                     pill_rect.center().y - galley.size().y * 0.5,
                 ),
                 galley,
                 chrome.text,
             );
-            if !style.pane_drag
-                && ui
+            paint_scroll_icon(&painter, pill_rect, chrome);
+            if !style.pane_drag {
+                let button = ui
                     .interact(pill_rect, response.id.with("jump-live"), Sense::click())
-                    .on_hover_cursor(egui::CursorIcon::PointingHand)
-                    .clicked()
-            {
-                self.scroll.follow_live();
-                if style.active && style.accept_input {
-                    response.request_focus();
+                    .on_hover_cursor(egui::CursorIcon::PointingHand);
+                if !self.scroll_hint_seen || button.is_tooltip_open() {
+                    egui::Tooltip::for_enabled(&button).show(|ui| {
+                        ui.label("Scroll to bottom");
+                        self.scroll_hint_seen |= ui.is_visible();
+                    });
                 }
-                ui.ctx().request_repaint();
+                if button.clicked() {
+                    self.scroll.follow_live();
+                    if style.active && style.accept_input {
+                        response.request_focus();
+                    }
+                    ui.ctx().request_repaint();
+                }
             }
         }
 

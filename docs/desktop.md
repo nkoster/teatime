@@ -46,8 +46,8 @@ Dragging stays within the current tab and keeps local and SSH attachments
 open. In a split layout, each pane divides the space left over after fitting
 whole terminal rows between the top and bottom margins.
 
-Zooming a pane hides the grips. In scrollback, **Live** takes priority
-if both controls cannot fit. See [ADR 0035](adr/0035-desktop-pane-drag.md).
+Zooming a pane hides the grips. In scrollback, the scroll button takes
+priority if both controls cannot fit. See [ADR 0035](adr/0035-desktop-pane-drag.md).
 
 ## History and scrolling
 
@@ -67,6 +67,11 @@ dialog to the configured row count and the negotiated
 [history limits](architecture.md#operational-limits). Setting the count to
 zero disables the dialog. The daemon reads its retention setting at startup.
 Use the mouse wheel or **Shift+PageUp** to browse earlier retained rows.
+
+While scrolling back, the upper-right button shows how many rows you are
+above the bottom and how many rows are available. Click the counter or the
+down arrow to follow new output again. The button then disappears. The
+“Scroll to bottom” tooltip appears on hover only once per pane.
 
 With **Mouse reporting** enabled, scroll over a document in `less` or
 `glow -p` to navigate it without changing pane focus. Press **q** to return

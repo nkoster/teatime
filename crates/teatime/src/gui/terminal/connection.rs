@@ -265,6 +265,7 @@ impl Terminal {
             scroll_req,
             scroll_cache,
             scroll: ScrollViewport::default(),
+            scroll_hint_seen: false,
             focus_pending: true,
             selection: None,
             drag_scroll_fraction: 0.0,

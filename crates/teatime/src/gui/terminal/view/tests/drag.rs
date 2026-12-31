@@ -337,7 +337,55 @@ fn shift_selection_and_divider_keep_their_gestures_over_a_grip() {
 }
 
 #[test]
-fn grip_visibility_respects_zoom_blockers_and_live_space() {
+fn scroll_hint_shows_once_per_pane_and_both_parts_remain_clickable() {
+    let mut d = Desktop::new(false);
+    d.ctx
+        .global_style_mut(|style| style.interaction.tooltip_delay = 0.1);
+    let label = |frame: &egui::FullOutput, value: &str| {
+        frame.shapes.iter().find_map(|shape| match &shape.shape {
+            egui::Shape::Text(text) if text.galley.job.text == value => {
+                Some(Rect::from_min_size(text.pos, text.galley.size()))
+            }
+            _ => None,
+        })
+    };
+    let hint = |frame: &egui::FullOutput| label(frame, "Scroll to bottom").is_some();
+    for session in [d.source.clone(), d.active.clone()] {
+        for first in [true, false] {
+            let scroll = &mut d.terminals.get_mut(&session).unwrap().scroll;
+            scroll.page = Arc::new(crate::gui::terminal::ScrollbackCache {
+                live: 1000,
+                ..Default::default()
+            });
+            scroll.top = Some(958);
+            let counter = label(&d.frame(vec![]), "↑ 42/1000").unwrap();
+            let icon =
+                counter.right_center() + vec2(SCROLL_LABEL_PADDING + SCROLL_ICON_WIDTH * 0.5, 0.);
+            let pos = if first { counter.center() } else { icon };
+            // A brief pass before the hover delay should not consume the hint.
+            assert!(!hint(&d.frame(vec![Event::PointerMoved(pos)])));
+            d.frame(vec![Event::PointerMoved(CENTER)]);
+            // Let egui's post-click tooltip suppression expire between visits.
+            for _ in 0..8 {
+                d.frame(vec![]);
+            }
+            d.frame(vec![Event::PointerMoved(pos)]);
+            for frame in 0..16 {
+                let shown = hint(&d.frame(vec![]));
+                if !first || frame >= 12 {
+                    assert_eq!(shown, first);
+                }
+            }
+            d.frame(vec![button(pos, true)]);
+            d.frame(vec![button(pos, false)]);
+            assert_eq!(d.terminals[&session].scroll.offset(), 0);
+            assert!(label(&d.frame(vec![Event::PointerMoved(CENTER)]), "↑ 42/1000").is_none());
+        }
+    }
+}
+
+#[test]
+fn grip_visibility_respects_zoom_blockers_and_scroll_button_space() {
     let mut d = Desktop::new(false);
     let hover = || vec![Event::PointerMoved(GRIP)];
     let cursor = egui::CursorIcon::Grab;
