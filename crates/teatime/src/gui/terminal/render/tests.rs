@@ -958,7 +958,22 @@ fn color_emoji_centers_on_baseline_and_scales_down_only_on_overflow() {
 }
 
 #[test]
-fn split_rows_share_spare_pixels_and_keep_pointer_coordinates() {
+fn rows_stay_centered_at_the_protocol_limit() {
+    let height = f32::from(MAX_ROWS) * 8.;
+    let mut grid = CellGrid {
+        bounds: Rect::from_min_size(Pos2::ZERO, vec2(800., height + 40.)),
+        step: vec2(5., 8.),
+        scale: 1.,
+    };
+    let size = grid.size();
+    assert_eq!(size.rows().get(), MAX_ROWS);
+    grid.center_rows(size, 1.);
+    assert_eq!(grid.bounds.top(), 20.);
+    assert_eq!(grid.bounds.bottom(), height + 20.);
+}
+
+#[test]
+fn centered_rows_share_spare_pixels_and_keep_pointer_coordinates() {
     for pixels_per_point in [1., 1.25, 1.5, 2.] {
         for (scale, row_height) in [(pixels_per_point, 21.), (1., 20.8)] {
             let step = vec2(10., row_height);

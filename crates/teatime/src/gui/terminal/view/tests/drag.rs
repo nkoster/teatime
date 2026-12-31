@@ -413,6 +413,31 @@ fn grip_reserves_link_click_and_middle_paste_until_release() {
 }
 
 #[test]
+fn single_and_zoomed_panes_center_rows_for_painting_and_mouse_reports() {
+    for zoomed in [false, true] {
+        let mut d = Desktop::new(true);
+        d.zoomed = zoomed;
+        if !zoomed {
+            d.pane = Pane::Terminal(d.active.clone());
+        }
+        d.config.terminal.font_size = 16.;
+        d.config.terminal.line_height = 1.25;
+        d.config.terminal.cursor_blink = false;
+        d.config.appearance.padding = 4;
+        d.region.max.y = 407.;
+
+        // Nineteen 20-point rows leave 14 points above and 13 below.
+        let output = d.frame(vec![]);
+        assert_eq!(d.terminals[&d.active].size.borrow().rows().get(), 19);
+        assert!(output.shapes.iter().any(|s| matches!(&s.shape,
+            egui::Shape::Rect(r) if r.rect.top() == 14. && r.rect.bottom() == 34.
+        )));
+        d.frame(vec![button(pos2(6., 33.), true)]);
+        assert_eq!(d.inboxes[0].try_recv().unwrap().1, b"\x1b[<0;1;1M");
+    }
+}
+
+#[test]
 fn moved_pane_centers_rows_for_painting_and_mouse_reports() {
     let mut d = Desktop::new(true);
     d.config.terminal.font_size = 16.;

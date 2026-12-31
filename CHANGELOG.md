@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **Vertical alignment in single and zoomed panes.** Teatime now shares
+  leftover space above and below the terminal rows in all window modes,
+  just as it does in split panes.
+
 ## [0.1.13] - 2026-12-29
 
 ### Fixed

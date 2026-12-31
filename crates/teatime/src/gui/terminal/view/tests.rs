@@ -162,7 +162,8 @@ fn terminal_context_menu_works_with_mouse_reporting_enabled() {
     let mut show = |events| frame(events, &config, Modifiers::NONE);
     let button = |pos, button, pressed| button_event(pos, button, pressed, Modifiers::NONE);
     show(vec![]);
-    let link = pos2(padding + 15.0, padding + 4.0);
+    let cell_height = config.terminal.font_size * config.terminal.line_height;
+    let link = pos2(padding + 15.0, padding + 0.75 * cell_height);
     show(vec![
         Event::PointerMoved(link),
         button(link, PointerButton::Secondary, true),

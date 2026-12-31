@@ -100,12 +100,12 @@ impl CellGrid {
         .unwrap_or(Size::DEFAULT)
     }
 
-    /// Share the unused fraction of a row between both edges of a split
-    /// pane. Measure the PTY first, so pixel rounding cannot cost a row.
+    /// Share unused height between the top and bottom margins, even at MAX_ROWS.
+    /// Measure the PTY first, so pixel rounding cannot cost a row.
     pub(super) fn center_rows(&mut self, size: Size, pixels_per_point: f32) {
         let height = f32::from(size.rows().get()) * self.step.y;
         let spare = self.bounds.height() - height;
-        if spare > 0.0 && spare < self.step.y {
+        if spare > 0.0 {
             let pixels_per_unit = pixels_per_point / self.scale;
             self.bounds.min.y += (0.5 * spare * pixels_per_unit).round() / pixels_per_unit;
             self.bounds.max.y = self.bounds.min.y + height;

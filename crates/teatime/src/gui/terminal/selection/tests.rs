@@ -116,7 +116,8 @@ fn double_click_copies_a_wrapped_word_without_newlines() {
     let mut config = Config::default();
     config.terminal.copy_on_select = true;
     let padding = f32::from(config.appearance.padding);
-    let pos = pos2(padding + 2.0, padding + 2.0);
+    let cell_height = config.terminal.font_size * config.terminal.line_height;
+    let pos = pos2(padding + 2.0, padding + 0.75 * cell_height);
     let button = |pressed| Event::PointerButton {
         pos,
         button: PointerButton::Primary,
@@ -420,7 +421,8 @@ fn middle_click_pastes_scrollback_selection_without_highlighting_live_text() {
     let cell_width = ctx
         .fonts_mut(|fonts| fonts.glyph_width(&FontId::monospace(config.terminal.font_size), 'M'));
     let padding = f32::from(config.appearance.padding);
-    let start = pos2(padding + cell_width * 0.5, padding + 2.0);
+    let cell_height = config.terminal.font_size * config.terminal.line_height;
+    let start = pos2(padding + cell_width * 0.5, padding + 0.75 * cell_height);
     let end = start + vec2(cell_width * (path.len() - 1) as f32, 0.0);
     let button = |pos, button, pressed| Event::PointerButton {
         pos,

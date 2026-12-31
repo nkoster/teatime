@@ -156,9 +156,7 @@ impl Terminal {
             style.batch.as_ref(),
         );
         let desired = layout.size();
-        if style.is_split {
-            layout.center_rows(desired, painter.pixels_per_point());
-        }
+        layout.center_rows(desired, painter.pixels_per_point());
         let grid = layout.bounds / layout.scale;
         let cell = layout.step / layout.scale;
         self.size.send_if_modified(|previous| {
