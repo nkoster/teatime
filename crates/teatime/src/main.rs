@@ -11,6 +11,7 @@ mod skill;
 mod storage;
 mod transport;
 mod tty;
+mod viewer;
 
 use std::{
     env,
@@ -24,7 +25,8 @@ use serde_json::json;
 use teatime_protocol::{
     AGENT_IO, ANSI_DISPLAY, ATTACH_CAPABILITIES, EXTENDED_SGR, ErrorCode, HISTORY, HISTORY_STREAM,
     LayoutNode, MAX_HISTORY, MAX_INPUT, MULTI_ATTACH, MULTIPLEX, Message, Name, PaneTarget,
-    SCROLLBACK, SEARCH_CASE_SENSITIVE, SEARCH_REGEX, SessionLayout, SplitAxis, VERSION, invalid,
+    READ_ONLY, SCROLLBACK, SCROLLBACK_PAGE, SEARCH_CASE_SENSITIVE, SEARCH_REGEX, SessionLayout,
+    SplitAxis, VERSION, invalid,
 };
 use teatime_unix::default_socket;
 use tokio::{
@@ -166,6 +168,7 @@ fn load_paths_and_config(
             Some(ServerSpec::Socket(_)),
             Command::Server(ServerCommand::Run {
                 scrollback: Some(_),
+                ..
             }),
         ) => false,
         (Some(ServerSpec::Socket(_)), Command::Proxy | Command::Server(_)) => true,
@@ -250,10 +253,10 @@ async fn run_server_command(
     let target = Target::resolve(options.server.as_ref(), config)?;
     match command {
         ServerCommand::Tailscale(_) => Err(invalid("unexpected local server subcommand")),
-        ServerCommand::Run { scrollback } => {
+        ServerCommand::Run { scrollback, grants } => {
             let path = require_local_target(&target, "server run")?;
             let scrollback_lines = scrollback.unwrap_or(config.terminal.scrollback_lines);
-            teatimed::serve_with_config(path, teatimed::ServerConfig { scrollback_lines })
+            teatimed::serve_with_grants(path, teatimed::ServerConfig { scrollback_lines }, *grants)
                 .await
                 .map(|()| 0)
         }
@@ -516,14 +519,19 @@ async fn run_session_command(
             history,
         } => {
             let target = Target::resolve(options.server.as_ref(), config)?;
-            let mut client = Client::connect_auto(
-                &target,
-                ANSI_DISPLAY | AGENT_IO,
-                options.timeout,
-                state_dir,
-                auto_start,
-            )
-            .await?;
+            let mut client = if let Some(uid) = options.owner_uid {
+                let path = require_local_target(&target, "agent capture")?;
+                Client::connect_agent(path, uid, options.timeout).await?
+            } else {
+                Client::connect_auto(
+                    &target,
+                    ANSI_DISPLAY | AGENT_IO,
+                    options.timeout,
+                    state_dir,
+                    auto_start,
+                )
+                .await?
+            };
             client
                 .send(Message::Capture {
                     target: pane,
@@ -714,6 +722,10 @@ async fn run_session_command(
                 Some(SessionTarget::Scoped { server, name }) => (Some(server), Some(name)),
             };
             let target = resolve_scoped_target(options, config, scoped.as_deref())?;
+            if options.read_only {
+                let name = name.ok_or_else(|| invalid("specify a session to view"))?;
+                return view(options, &target, AttachTarget::Session(name)).await;
+            }
             let name = match name {
                 Some(name) => name,
                 None => {
@@ -754,6 +766,7 @@ async fn run_session_command(
                 AttachTarget::Session(name),
                 ATTACH_CAPABILITIES,
                 optional,
+                None,
             )
             .await
         }
@@ -825,6 +838,7 @@ async fn run_session_command(
                 AttachTarget::Session(name),
                 ATTACH_CAPABILITIES,
                 optional,
+                None,
             )
             .await
         }
@@ -1021,6 +1035,9 @@ async fn run_session_command(
                     }
                 }
                 PaneCommand::Attach { pane_id } => {
+                    if options.read_only {
+                        return view(options, &target, AttachTarget::Pane(pane_id)).await;
+                    }
                     let optional = tty_capabilities(options.exclusive);
                     let client = Client::connect_auto_negotiated(
                         &target,
@@ -1037,6 +1054,7 @@ async fn run_session_command(
                         AttachTarget::Pane(pane_id),
                         ATTACH_CAPABILITIES | MULTIPLEX,
                         optional,
+                        None,
                     )
                     .await
                 }
@@ -1450,12 +1468,44 @@ fn tty_capabilities(exclusive: bool) -> u32 {
     EXTENDED_SGR | if exclusive { 0 } else { MULTI_ATTACH }
 }
 
+async fn view(
+    options: &GlobalOptions,
+    target: &Target,
+    attachment: AttachTarget,
+) -> io::Result<u8> {
+    let required = ATTACH_CAPABILITIES | READ_ONLY | SCROLLBACK_PAGE;
+    let optional = EXTENDED_SGR;
+    let client = match options.owner_uid {
+        Some(uid) => {
+            Client::connect_pinned(
+                require_local_target(target, "view")?,
+                uid,
+                required,
+                optional,
+                options.timeout,
+            )
+            .await?
+        }
+        None => Client::connect_negotiated(target, required, optional, options.timeout).await?,
+    };
+    attach(
+        client,
+        target,
+        attachment,
+        required,
+        optional,
+        options.owner_uid,
+    )
+    .await
+}
+
 async fn attach(
     mut client: Client,
     target: &Target,
     attachment: AttachTarget,
     required: u32,
     optional: u32,
+    owner_uid: Option<u32>,
 ) -> io::Result<u8> {
     let mut tty = Tty::open()?;
     let mut resize = signal(SignalKind::window_change())?;
@@ -1470,15 +1520,21 @@ async fn attach(
         timeout(io_timeout, tty.enter()).await??;
         loop {
             let last_size = initial.size;
-            let result = present(&mut client, &tty, initial, &mut resize).await;
+            let viewing = required & READ_ONLY != 0;
+            let result = if viewing {
+                viewer::present(&mut client, &tty, initial, &mut resize).await
+            } else {
+                present(&mut client, &tty, initial, &mut resize).await
+            };
             if !result.as_ref().is_err_and(Reconnect::transport_lost)
-                || target.local_path().is_some()
+                || (!viewing && target.local_path().is_some())
             {
                 return result;
             }
             // Retire the broken channel before retrying. Unacknowledged input is discarded.
             drop(client);
             let mut reconnect = Reconnect::new(identity);
+            reconnect.owner_uid = owner_uid;
             let banner = format!(
                 "\x1b7\x1b[{};1H\x1b[0m\x1b[2KReconnecting to Teatime... (Ctrl-] to detach)\x1b8",
                 last_size.rows()

@@ -37,13 +37,19 @@ impl Transport for Path {
                 io::Error::new(error.kind(), format!("{}: {error}", self.display()))
             })?;
         verify_peer(&stream)?;
+        Ok(Channel::local(stream))
+    }
+}
+
+impl Channel {
+    pub fn local(stream: UnixStream) -> Self {
         let (reader, writer) = stream.into_split();
-        Ok(Channel {
+        Self {
             reader: Box::new(reader),
             writer: Box::new(writer),
             child: None,
             stderr: None,
-        })
+        }
     }
 }
 

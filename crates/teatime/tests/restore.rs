@@ -459,3 +459,154 @@ exec "$RECONNECT_TEATIME" --socket "$RECONNECT_FIXTURE/server.sock" proxy
 
     drop(daemon);
 }
+
+#[tokio::test]
+async fn viewer_scrolls_resizes_locally_and_reconnects_without_sending_input() {
+    use teatime_protocol::{PaneTarget, READ_ONLY, SCROLLBACK_PAGE, ScrollbackPage};
+    let mut client = Client::start_with(|command, directory| {
+        command
+            .arg("--socket")
+            .arg(directory.join("control.sock"))
+            .args(["attach", "--read-only", "fixture"]);
+    });
+    let identity = PaneIdentity {
+        daemon: [7; 16],
+        session: 8,
+        pane_id: 9,
+    };
+    let caps = ATTACH_CAPABILITIES | READ_ONLY | SCROLLBACK_PAGE;
+    for restart in [false, true] {
+        let (stream, _) = timeout(WAIT, client.host.accept()).await.unwrap().unwrap();
+        let (read, mut write) = stream.into_split();
+        let mut reader = FrameReader::new(read, Incoming::Requests);
+        assert!(
+            matches!(timeout(WAIT, reader.read()).await.unwrap().unwrap(),
+            Some(Message::Hello { capabilities, .. }) if capabilities & caps == caps)
+        );
+        write_frame(
+            &mut write,
+            &Message::Welcome {
+                version: VERSION,
+                capabilities: caps,
+            },
+        )
+        .await
+        .unwrap();
+        let request = timeout(WAIT, reader.read())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            request,
+            if restart {
+                Message::ResumeView(identity)
+            } else {
+                Message::View(PaneTarget::Session("fixture".parse().unwrap()))
+            }
+        );
+        write_frame(&mut write, &Message::AttachedIdentity(identity))
+            .await
+            .unwrap();
+        write_frame(
+            &mut write,
+            &Message::Snapshot {
+                seq: 0,
+                size: Size::new(35, 110).unwrap(),
+                ansi: "live-output".into(),
+            },
+        )
+        .await
+        .unwrap();
+        client.read_through(b"live-output").await;
+        if restart {
+            client.master.write_all(b"ignored\x1d").await.unwrap();
+            assert_eq!(
+                timeout(WAIT, reader.read()).await.unwrap().unwrap(),
+                Some(Message::Detach)
+            );
+            write_frame(&mut write, &Message::Ok).await.unwrap();
+            break;
+        }
+        let size = libc::winsize {
+            ws_row: 12,
+            ws_col: 45,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        };
+        // SAFETY: the live slave is owned by this test and size is valid for TIOCSWINSZ.
+        unsafe {
+            cvt(libc::ioctl(
+                client.slave.as_raw_fd(),
+                libc::TIOCSWINSZ,
+                &size,
+            ))
+            .unwrap();
+        }
+        client.read_through(b"live-output").await;
+        client.master.write_all(b"test\r\x1b[5~").await.unwrap();
+        assert!(matches!(
+            timeout(WAIT, reader.read()).await.unwrap().unwrap(),
+            Some(Message::ScrollbackPageQuery {
+                target: PaneTarget::Pane(9),
+                limit: 12,
+                ..
+            })
+        ));
+        write_frame(
+            &mut write,
+            &Message::ScrollbackPage(ScrollbackPage {
+                first: 0,
+                start: 0,
+                live: 1,
+                rows: vec!["before-view".into()],
+                wrap_cols: None,
+            }),
+        )
+        .await
+        .unwrap();
+        client.read_through(b"before-view").await;
+        write_frame(
+            &mut write,
+            &Message::Update {
+                seq: 1,
+                ansi: "\rnext-output".into(),
+            },
+        )
+        .await
+        .unwrap();
+        client.master.write_all(b"\x1b[F").await.unwrap();
+        client.read_through(b"next-output").await;
+    }
+    assert!(client.exit().await.success());
+    client.assert_restored();
+}
+
+#[tokio::test]
+async fn read_only_never_falls_back_to_writable_attach() {
+    let mut client = Client::start_with(|command, directory| {
+        command
+            .arg("--socket")
+            .arg(directory.join("control.sock"))
+            .args(["pane", "attach", "7", "--read-only"]);
+    });
+    let (stream, _) = timeout(WAIT, client.host.accept()).await.unwrap().unwrap();
+    let (read, mut write) = stream.into_split();
+    let mut reader = FrameReader::new(read, Incoming::Requests);
+    assert!(
+        matches!(timeout(WAIT, reader.read()).await.unwrap().unwrap(),
+        Some(Message::Hello { capabilities, .. }) if capabilities & teatime_protocol::READ_ONLY != 0)
+    );
+    write_frame(
+        &mut write,
+        &Message::Welcome {
+            version: VERSION,
+            capabilities: ATTACH_CAPABILITIES | teatime_protocol::SCROLLBACK_PAGE,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(timeout(WAIT, reader.read()).await.unwrap().unwrap(), None);
+    assert!(!client.exit().await.success());
+    client.assert_restored();
+}

@@ -9,8 +9,8 @@ use std::{
 
 use teatime_protocol::{
     ANSI_DISPLAY, ErrorCode, FrameReader, HISTORY_STREAM, Incoming, MAX_HISTORY_ROW_BYTES,
-    MAX_SCROLLBACK_LINES, MULTI_ATTACH, Message, Name, PaneIdentity, PaneTarget, RESUME_PANE,
-    SCROLLBACK, SERVER_CONTROL, ServerStatus, Size, VERSION, invalid, write_frame,
+    MAX_SCROLLBACK_LINES, MULTI_ATTACH, Message, Name, PaneIdentity, PaneTarget, READ_ONLY,
+    RESUME_PANE, SCROLLBACK, SERVER_CONTROL, ServerStatus, Size, VERSION, invalid, write_frame,
 };
 use teatime_unix::{default_socket, verify_peer};
 use tokio::{
@@ -158,13 +158,7 @@ impl Client {
         optional: u32,
         io_timeout: Duration,
     ) -> io::Result<Self> {
-        let advertised = required | optional;
-        let Channel {
-            reader,
-            writer,
-            child,
-            stderr,
-        } = match target {
+        let channel = match target {
             Target::Local(path) => path.as_path().open(io_timeout).await?,
             Target::Ssh(_) | Target::Tailscale(_) => {
                 target
@@ -174,6 +168,54 @@ impl Client {
                     .await?
             }
         };
+        Self::handshake(channel, required, optional, io_timeout).await
+    }
+
+    pub async fn connect_agent(
+        path: &Path,
+        owner_uid: u32,
+        io_timeout: Duration,
+    ) -> io::Result<Self> {
+        Self::connect_pinned(
+            path,
+            owner_uid,
+            ANSI_DISPLAY | teatime_protocol::AGENT_IO,
+            0,
+            io_timeout,
+        )
+        .await
+    }
+
+    pub async fn connect_pinned(
+        path: &Path,
+        owner_uid: u32,
+        required: u32,
+        optional: u32,
+        io_timeout: Duration,
+    ) -> io::Result<Self> {
+        let stream = timeout(io_timeout, UnixStream::connect(path)).await??;
+        if stream.peer_cred()?.uid() != owner_uid {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "unexpected socket owner UID",
+            ));
+        }
+        Self::handshake(Channel::local(stream), required, optional, io_timeout).await
+    }
+
+    async fn handshake(
+        channel: Channel,
+        required: u32,
+        optional: u32,
+        io_timeout: Duration,
+    ) -> io::Result<Self> {
+        let advertised = required | optional;
+        let Channel {
+            reader,
+            writer,
+            child,
+            stderr,
+        } = channel;
         let mut client = Self {
             reader: FrameReader::new(reader, Incoming::Responses),
             writer,
@@ -205,6 +247,10 @@ impl Client {
                 } if required & RESUME_PANE != 0 && capabilities & RESUME_PANE == 0 => {
                     Err(incompatible_daemon())
                 }
+                _ if required & READ_ONLY != 0 => Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "daemon does not support read-only viewing",
+                )),
                 _ => Err(invalid(
                     "daemon did not negotiate the requested protocol capabilities",
                 )),
@@ -334,7 +380,11 @@ impl Client {
         if !self.supports(RESUME_PANE) {
             return Err(incompatible_daemon());
         }
+        let view = self.supports(READ_ONLY);
         let request = match target {
+            AttachTarget::Session(name) if view => Message::View(PaneTarget::Session(name.clone())),
+            AttachTarget::Pane(id) if view => Message::View(PaneTarget::Pane(*id)),
+            AttachTarget::Resume(identity) if view => Message::ResumeView(*identity),
             AttachTarget::Session(name) => Message::Attach {
                 name: name.clone(),
                 size: requested,
@@ -363,7 +413,8 @@ impl Client {
         }
         match self.receive().await? {
             Message::Snapshot { seq: 0, size, ansi }
-                if size == requested
+                if view
+                    || size == requested
                     || (self.supports(MULTI_ATTACH)
                         && size.rows() <= requested.rows()
                         && size.cols() <= requested.cols()) =>
@@ -500,6 +551,7 @@ fn unverified_pane() -> io::Error {
 }
 
 pub struct Reconnect {
+    pub owner_uid: Option<u32>,
     identity: PaneIdentity,
     deadline: Instant,
     delay: Duration,
@@ -511,6 +563,7 @@ impl Reconnect {
     pub fn new(identity: PaneIdentity) -> Self {
         Self {
             identity,
+            owner_uid: None,
             deadline: Instant::now() + Duration::from_secs(60),
             delay: Duration::from_millis(250),
             jitter: RandomState::new(),
@@ -550,8 +603,14 @@ impl Reconnect {
                 sleep(self.delay + Duration::from_millis(jitter)).await;
                 self.delay = (self.delay * 2).min(Duration::from_secs(3));
                 let attempt = async {
-                    let mut client =
-                        Client::connect_negotiated(target, required, optional, io_timeout).await?;
+                    let mut client = if let Some(uid) = self.owner_uid {
+                        let path = target
+                            .local_path()
+                            .ok_or_else(|| invalid("expected local viewer socket"))?;
+                        Client::connect_pinned(path, uid, required, optional, io_timeout).await?
+                    } else {
+                        Client::connect_negotiated(target, required, optional, io_timeout).await?
+                    };
                     let snapshot = client
                         .attach(&AttachTarget::Resume(self.identity), size()?)
                         .await?;

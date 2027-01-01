@@ -43,6 +43,7 @@ Global options:
   --socket PATH             Local Unix socket path (alias for -S PATH)
   --autostart[=BOOL]        Start a missing local server automatically
   --no-autostart            Do not start a missing local server automatically
+  --read-only               View a session or pane without input or PTY resize
   --exclusive               Request exclusive single-client attachment on attach
   --timeout DURATION        Connection/request timeout (e.g. 5s, 500ms; default: 8s)
   --color WHEN              Colorize output: auto, always, never (default: auto)
@@ -68,10 +69,12 @@ Subcommands:
 Run `teatime server <SUBCOMMAND> --help` for subcommand details.";
 
 const SERVER_RUN_USAGE: &str =
-    "Usage: teatime server run [--socket PATH | -S PATH] [--scrollback LINES] [-v] [--color WHEN]
+    "Usage: teatime server run [--socket PATH | -S PATH] [--scrollback LINES] [--agent-capture SPEC] [--viewer SPEC] [-v] [--color WHEN]
 
 Run the headless Teatime session daemon in the foreground.
-  --scrollback LINES        Retained scrollback lines per pane (0–50000, default from config)";
+  --scrollback LINES        Retained scrollback lines per pane (0–50000, default from config)
+  --agent-capture SPEC      Allow capture only for UID:SESSION[,SESSION...]:/absolute/socket
+  --viewer SPEC             Allow live viewing for UID:SESSION[,SESSION...]:/absolute/socket";
 
 const SERVER_START_USAGE: &str =
     "Usage: teatime server start [--socket PATH | -S PATH] [--scrollback LINES] [--timeout DURATION] [--json]
@@ -138,9 +141,11 @@ const LIST_USAGE: &str =
 
 List active sessions and shell PIDs on the targeted server.";
 
-const ATTACH_USAGE: &str = "Usage: teatime attach [NAME | HOST/NAME] [-S TARGET] [--autostart | --no-autostart] [--timeout DURATION]
+const ATTACH_USAGE: &str = "Usage: teatime attach [--read-only] [NAME | HOST/NAME] [-S TARGET] [--autostart | --no-autostart] [--timeout DURATION]
 
 Attach the current controlling terminal to a session.
+  --read-only               Watch live output. Page Up/Down scroll, End returns to live.
+  --owner-uid UID           Verify a separate owner with --read-only and --socket PATH.
 Press Ctrl-] while attached to detach without terminating the shell.";
 
 const CONNECT_USAGE: &str = "Usage: teatime connect HOST [SESSION] [--timeout DURATION]
@@ -167,6 +172,7 @@ const CAPTURE_USAGE: &str =
     "Usage: teatime capture <SESSION | --pane ID> [OPTIONS] [-S TARGET] [--json]
 
 Capture plain terminal rows, including text retained outside the viewport after a resize.
+  --owner-uid UID           Verify a separate owner on an explicit --socket PATH (no autostart)
   --history                 Include retained scrollback before the live screen
   -n, --lines N             Maximum rows to retrieve (1–512, default: 100)
   --offset N                Skip this many rows from the bottom (default: 0)";
@@ -216,7 +222,7 @@ Subcommands:
   close SESSION PANE              Terminate and reap a specific pane
   select SESSION WIN PANE         Select the active window and pane in SESSION
   resize SESSION PANE PERMILLE    Resize split proportion (150..=850 permille)
-  attach PANE                     Attach the current terminal directly to PANE
+  attach PANE [--read-only]       Attach the current terminal directly to PANE
   send-key PANE KEY               Queue one named key for PANE (e.g. Enter or Ctrl-C)
   send-text PANE -- TEXT           Queue one literal UTF-8 line without Enter";
 
@@ -283,6 +289,8 @@ pub struct GlobalOptions {
     pub client_label: Option<String>,
     pub autostart: Option<bool>,
     pub exclusive: bool,
+    pub read_only: bool,
+    pub owner_uid: Option<u32>,
     pub timeout: Duration,
     pub color: ColorMode,
     pub verbose: u8,
@@ -297,6 +305,8 @@ impl Default for GlobalOptions {
             client_label: None,
             autostart: None,
             exclusive: false,
+            read_only: false,
+            owner_uid: None,
             timeout: IO_TIMEOUT,
             color: ColorMode::Auto,
             verbose: 0,
@@ -381,13 +391,25 @@ pub enum RemoteCommand {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ServerCommand {
     Tailscale(TailscaleCommand),
-    Run { scrollback: Option<u32> },
-    Start { scrollback: Option<u32> },
+    Run {
+        scrollback: Option<u32>,
+        grants: Box<teatimed::Grants>,
+    },
+    Start {
+        scrollback: Option<u32>,
+    },
     Stop,
     Status,
-    Logs { lines: usize, follow: bool },
-    Install { enable: bool },
-    Uninstall { disable: bool },
+    Logs {
+        lines: usize,
+        follow: bool,
+    },
+    Install {
+        enable: bool,
+    },
+    Uninstall {
+        disable: bool,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -490,6 +512,17 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> io::Result<ParseOutcom
             "-h" | "--help" => help = true,
             "--json" => options.json = true,
             "--exclusive" => options.exclusive = true,
+            "--read-only" => options.read_only = true,
+            "--owner-uid" if options.owner_uid.is_none() => {
+                let value = iter
+                    .next()
+                    .ok_or_else(|| invalid("--owner-uid requires a UID"))?;
+                let uid = parse_u32_id(as_str(&value)?, "owner UID")?;
+                if matches!(uid, 65534 | u32::MAX) || uid == teatime_unix::effective_uid() {
+                    return Err(invalid("expected a separate daemon owner UID"));
+                }
+                options.owner_uid = Some(uid);
+            }
             "--autostart" => options.autostart = Some(true),
             "--no-autostart" => options.autostart = Some(false),
             flag if flag.starts_with("--autostart=") => {
@@ -609,6 +642,11 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> io::Result<ParseOutcom
 
     let Some(cmd) = first else {
         if positionals.is_empty() {
+            if options.read_only || options.owner_uid.is_some() {
+                return Err(invalid(
+                    "expected a read-only attachment or capture command",
+                ));
+            }
             if options.json {
                 return Err(invalid("--json requires a non-interactive command"));
             }
@@ -731,6 +769,27 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> io::Result<ParseOutcom
         _ => return Err(invalid("expected a command")),
     };
 
+    if options.read_only
+        && (options.exclusive
+            || options.autostart == Some(true)
+            || !matches!(
+                command,
+                Command::Attach(Some(_)) | Command::Pane(PaneCommand::Attach { .. })
+            ))
+    {
+        return Err(invalid(
+            "--read-only requires attach NAME or pane attach ID without --exclusive or --autostart",
+        ));
+    }
+    if options.owner_uid.is_some()
+        && ((!options.read_only && !matches!(command, Command::Capture { .. }))
+            || !matches!(&options.server, Some(ServerSpec::Socket(path)) if path.is_absolute())
+            || options.autostart == Some(true))
+    {
+        return Err(invalid(
+            "--owner-uid requires capture or a read-only attachment with an absolute --socket path and forbids autostart",
+        ));
+    }
     if options.json
         && (matches!(
             command,
@@ -959,12 +1018,17 @@ fn parse_max_matches(text: &str) -> io::Result<u16> {
     Ok(count)
 }
 
-fn parse_scrollback_opt(args: &[OsString], sub: &str) -> io::Result<Option<u32>> {
+fn parse_server_launch(args: &[OsString], sub: &str) -> io::Result<ServerCommand> {
+    let mut grants = Box::<teatimed::Grants>::default();
     let mut scrollback = None;
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
         let text = as_str(arg)?;
         match text {
+            "--agent-capture" | "--viewer" if sub == "run" => {
+                let spec = iter.next().ok_or_else(|| invalid("missing grant"))?;
+                grants.add(text, as_str(spec)?)?;
+            }
             "--scrollback" => {
                 let value = iter
                     .next()
@@ -977,7 +1041,11 @@ fn parse_scrollback_opt(args: &[OsString], sub: &str) -> io::Result<Option<u32>>
             _ => return Err(invalid(format!("unknown option for `server {sub}`"))),
         }
     }
-    Ok(scrollback)
+    Ok(if sub == "run" {
+        ServerCommand::Run { scrollback, grants }
+    } else {
+        ServerCommand::Start { scrollback }
+    })
 }
 
 fn parse_scrollback_lines(text: &str) -> io::Result<u32> {
@@ -1198,16 +1266,14 @@ fn parse_remote(args: &[OsString]) -> io::Result<RemoteCommand> {
 
 fn parse_server(args: &[OsString]) -> io::Result<ServerCommand> {
     let Some(first) = args.first() else {
-        return Ok(ServerCommand::Run { scrollback: None });
+        return Ok(ServerCommand::Run {
+            scrollback: None,
+            grants: Default::default(),
+        });
     };
     let rest = &args[1..];
     match first.to_str() {
-        Some("run") => Ok(ServerCommand::Run {
-            scrollback: parse_scrollback_opt(rest, "run")?,
-        }),
-        Some("start") => Ok(ServerCommand::Start {
-            scrollback: parse_scrollback_opt(rest, "start")?,
-        }),
+        Some(sub @ ("run" | "start")) => parse_server_launch(rest, sub),
         Some("stop") => {
             expect_empty(rest)?;
             Ok(ServerCommand::Stop)
@@ -1396,6 +1462,98 @@ mod tests {
     }
 
     #[test]
+    fn read_only_requires_an_explicit_attachment_and_no_owner_operations() {
+        for args in [
+            &["attach", "--read-only", "dev"][..],
+            &["--read-only", "pane", "attach", "7"],
+            &["attach", "host/dev", "--read-only"],
+        ] {
+            assert!(matches!(
+                parse_strs(args).unwrap(),
+                ParseOutcome::Run(
+                    GlobalOptions {
+                        read_only: true,
+                        ..
+                    },
+                    _
+                )
+            ));
+        }
+        for args in [
+            &["--read-only"][..],
+            &["attach", "--read-only"],
+            &["attach", "dev", "--read-only", "--exclusive"],
+            &["attach", "dev", "--read-only", "--autostart"],
+            &["connect", "host", "--read-only"],
+            &["pane", "send-key", "7", "enter", "--read-only"],
+            &["--socket", "/sock", "attach", "dev", "--owner-uid", "10001"],
+        ] {
+            assert!(parse_strs(args).is_err(), "{args:?}");
+        }
+    }
+
+    #[test]
+    fn capture_grants_and_foreign_owner_checks_require_explicit_local_options() {
+        let uid = if teatime_unix::effective_uid() == 10002 {
+            "10003"
+        } else {
+            "10002"
+        };
+        let spec = format!("{uid}:work,build:/run/agent.sock");
+        assert!(matches!(
+            parse_strs(&["server", "run", "--agent-capture", &spec]).unwrap(),
+            ParseOutcome::Run(
+                _,
+                Command::Server(ServerCommand::Run { grants, .. })
+            ) if grants.agent.is_some()
+        ));
+        assert!(matches!(
+            parse_strs(&[
+                "--socket",
+                "/run/agent.sock",
+                "capture",
+                "work",
+                "--owner-uid",
+                uid
+            ])
+            .unwrap(),
+            ParseOutcome::Run(
+                GlobalOptions {
+                    owner_uid: Some(_),
+                    ..
+                },
+                Command::Capture { .. }
+            )
+        ));
+        for args in [
+            &["server", "start", "--agent-capture", &spec][..],
+            &[
+                "server",
+                "run",
+                "--agent-capture",
+                &spec,
+                "--agent-capture",
+                &spec,
+            ],
+            &["capture", "work", "--owner-uid", uid],
+            &["-S", "ssh://example", "capture", "work", "--owner-uid", uid],
+            &[
+                "--socket",
+                "/sock",
+                "capture",
+                "work",
+                "--owner-uid",
+                uid,
+                "--autostart",
+            ],
+            &["--socket", "/sock", "capture", "work", "--owner-uid", "0"],
+            &["--socket", "/sock", "history", "work", "--owner-uid", uid],
+        ] {
+            assert!(parse_strs(args).is_err(), "{args:?}");
+        }
+    }
+
+    #[test]
     fn parses_global_flags_before_and_after_subcommands() {
         let ParseOutcome::Run(opts, cmd) =
             parse_strs(&["-vv", "-S", "prod", "list", "--json", "--timeout", "1500ms"]).unwrap()
@@ -1463,7 +1621,10 @@ mod tests {
             parse_strs(&["server"]).unwrap(),
             ParseOutcome::Run(
                 GlobalOptions::default(),
-                Command::Server(ServerCommand::Run { scrollback: None })
+                Command::Server(ServerCommand::Run {
+                    scrollback: None,
+                    grants: Default::default()
+                })
             )
         );
         assert_eq!(
@@ -1471,7 +1632,8 @@ mod tests {
             ParseOutcome::Run(
                 GlobalOptions::default(),
                 Command::Server(ServerCommand::Run {
-                    scrollback: Some(20_000)
+                    scrollback: Some(20_000),
+                    grants: Default::default()
                 })
             )
         );

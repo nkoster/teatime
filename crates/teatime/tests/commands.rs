@@ -98,6 +98,62 @@ impl Drop for Server {
     }
 }
 
+#[tokio::test]
+async fn agent_socket_requires_a_safe_directory_and_never_admits_the_owner() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    use tokio::io::AsyncReadExt;
+
+    let fixture = Fixture::new();
+    let dir = fixture.0.join("agents");
+    fs::create_dir(&dir).unwrap();
+    let path = dir.join("capture.sock");
+    let uid = if teatime_unix::effective_uid() == 10002 {
+        10003
+    } else {
+        10002
+    };
+    let spec = format!("{uid}:share:{}", path.display());
+    let args = ["server", "run", "--agent-capture", &spec];
+    for mode in [0o700, 0o770, 0o711] {
+        fs::set_permissions(&dir, fs::Permissions::from_mode(mode)).unwrap();
+        let mut server = Server(
+            fixture
+                .command(&args)
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        );
+        timeout(WAIT, async {
+            while server.0.try_wait().unwrap().is_none() {
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(!server.0.try_wait().unwrap().unwrap().success());
+        assert!(!path.exists());
+        assert!(!fixture.0.join("teatime/control.sock").exists());
+    }
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o710)).unwrap();
+    let mut server = Server(fixture.command(&args).spawn().unwrap());
+    timeout(WAIT, async {
+        while !path.exists() {
+            assert!(server.0.try_wait().unwrap().is_none());
+            sleep(Duration::from_millis(10)).await;
+        }
+        let mut stream = UnixStream::connect(&path).await.unwrap();
+        assert_eq!(stream.read(&mut [0]).await.unwrap(), 0);
+        assert_eq!(fs::metadata(&path).unwrap().mode() & 0o777, 0o620);
+        assert!(fixture.call(&["server", "stop"]).status.success());
+        while server.0.try_wait().unwrap().is_none() {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(!path.exists());
+}
+
 #[test]
 fn cli_edits_and_validates_the_same_versioned_configuration() {
     let fixture = Fixture::new();
