@@ -39,9 +39,12 @@ Before updating, review [how to preserve running sessions and roll back](docs/pa
 ## Security
 
 **Your Unix account is the trust boundary.** Any process running as you
-with access to the daemon socket can read scrollback, send input and end
+with access to the private daemon socket can read scrollback, send input and end
 sessions across that daemon. Use a separate Unix account for
 [agents](docs/agents.md#session-access) that should have limited access.
+An optional [capture socket](docs/agents.md#share-captures-with-a-separate-account)
+lets one other UID read selected sessions without sending input. For live
+viewing, grant a separate account a [viewer socket](#live-read-only-viewing).
 After a manual attachment, check which shell is active before entering
 sensitive data. See the
 [known risks and precautions](docs/security.md#known-risks-and-limitations).
@@ -159,6 +162,52 @@ target/debug/teatime window new dev logs
 target/debug/teatime clients --json
 target/debug/teatime -C gui-1234 action client.sidebar.toggle
 ```
+
+### Live read-only viewing
+
+Use `teatime attach --read-only dev` to watch an existing session, or
+`teatime pane attach 7 --read-only` for one pane. Both commands run in
+the current terminal. `teatime attach --read-only lab/dev` also works over
+SSH. The viewer stays on the original pane, even if the owner switches panes.
+It sends no input and never changes the shell's terminal size.
+
+Use **Page Up** and **Page Down** for history, **Home** for the oldest
+available page, the **arrow keys** to move around and **End** to return to
+live output. Select and copy text using your terminal's controls. Press
+**Ctrl-]** to detach. An exclusive owner attachment ends existing views and
+prevents new ones. Both peers must support live viewing.
+
+**To limit another user's permissions**, give them a dedicated Unix account
+and a viewer socket. The flag alone protects one attachment. Anyone with
+access as the daemon owner can still open a writable connection.
+
+For example, use owner UID 10001 and viewer UID 10002, substituting your
+actual IDs. Prepare a [shared socket directory](docs/agents.md#share-captures-with-a-separate-account)
+owned by the daemon user with mode `2710` and a group shared by both users.
+Start a fresh foreground daemon as the owner.
+
+```sh
+teatime server run --socket "$XDG_RUNTIME_DIR/teatime-demo/control.sock" \
+  --viewer 10002:dev,logs:/run/teatime-share/view.sock
+```
+
+In another owner terminal create the session.
+
+```sh
+teatime --socket "$XDG_RUNTIME_DIR/teatime-demo/control.sock" --no-autostart new dev
+```
+
+Run the following command as the viewer.
+
+```sh
+teatime --socket /run/teatime-share/view.sock attach --read-only --owner-uid 10001 dev
+```
+
+The grant covers all panes and retained history in the first session created
+under each listed name. Recreating the session leaves it private. See the
+[access rules](docs/security.md#restricted-agent-access).
+
+### History and search
 
 The daemon retains up to 10,000 rows per pane by default. The desktop
 **History** dialog shows up to 512 recent rows with `SCROLLBACK` or 128

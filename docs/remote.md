@@ -59,6 +59,12 @@ the `dev` session. Press
 List destinations with `teatime remote list --json`. To forget the local
 label, use `teatime remote remove lab`.
 
+To watch an existing session, run `teatime attach --read-only lab/dev`.
+SSH authenticates the remote account as usual. This option limits one
+attachment. A [viewer socket](../README.md#live-read-only-viewing) enforces
+permissions for a different local UID. Viewers reconnect with `ResumeView`
+and a fresh live screen, with input disabled throughout.
+
 After a connection drops, the TTY and desktop clients automatically resume
 only the original pane, even if another client activated a different pane.
 This requires [verified recovery](protocol.md#remote-attachment-recovery-and-response-validation)

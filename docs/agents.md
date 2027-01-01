@@ -2,17 +2,63 @@
 
 ## Session access
 
-**An agent running as you with access to the daemon socket can control
-all sessions on that daemon.** It can read other panes and their history,
-send commands, end sessions and stop the daemon. This applies even without
-installing the skills. A session name or pane ID selects a target. Teatime
-does not enforce a per-agent session list or a read-only role.
+**Any process running as you with access to the private daemon socket
+can control all sessions on that daemon.** Installing skills or restricting
+which CLI options an agent sees does not change those permissions. For
+untrusted agents, use a dedicated Unix account. Keep your SSH credentials,
+private sockets and control of your shells out of that account.
 
-Run less trusted agents under a separate Unix account with its own daemon.
-Keep your personal daemon and GUI control sockets and SSH credentials
-out of that account. If an agent only needs a transcript, share a reviewed
-excerpt. Captures can contain secrets and untrusted instructions printed
-by an application. See the [threat model](security.md#known-risks-and-limitations).
+### Share captures with a separate account
+
+An optional local socket lets one agent UID read plain screen and history
+rows from selected sessions. The agent cannot attach, send input, resize,
+list sessions, change layouts or stop the daemon. A capture can include
+secrets, untrusted instructions and output from an exclusively attached pane.
+Every process under the selected UID with access to the socket has this grant.
+
+For example, assume the owner has UID 10001 and the agent UID 10002.
+Use the actual numeric IDs from `id -u` in each account. Provision a separate
+directory such as `/run/teatime-share` owned by the daemon user with a group
+shared by both accounts and mode `2710`. The setgid bit makes the socket
+inherit that group. Mode `0710` also works if the socket inherits the correct
+group. Keep all ancestors traversable and protected from replacement.
+Leave the private daemon and GUI directories at `0700`.
+
+As the owner, start a dedicated foreground daemon with a fresh private path.
+
+```sh
+teatime server run --socket "$XDG_RUNTIME_DIR/teatime-demo/control.sock" \
+  --agent-capture 10002:build,logs:/run/teatime-share/capture.sock
+```
+
+In another owner terminal, create a shared session and a private one.
+
+```sh
+teatime --socket "$XDG_RUNTIME_DIR/teatime-demo/control.sock" --no-autostart new build
+teatime --socket "$XDG_RUNTIME_DIR/teatime-demo/control.sock" --no-autostart new private
+```
+
+From the agent account, specify the absolute socket path and expected
+owner UID. This command never starts a daemon or falls back to another socket.
+
+```sh
+teatime --socket /run/teatime-share/capture.sock --json capture build --owner-uid 10001 --history
+```
+
+The same command for `private` fails. Using `--pane ID` checks the session
+that owns the pane. All panes of a shared session, including new ones, are
+readable. A session name selects the active pane.
+
+Both `teatimed` and `teatime server run` accept one `--agent-capture`
+grant with up to 16 distinct names. Each name applies to the **first**
+session created under it in this daemon. Ending that session ends its grant.
+Recreating the name leaves the new session private. An unused name stays
+reserved until creation or shutdown. Supplying the option on a new daemon
+creates fresh grants. There is no live grant editor. Stopping a daemon
+also ends its sessions. See the [threat model](security.md#restricted-agent-access).
+
+For live updates, use a separate [viewer grant](../README.md#live-read-only-viewing).
+The capture socket does not accept live attachments.
 
 ## Install skills
 
@@ -60,6 +106,8 @@ managed artifact. Installation prints `installed`, `updated`, or
 its hash changes. Unrelated hooks and files are preserved.
 
 ## Scriptable controls
+
+The commands below assume full owner access unless stated otherwise.
 
 Management commands return one JSON document on success when invoked with
 `--json`. Session and pane mutations such as `new`, `kill`, `window rename`,

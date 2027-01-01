@@ -1,9 +1,11 @@
 # Threat model
 
-The daemon runs as the invoking user. That Unix account is the trust boundary.
+The daemon runs as the invoking user. That account controls the private sockets.
 A same-UID peer can create, attach to, and end any of its sessions and can type
-arbitrary shell commands as that user. A different UID must be denied by the
-private socket directory and peer credentials. Root can bypass the boundary.
+arbitrary shell commands as that user. Private directories and peer
+credentials deny other UIDs access to those sockets. Optional
+[restricted sockets](#restricted-agent-access) grant capture or live viewing
+to designated local UIDs. Root can bypass the boundary.
 The daemon exposes no network listener. Remote sessions relay frames through
 `teatime proxy` under the authenticated remote Unix account. OpenSSH uses
 strict host-key verification and batch authentication. Teatime disables
@@ -16,9 +18,9 @@ See [ADR 0011](adr/0011-remote-transport-and-tailscale.md).
 ## Known risks and limitations
 
 These limits apply to protocol v1. [P15](../ROADMAP.md#p15-protocol-security)
-tracks proposed changes and additional tests.
+records the implemented protections and Linux tests.
 
-- **Access to all sessions.** Any admitted client can request
+- **Full owner access.** Any client on the private daemon socket can request
   [`AGENT_IO` and `SERVER_CONTROL`](protocol.md#capability-negotiation),
   read history, send input and stop the daemon. A capture is a read-only
   operation, but the client can also issue other requests. `--exclusive`
@@ -35,14 +37,11 @@ tracks proposed changes and additional tests.
 - **Network protection depends on SSH.** Protocol frames have no built-in
   authentication, encryption or integrity protection. Never expose the
   raw stream over TCP.
-- **Unix account isolation needs further testing.** The daemon and GUI
-  enforce socket permissions and check peer UIDs. The automated suite
-  does not yet test both sides of these connections under two distinct
-  Unix accounts.
 
 ## Local sockets and child processes
 
-The socket parent must be owned by the daemon UID, private, and a real directory.
+The private daemon socket requires a real directory owned by the daemon
+UID with no group or other access.
 A per-socket advisory lease prevents concurrent daemons from replacing each
 other's endpoints. A stale socket can be reclaimed after the lease is acquired
 and a connect probe confirms there is no listener. The client also checks the
@@ -60,6 +59,59 @@ overridden. Start the daemon without secrets that its shells should not
 receive. Shells start in the daemon's working directory by default. On Linux
 the daemon can [inherit a source pane's directory](protocol.md#sessions-and-server-control).
 Clients cannot supply an executable, environment or directory path on the wire.
+
+### Restricted agent access
+
+The [capture grant](agents.md#share-captures-with-a-separate-account) is
+disabled by default. The separate socket uses mode `0620` and a daemon-owned
+parent with mode `0710` or `2710`. The daemon checks the exact peer UID
+before negotiation, and the client verifies the owner UID before sending
+Hello. Use dedicated local UIDs. The CLI rejects peer IDs 0, 65534,
+4294967295 and the current UID. Avoid shared, remapped or recycled UIDs.
+
+There is no isolation between processes running under the same UID here.
+A shell running as the owner can open both private sockets. An agent allowed
+to drive that shell could issue commands as the owner. The agent endpoint
+rejects input and attachments, including requests that advertise every
+capability. Keep other routes to owner access closed, including writable
+owner startup files, forwarded credentials and privileged helpers.
+See [ADR 0039](adr/0039-agent-capture.md).
+
+The separate [viewer socket](../README.md#live-read-only-viewing) follows
+the same directory, peer UID and session lifetime rules. It authorizes
+live viewing and history on the attached pane. Each daemon can have one
+`--viewer` and one `--agent-capture` endpoint at distinct paths. They have
+independent session lists. If the same UID can reach both sockets it can
+exercise both grants. All restricted connections share a limit of eight.
+
+Owners can also choose `--read-only` on the private socket or over SSH.
+This limits the current attachment only. Do not share owner login credentials
+to give someone viewer access. No viewer grant is enabled by default.
+
+### Testing account isolation
+
+Linux CI runs the [two-UID test](../crates/teatime/src/control/account_isolation.rs)
+separately from `cargo test --workspace`. To reproduce it on Linux with
+Docker, run the [fixture](../crates/teatime/tests/fixtures/account-isolation.sh)
+from the repository root.
+
+```sh
+sh crates/teatime/tests/fixtures/account-isolation.sh
+```
+
+The container has no network and mounts only the test executable read-only.
+UID 10001 runs the foreground daemon and the GUI control server without a
+display. UID 10002 shares its group. The test checks that private directories
+(`0700`) block lookup, then allows group traversal and checks that the sockets
+(`0600`) still block connections. Finally it grants group write access to the
+temporary sockets. Both servers must close foreign connections without
+answering or dispatching actions. Clients must reject the foreign server UID,
+and the owner must retain access. A real owner shell opens both private
+sockets. The agent test exercises allowed capture, forbidden commands,
+cross-session reads by name and ID, and session replacement. The viewer
+checks also cover pinned history, rejected writes and verified reattachment. This test
+covers Linux socket semantics.
+FreeBSD and macOS have no equivalent two-account test yet.
 
 ## Protocol and terminal data
 
@@ -86,7 +138,8 @@ slice at a time and keeps normal eviction active. The client accepts up
 to 512 rows of at most 16 KiB each, checks progress and discards incomplete
 results. A failed read cannot switch to another pane by retrying the name.
 
-Capture and one-shot pane input use the existing UID and SSH trust boundary.
+The private socket and SSH proxy allow both capture and one-shot pane input.
+The restricted socket allows only authorized captures.
 Capture returns plain terminal rows. Treat the captured text as content
 from the application running in the pane. One-shot text input rejects
 control characters, and the pane actor honors exclusive attachments and the

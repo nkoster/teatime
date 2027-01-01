@@ -25,7 +25,7 @@ are complete. Executable protocol examples and latency measurements remain open.
 | [P12](#p12-maintenance-and-performance) | In progress | GUI refactoring, idle repaints and FreeType batching complete. Protocol examples and latency open |
 | [P13](#p13-additional-platforms) | Proposed | Native macOS and FreeBSD validation |
 | [P14](#p14-terminal-font-rendering) | X11 matrix verified | Physical display transitions, readability and rendering performance still to test |
-| [P15](#p15-protocol-security) | In progress | SSH agent forwarding disabled and automatic recovery bound to the original pane. Unix account isolation tests and restricted access remain open |
+| [P15](#p15-protocol-security) | Complete on Linux | SSH agent forwarding disabled, verified pane recovery, two-account isolation tests, restricted captures and live read-only attachments |
 
 [PROJECT.md](PROJECT.md) describes the design goals and the
 [development phases](docs/roadmap.md) give the high-level sequence.
@@ -687,12 +687,11 @@ wire protocol remain unchanged.
 ## P15 Protocol security
 
 The current [trust boundary](docs/security.md) is the Unix account. Any
-process with the same UID and access to the daemon socket can control all
+process with the same UID and access to the private daemon socket can control all
 sessions. [Protocol capabilities](docs/protocol.md#capability-negotiation)
 describe supported features. Clients can request any supported capability.
 
-Next, run the two-account tests before adding agent permissions, then
-use the same permission checks for read-only viewers.
+Separate Unix accounts can receive capture or live viewing grants on dedicated sockets.
 
 ### High priority
 
@@ -708,24 +707,26 @@ use the same permission checks for read-only viewers.
   tests switch the active pane during a disconnect. Tests cover daemon
   restarts, reused IDs, recreated sessions and refusal of older peers.
   Replacing a pane requires explicit selection. See [ADR 0038](docs/adr/0038-verified-pane-resume.md).
-- [ ] **Restrict AI agents and other limited clients.** Identify restricted
-  clients independently of the capabilities they request. Enforce permissions
-  per session and operation in the daemon. Test that requesting `AGENT_IO`
-  or `SERVER_CONTROL` cannot expand access. Document and test which OS
-  controls prevent a same-UID agent from opening unrestricted daemon or
-  GUI control sockets, including through a shell it can drive. Require a
-  separate Unix account where those controls are unavailable.
+- [x] **Restrict AI agents and other limited clients.** A separate Unix UID
+  can [capture selected sessions](docs/agents.md#share-captures-with-a-separate-account).
+  The daemon checks the endpoint, UID, operation and session. The
+  [two-account test](crates/teatime/src/control/account_isolation.rs) requests
+  all capabilities, checks rejected input and management, and demonstrates
+  why an owner shell would bypass isolation. See [ADR 0039](docs/adr/0039-agent-capture.md).
 
 ### Medium priority
 
-- [ ] **Test isolation across Unix accounts.** Run integration tests with
-  two distinct UIDs. Check private socket permissions and peer credentials
-  independently. Verify that the daemon and GUI reject the other account
-  and that clients reject a server running under the wrong UID.
-- [ ] **Offer read-only access to selected sessions.** Allow viewers to
-  read the screen and history. Verify that attaching, resizing the viewer
-  and detaching leave the PTY size unchanged. Reject input, layout changes,
-  session termination and reads from other sessions, even by pane ID.
+- [x] **Test isolation across Unix accounts.** The [Linux integration
+  test](crates/teatime/src/control/account_isolation.rs) uses two UIDs to
+  check directory permissions, socket permissions and peer credentials
+  independently. The daemon and GUI reject the other account, and clients
+  reject servers under the wrong UID. See the [test instructions](docs/security.md#testing-account-isolation).
+- [x] **Offer read-only access to selected sessions.** The [TTY viewer](README.md#live-read-only-viewing)
+  follows one pane and reads its history. [PTY tests](crates/teatimed/tests/headless.rs)
+  and [TTY tests](crates/teatime/tests/restore.rs) check local resizing,
+  detach, verified recovery and unchanged shell geometry. The two-account
+  test rejects input, management and access outside the grant, including
+  by pane ID. See [ADR 0040](docs/adr/0040-live-viewers.md).
 
 ## Engineering checks
 

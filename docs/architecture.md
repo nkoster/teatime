@@ -59,7 +59,7 @@ bounded queue and current terminal modes. See
 | Resource | Limits |
 | --- | --- |
 | Server layout | 16 sessions per daemon, 16 windows per session, 16 panes per window, 64 panes total per daemon |
-| Connections | 64 simultaneous connections per daemon, up to 8 shared attachments or one exclusive attachment per pane |
+| Connections | 64 simultaneous connections per daemon including at most 8 restricted connections across both sockets. Per pane, up to 8 shared writers and 8 [viewers](adr/0040-live-viewers.md), or one exclusive writer |
 | Terminal size | 1–500 rows × 1–1000 columns. Shared panes take the minimum of each dimension independently. |
 | Retained scrollback | 10,000 rows per pane by default, configurable from 0 to 50,000 at daemon startup. Up to 16 MiB of stored row data per pane. |
 | History dialog | Up to 512 rows with `SCROLLBACK` or 128 with legacy `HISTORY`, subject to the desktop setting and available rows |

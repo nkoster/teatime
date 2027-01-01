@@ -56,6 +56,8 @@ capacity, retention and frame sizes.
 | 42 | S → C | ScrollbackPage with wrap widths. Same fields as tag 39 followed by row_count u16 values in row order (0 for no continuation, 1–1000 for the original wrap width in cells) |
 | 43 | S → C | AttachedIdentity: daemon instance (16 opaque bytes), session generation u32, pane_id u32 |
 | 44 | C → S | ResumePane: the 24 bytes of AttachedIdentity followed by size |
+| 45 | C → S | View: PaneTarget, no size |
+| 46 | C → S | ResumeView: the 24 bytes of AttachedIdentity, no size |
 
 ## Capability negotiation
 
@@ -64,9 +66,16 @@ for peer authentication and on SSH for encryption and integrity over the
 network. The frames themselves provide none of these protections.
 
 Capabilities select features for one connection. Any client admitted to
-the daemon socket can request any supported bit, including `AGENT_IO` and
-`SERVER_CONTROL`. Omitting bits from Hello cannot restrict future connections.
-The daemon has no per-session access list or read-only client role.
+the private owner socket can request any supported bit, including `AGENT_IO`
+and `SERVER_CONTROL`. Omitting bits from Hello cannot restrict future connections.
+
+The optional [agent socket](security.md#restricted-agent-access) authenticates
+a separate UID before Hello. Welcome intersects the offer with `ANSI_DISPLAY`
+and `AGENT_IO` only. The daemon accepts only one `Capture` with negotiated
+`AGENT_IO`. Other valid requests, including `SendPaneInput`, return `Invalid`.
+A foreign or missing target returns the same `Missing` response by session
+name or pane ID. The grant belongs to the first live session created for each
+configured name. The client cannot change its role on the wire.
 
 Hello and Welcome are required on every connection. The client must advertise
 bit 0, the ANSI display format. Additional bits select features. **Bit 15
@@ -86,7 +95,8 @@ is mandatory for all attachments**, including the initial attachment.
 - bit 12 (`EXTENDED_SGR`) for underline styles and colors (tags 13, 14, 32, 39 and 42),
 - bit 13 (`KEYBOARD_MODES`) for clients encoding key events (tags 13 and 14),
 - bit 14 (`ALTERNATE_SCREEN`) for clients that rebuild a fresh display on every snapshot (tag 13),
-- bit 15 (`RESUME_PANE`) for attachment identity and verified recovery (tags 5, 27, 43–44).
+- bit 15 (`RESUME_PANE`) for attachment identity and verified recovery (tags 5, 27, 43–44),
+- bit 16 (`READ_ONLY`) for live viewing and verified viewer recovery (tags 45–46).
 
 Welcome advertises supported requested bits. Unknown bits are
 ignored. Error codes are 1 invalid request, 2 incompatible version or
@@ -120,7 +130,8 @@ shell leaders, and removing the listening socket before exit.
 `Attach` selects the named session's currently active pane. `AttachPane`
 selects a specific pane ID and also requires `MULTIPLEX`. `ResumePane`
 selects a previously attached pane by its full identity. All three stay
-on that pane even if a different pane becomes active.
+on that pane even if a different pane becomes active. For read-only viewing,
+see [read-only attachments](#read-only-attachments).
 
 Local and remote clients must negotiate `RESUME_PANE` before sending any
 of these requests. A daemon rejects an attachment lacking this capability
@@ -133,24 +144,50 @@ Updates and replacement snapshots advance the attachment's sequence by one.
 Sequence gaps end the attachment. See [remote recovery](#remote-attachment-recovery-and-response-validation)
 for transport loss.
 
-The client continues with `Input`, `Resize` or `Detach`. A successful `Detach`
+A writable client continues with `Input`, `Resize` or `Detach`. A successful `Detach`
 receives `Ok` and ends the connection. Neither detach nor connection loss
 terminates the shell. On shell exit, the daemon queues `Exit` after the final
 display frames for each remaining attachment. A reserved slot keeps the status
 in order even when the last frame fills the display queue. Closing the last
 pane ends the session.
 
-Up to 8 clients may share a pane when every attachment negotiates bit 3
+Up to 8 writable clients may share a pane when every writer negotiates bit 3
 (`MULTI_ATTACH`). The daemon takes the minimum row count and minimum column
-count independently across active attachments. It recomputes these dimensions on
+count independently across active writers. It recomputes these dimensions on
 attach, resize, detach, disconnect and eviction of a client with a full display
 queue. When the dimensions change, the daemon resizes the PTY and terminal
 and sends each remaining client a replacement `Snapshot` at its next display
 sequence number. The snapshot includes reflowed output above the active line
 on the primary screen. See [ADR 0029](adr/0029-primary-screen-reflow.md).
-With no attachments the pane retains its last size until
-the next attach. Clients that do not advertise
+With no writers the pane retains its last size until
+the next writable attach. Writers that do not advertise
 `MULTI_ATTACH` keep exclusive single-attachment semantics (`ErrorCode::Attached`).
+
+### Read-only attachments
+
+`View` and `ResumeView` require `READ_ONLY` and `RESUME_PANE` alongside
+`ANSI_DISPLAY`. The requests select a session's active pane, a specific
+pane or the original verified identity. They have no size field. As with
+writable attachments, expect `AttachedIdentity`, `Snapshot` and sequenced
+updates. Each snapshot gives the pane's actual size, which may exceed the
+viewer's viewport. The viewer clips locally. Up to eight viewers per pane
+have independent display queues. The layout attachment count includes them.
+An exclusive writer prevents viewing and ends existing views with `Attached`.
+
+While viewing, send only `Detach` or, with `SCROLLBACK_PAGE`, a
+`ScrollbackPageQuery` specifying the attached **pane ID**. The daemon
+uses the pinned pane mailbox to return one page (tag 39) on this stream.
+Pages do not consume display sequence numbers. The TTY requires page
+support and keeps at most one query outstanding. A session target, another
+pane ID, input, resize or any other operation ends the view with `Invalid`.
+
+The owner socket supports both writable and viewer requests. The optional
+viewer socket checks its configured UID and negotiates only `ANSI_DISPLAY`,
+`RESUME_PANE`, `READ_ONLY`, `SCROLLBACK_PAGE` and `EXTENDED_SGR`. Only
+`View` or `ResumeView` can start a request there. The daemon checks the
+session grant before subscribing. Missing, closed and unauthorized targets
+return `Missing`. Negotiating `READ_ONLY` alone grants no permissions.
+See [ADR 0040](adr/0040-live-viewers.md).
 
 ## Server windows and panes
 
@@ -386,8 +423,10 @@ Each of the three identity fields must be nonzero. The identity is public
 and grants no permissions.
 
 After transport loss, discard pending input and negotiate a new connection.
-Automatic recovery requires `RESUME_PANE` on both connections. Send
-`ResumePane` with the original identity and current size. The daemon
+Automatic recovery requires `RESUME_PANE` on both connections. Writers send
+`ResumePane` with the original identity and current size. Viewers renegotiate
+`READ_ONLY` and send `ResumeView` with the original identity only. A viewer
+must never retry with a writable request. The daemon
 checks the instance, live session generation and pane membership in one
 registry lookup before attaching or resizing. A mismatch or missing pane
 returns `Missing`. Shared sizing and exclusive attachment rules still
