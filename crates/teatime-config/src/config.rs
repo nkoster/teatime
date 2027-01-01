@@ -582,9 +582,10 @@ impl Theme {
     }
 }
 
+// Terminator's Ambience palette. ANSI black is distinct from the shell background.
 const TEATIME: [u32; 16] = [
-    0x272A30, 0xF07178, 0x5CC98D, 0xE5B567, 0x6AA3F8, 0xB894F6, 0x5EC4D4, 0xC8CDD6, 0x626875,
-    0xFF9399, 0x7EDBA6, 0xF3CB87, 0x8DBBFF, 0xCEB2FA, 0x80D8E6, 0xF3F5F8,
+    0x2E3436, 0xCC0000, 0x4E9A06, 0xC4A000, 0x3465A4, 0x75507B, 0x06989A, 0xD3D7CF, 0x555753,
+    0xEF2929, 0x8AE234, 0xFCE94F, 0x729FCF, 0xAD7FA8, 0x34E2E2, 0xEEEEEC,
 ];
 const PAPER: [u32; 16] = [
     0x242830, 0xC62839, 0x1D7A4C, 0x9A6208, 0x2563EB, 0x7C3AED, 0x0E7490, 0xD8DCE3, 0x636A78,
@@ -745,6 +746,22 @@ mod tests {
             alt_t.source,
             crate::keybind::BindingSource::File { line: Some(line), .. } if line > 1
         ));
+    }
+
+    #[test]
+    fn teatime_matches_terminator_panel_and_menu_colors() {
+        let config = Config::default();
+        let theme = config.theme("Teatime").unwrap();
+        for (index, expected) in [
+            (0, 0x2E3436),  // labels and selected menu background
+            (4, 0x3465A4),  // panels
+            (6, 0x06989A),  // selection, menu and function keys
+            (7, 0xD3D7CF),  // panel borders and regular files
+            (11, 0xFCE94F), // headings and selected menu text
+            (15, 0xEEEEEC), // directories and menu text
+        ] {
+            assert_eq!(theme.palette[index], Rgb::hex(expected), "ANSI {index}");
+        }
     }
 
     #[test]

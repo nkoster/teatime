@@ -13,6 +13,9 @@ x86_64 and aarch64. Keep live OpenSSH recovery in the release checklist.
 Use the headless baseline to guide [performance work](../ROADMAP.md#p12-maintenance-and-performance)
 and measure latency to visible desktop output separately.
 
+The built-in `Teatime` ANSI palette now matches the
+[Midnight Commander colors in Terminator](../ROADMAP.md#midnight-commander-colors).
+
 ## Original development phases
 
 1. Headless foundation. Validate a persistent named shell, attach and detach,

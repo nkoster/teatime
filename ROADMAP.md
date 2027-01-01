@@ -3,7 +3,8 @@
 **Latest pre-release · v0.1.13 · Roadmap updated 2027-01-01**
 
 **Next, build the [headless soak test](#headless-soak-test)** for `teatimed`
-to establish a baseline for resource use and input latency.
+to establish a baseline for resource use and input latency. The built-in
+`Teatime` theme now matches [Midnight Commander colors in Terminator](#midnight-commander-colors).
 
 The next release milestone is to validate one Linux candidate on **x86_64
 and aarch64**. The [support matrix](docs/packaging.md#support-matrix)
@@ -419,6 +420,27 @@ sessions on both Linux architectures.
   cancellation in the session picker, tab rename, session termination,
   multiline paste and History dialogs. Cancelling must never end a session
   or send a pending paste.
+
+#### Midnight Commander colors
+
+Implemented in the unreleased build. The built-in `Teatime` theme uses
+Terminator's Ambience [ANSI palette](crates/teatime-config/src/config.rs).
+
+| Area in `mc` | Previous Teatime | Teatime and Terminator |
+| --- | --- | --- |
+| File panels (ANSI blue, 4) | `#6AA3F8` | `#3465A4` |
+| Menu bar, file selection and function keys (ANSI cyan, 6) | `#5EC4D4` | `#06989A` |
+
+- [x] Verified light text (`#EEEEEC`) on blue and teal, dark labels
+  (`#2E3436`) on teal and yellow text (`#FCE94F`) on the dark selected
+  menu row (`#2E3436`).
+- [x] Compared Teatime and Terminator 2.1.3 at full opacity using `mc`
+  4.8.30, the default skin, the same directory and a 96×28 grid. Checked
+  both panels, borders, headings, selected file and function keys, then
+  opened F2 and moved the selection down one entry.
+- [x] Added a palette regression test and checked all 16 ANSI foregrounds
+  on black. The change affects every application using the `Teatime` theme.
+  Other themes, user palettes, indexed colors 16–255 and true color are unchanged.
 
 ### P7 Automation and distribution
 

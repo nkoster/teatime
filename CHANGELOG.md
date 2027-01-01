@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Midnight Commander colors.** The built-in `Teatime` theme now uses
+  Terminator's Ambience palette for all 16 ANSI colors. This darkens the
+  blue panels and teal menus in `mc` and also affects ANSI text in the shell.
 - **Vertical alignment in single and zoomed panes.** Teatime now shares
   leftover space above and below the terminal rows in all window modes,
   just as it does in split panes.
