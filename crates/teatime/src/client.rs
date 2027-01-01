@@ -10,7 +10,8 @@ use std::{
 use teatime_protocol::{
     ANSI_DISPLAY, ErrorCode, FrameReader, HISTORY_STREAM, Incoming, MAX_HISTORY_ROW_BYTES,
     MAX_SCROLLBACK_LINES, MULTI_ATTACH, Message, Name, PaneIdentity, PaneTarget, READ_ONLY,
-    RESUME_PANE, SCROLLBACK, SERVER_CONTROL, ServerStatus, Size, VERSION, invalid, write_frame,
+    RESUME_PANE, SCROLLBACK, SERVER_CONTROL, SESSION_INFO, ServerStatus, SessionDetail,
+    SessionInfo, Size, VERSION, invalid, write_frame,
 };
 use teatime_unix::{default_socket, verify_peer};
 use tokio::{
@@ -132,6 +133,22 @@ pub fn default_local_socket(config: &Config) -> PathBuf {
 pub enum StartOutcome {
     AlreadyRunning,
     Started,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SessionListing {
+    Detailed(Vec<SessionDetail>),
+    Legacy(Vec<SessionInfo>),
+}
+
+impl SessionListing {
+    #[cfg(feature = "gui")]
+    pub fn is_empty(&self) -> bool {
+        match self {
+            Self::Detailed(entries) => entries.is_empty(),
+            Self::Legacy(entries) => entries.is_empty(),
+        }
+    }
 }
 
 pub struct Client {
@@ -265,6 +282,32 @@ impl Client {
 
     pub fn supports(&self, capability: u32) -> bool {
         self.negotiated & capability == capability
+    }
+
+    pub async fn list_sessions(&mut self) -> io::Result<SessionListing> {
+        if self.supports(SESSION_INFO) {
+            self.send(Message::ListDetails).await?;
+            match self.receive().await? {
+                Message::SessionDetails(entries) => Ok(SessionListing::Detailed(entries)),
+                _ => Err(invalid("unexpected daemon response")),
+            }
+        } else {
+            self.send(Message::List).await?;
+            match self.receive().await? {
+                Message::Sessions(entries) => Ok(SessionListing::Legacy(entries)),
+                _ => Err(invalid("unexpected daemon response")),
+            }
+        }
+    }
+
+    #[cfg_attr(not(feature = "gui"), allow(dead_code))]
+    pub async fn list_with_timeout(
+        target: &Target,
+        io_timeout: Duration,
+    ) -> io::Result<SessionListing> {
+        let mut client =
+            Self::connect_negotiated(target, ANSI_DISPLAY, SESSION_INFO, io_timeout).await?;
+        client.list_sessions().await
     }
 
     /// Assemble the full range before exposing any rows. Only legacy daemons

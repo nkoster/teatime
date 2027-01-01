@@ -58,6 +58,8 @@ capacity, retention and frame sizes.
 | 44 | C → S | ResumePane: the 24 bytes of AttachedIdentity followed by size |
 | 45 | C → S | View: PaneTarget, no size |
 | 46 | C → S | ResumeView: the 24 bytes of AttachedIdentity, no size |
+| 47 | C → S | ListDetails: empty |
+| 48 | S → C | SessionDetails: session count u8 (0–16), then entries (name length u8, name, active PID u32, windows u8, panes u8, attachments u16, monotonic age_secs u64, title length u8 (0–64), sanitized UTF-8 OSC 2 title, cwd length u16 (0–256), sanitized UTF-8 working directory) |
 
 ## Capability negotiation
 
@@ -96,7 +98,8 @@ is mandatory for all attachments**, including the initial attachment.
 - bit 13 (`KEYBOARD_MODES`) for clients encoding key events (tags 13 and 14),
 - bit 14 (`ALTERNATE_SCREEN`) for clients that rebuild a fresh display on every snapshot (tag 13),
 - bit 15 (`RESUME_PANE`) for attachment identity and verified recovery (tags 5, 27, 43–44),
-- bit 16 (`READ_ONLY`) for live viewing and verified viewer recovery (tags 45–46).
+- bit 16 (`READ_ONLY`) for live viewing and verified viewer recovery (tags 45–46),
+- bit 17 (`SESSION_INFO`) for bounded session metadata listing (tags 47–48).
 
 Welcome advertises supported requested bits. Unknown bits are
 ignored. Error codes are 1 invalid request, 2 incompatible version or
@@ -108,6 +111,16 @@ capability, 3 missing session, 4 existing session, 5 attached, 6 capacity,
 After negotiation, `New`, `List` and `Kill` use single-request connections.
 A `New` operation already spawning a shell can complete after its requester
 disconnects. `List` reports the PID of each session's active pane.
+
+`ListDetails` (tag 47) uses a single-request connection and requires bit 17
+(`SESSION_INFO`). It returns `SessionDetails` (tag 48) with each session's
+active-pane PID, window count, pane count, total attachment count across its
+panes, monotonic age in seconds, sanitized active-pane OSC 2 title (0–64
+UTF-8 bytes) and sanitized working directory (0–256 UTF-8 bytes). Working
+directory paths currently come from Linux procfs and are empty when
+unavailable. Restricted agent-capture and viewer sockets do not negotiate
+`SESSION_INFO` and reject `ListDetails` with `Invalid`. Clients fall back to
+`List` with older daemons. See [ADR 0041](adr/0041-session-metadata-listing.md).
 
 `NewFrom` uses a single-request connection and requires bit 9. It creates a
 named session and returns `Ok` like `New`. The source identifies a pane on the

@@ -1,6 +1,6 @@
 //! Desktop dialogs and asynchronous results for session management, History and Find.
 
-use std::{io, time::Instant};
+use std::{env, io, time::Instant};
 
 use eframe::egui::{
     self, Align, Align2, CornerRadius, FontId, Key, Layout, RichText, Sense, ViewportId, pos2, vec2,
@@ -16,7 +16,10 @@ use super::{
     },
     window_viewport,
 };
-use crate::client::Client;
+use crate::{
+    client::{Client, SessionListing},
+    list::{display_title, format_age, truncate_display},
+};
 
 impl App {
     pub(super) fn next_job(&mut self) -> u64 {
@@ -124,8 +127,9 @@ impl App {
                     chrome,
                     "Attach to a session",
                     Some(&subtitle),
-                    440.0,
+                    520.0,
                     |ui| {
+                        let local_home = host.is_none().then(|| env::var("HOME").ok()).flatten();
                         egui::ScrollArea::vertical().max_height(320.0).show(
                             ui,
                             |ui| match entries {
@@ -137,7 +141,98 @@ impl App {
                                     );
                                     ui.add_space(12.0);
                                 }
-                                Some(entries) => {
+                                Some(SessionListing::Detailed(entries)) => {
+                                    for session in entries {
+                                        let candidate = Session {
+                                            name: session.name.to_string(),
+                                            host: host.clone(),
+                                        };
+                                        let already_open = self.terminals.contains_key(&candidate);
+                                        let desired = vec2(ui.available_width(), 48.0);
+                                        let (rect, response) =
+                                            ui.allocate_exact_size(desired, Sense::click());
+                                        if response.hovered() {
+                                            ui.painter().rect_filled(
+                                                rect,
+                                                CornerRadius::same(RADIUS_MD),
+                                                chrome.surface_hover,
+                                            );
+                                        }
+                                        let dot_color = if already_open {
+                                            chrome.status_ok
+                                        } else if session.attachments > 0 {
+                                            chrome.accent
+                                        } else {
+                                            chrome.text_faint
+                                        };
+                                        let top_y = rect.top() + 15.0;
+                                        let bottom_y = rect.bottom() - 13.0;
+                                        ui.painter().circle_filled(
+                                            pos2(rect.left() + 12.0, top_y),
+                                            3.5,
+                                            dot_color,
+                                        );
+                                        ui.painter().text(
+                                            pos2(rect.left() + 24.0, top_y),
+                                            Align2::LEFT_CENTER,
+                                            &candidate.name,
+                                            FontId::proportional(UI_TEXT_SIZE),
+                                            chrome.text,
+                                        );
+                                        let state = if already_open {
+                                            "Open"
+                                        } else if session.attachments > 0 {
+                                            "Attached"
+                                        } else {
+                                            "Detached"
+                                        };
+                                        let panes = if session.panes == 1 {
+                                            "1 pane".to_owned()
+                                        } else {
+                                            format!("{} panes", session.panes)
+                                        };
+                                        let summary = format!(
+                                            "{state}  ·  {panes}  ·  {}",
+                                            format_age(session.age_secs)
+                                        );
+                                        ui.painter().text(
+                                            pos2(rect.right() - 10.0, top_y),
+                                            Align2::RIGHT_CENTER,
+                                            summary,
+                                            FontId::proportional(12.5),
+                                            chrome.text_muted,
+                                        );
+                                        let detail = truncate_display(
+                                            &display_title(
+                                                &session.title,
+                                                &session.cwd,
+                                                local_home.as_deref(),
+                                            ),
+                                            46,
+                                        );
+                                        ui.painter().text(
+                                            pos2(rect.left() + 24.0, bottom_y),
+                                            Align2::LEFT_CENTER,
+                                            detail,
+                                            FontId::proportional(12.0),
+                                            chrome.text_muted,
+                                        );
+                                        ui.painter().text(
+                                            pos2(rect.right() - 10.0, bottom_y),
+                                            Align2::RIGHT_CENTER,
+                                            format!("PID {}", session.pid),
+                                            FontId::proportional(12.0),
+                                            chrome.text_faint,
+                                        );
+                                        if response
+                                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                            .clicked()
+                                        {
+                                            chosen = Some((*window, candidate));
+                                        }
+                                    }
+                                }
+                                Some(SessionListing::Legacy(entries)) => {
                                     for session in entries {
                                         let candidate = Session {
                                             name: session.name.to_string(),

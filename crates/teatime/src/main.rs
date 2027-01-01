@@ -5,6 +5,7 @@ mod client;
 mod control;
 #[cfg(feature = "gui")]
 mod gui;
+mod list;
 mod remote;
 mod service;
 mod skill;
@@ -16,6 +17,7 @@ mod viewer;
 use std::{
     env,
     io::{self, Write},
+    os::fd::AsFd,
     path::{Path, PathBuf},
     process::ExitCode,
     time::Duration,
@@ -25,10 +27,10 @@ use serde_json::json;
 use teatime_protocol::{
     AGENT_IO, ANSI_DISPLAY, ATTACH_CAPABILITIES, EXTENDED_SGR, ErrorCode, HISTORY, HISTORY_STREAM,
     LayoutNode, MAX_HISTORY, MAX_INPUT, MULTI_ATTACH, MULTIPLEX, Message, Name, PaneTarget,
-    READ_ONLY, SCROLLBACK, SCROLLBACK_PAGE, SEARCH_CASE_SENSITIVE, SEARCH_REGEX, SessionLayout,
-    SplitAxis, VERSION, invalid,
+    READ_ONLY, SCROLLBACK, SCROLLBACK_PAGE, SEARCH_CASE_SENSITIVE, SEARCH_REGEX, SESSION_INFO,
+    SessionLayout, SplitAxis, VERSION, invalid,
 };
-use teatime_unix::default_socket;
+use teatime_unix::{default_socket, is_terminal, terminal_size};
 use tokio::{
     signal::unix::{Signal, SignalKind, signal},
     time::{Instant, timeout, timeout_at},
@@ -466,29 +468,38 @@ async fn run_session_command(
         }
         Command::List => {
             let target = Target::resolve(options.server.as_ref(), config)?;
-            let mut client = Client::connect_auto(
+            let mut client = Client::connect_auto_negotiated(
                 &target,
                 ANSI_DISPLAY,
+                SESSION_INFO,
                 options.timeout,
                 state_dir,
                 auto_start,
             )
             .await?;
-            client.send(Message::List).await?;
-            let Message::Sessions(sessions) = client.receive().await? else {
-                return Err(invalid("unexpected daemon response"));
-            };
+            let listing = client.list_sessions().await?;
             if options.json {
-                let json_rows: Vec<_> = sessions
-                    .iter()
-                    .map(|s| serde_json::json!({ "name": s.name.to_string(), "pid": s.pid }))
-                    .collect();
-                println!("{}", serde_json::to_string_pretty(&json_rows)?);
+                write_json(&list::listing_to_json(&listing))?;
             } else {
-                let mut out = io::stdout().lock();
-                for entry in sessions {
-                    writeln!(out, "{}\t{}", entry.name, entry.pid)?;
-                }
+                let stdout = io::stdout();
+                let tty_width = if is_terminal(stdout.as_fd()) {
+                    Some(
+                        terminal_size(stdout.as_fd())
+                            .map(|size| usize::from(size.cols().get()))
+                            .unwrap_or(80),
+                    )
+                } else {
+                    None
+                };
+                let home = target.local_path().and_then(|_| env::var("HOME").ok());
+                let mut out = stdout.lock();
+                list::write_listing(
+                    &mut out,
+                    &listing,
+                    tty_width,
+                    options.color.ansi_stdout(),
+                    home.as_deref(),
+                )?;
             }
             Ok(0)
         }

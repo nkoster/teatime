@@ -26,7 +26,7 @@ are complete. Executable protocol examples and latency measurements remain open.
 | [P13](#p13-additional-platforms) | Proposed | Native macOS and FreeBSD validation |
 | [P14](#p14-terminal-font-rendering) | X11 matrix verified | Physical display transitions, readability and rendering performance still to test |
 | [P15](#p15-protocol-security) | Complete on Linux | SSH agent forwarding disabled, verified pane recovery, two-account isolation tests, restricted captures and live read-only attachments |
-| [P16](#p16-session-discoverability-and-naming) | Proposed | Human-friendly `teatime list` output, rich session metadata, readable default GUI names and session renaming |
+| [P16](#p16-session-discoverability-and-naming) | In progress | Human-friendly `teatime list` output and rich session metadata (`SESSION_INFO`) complete; readable default GUI names and session renaming open |
 
 [PROJECT.md](PROJECT.md) describes the design goals and the
 [development phases](docs/roadmap.md) give the high-level sequence.
@@ -743,13 +743,13 @@ and an [architecture decision record](docs/adr/) when implementing each step.
 
 ### 1. Human-friendly `teatime list` output
 
-- [ ] **Format interactive output as an aligned table.** When stdout is a TTY,
+- [x] **Format interactive output as an aligned table.** When stdout is a TTY,
   print column headers (`SESSION`, `STATE`, `PANES`, `AGE`, `TITLE`, `PID`),
   align columns, apply `--color` styling and truncate `TITLE` to the terminal
   width with an ellipsis. Print `No active sessions.` with exit code `0` when
   no sessions exist. Against older daemons without rich metadata, render a
   clean two-column `SESSION` and `PID` table instead of empty placeholder columns.
-- [ ] **Preserve scriptability.** When stdout is not a TTY (pipes and
+- [x] **Preserve scriptability.** When stdout is not a TTY (pipes and
   redirects), keep the existing headerless `<name>\t<pid>` output so existing
   scripts and [CLI tests](crates/teatime/tests/commands.rs) continue to work.
   Extend `teatime list --json` additively while preserving the existing `name`
@@ -758,7 +758,9 @@ and an [architecture decision record](docs/adr/) when implementing each step.
 
 ### 2. Server-owned session metadata (`SESSION_INFO`)
 
-- [ ] **Negotiate rich session summaries.** Add a protocol capability bit
+See [ADR 0041](docs/adr/0041-session-metadata-listing.md).
+
+- [x] **Negotiate rich session summaries.** Add a protocol capability bit
   (`SESSION_INFO`) and bounded request/response frames (`ListDetails` /
   `SessionDetails`) alongside legacy `List` / `Sessions` in
   [teatime-protocol](crates/teatime-protocol/src/lib.rs). Each entry carries:
@@ -766,15 +768,15 @@ and an [architecture decision record](docs/adr/) when implementing each step.
   `attachments`, monotonic `age_secs` from `SessionEntry` creation, sanitized
   OSC 2 `title` (up to `MAX_TITLE`, 64 bytes) and sanitized `cwd` (bounded to
   256 UTF-8 bytes without control characters; empty when unavailable).
-- [ ] **Keep listing non-blocking and portable.** Track `created_at: Instant`
+- [x] **Keep listing non-blocking and portable.** Track `created_at: Instant`
   and cached active-pane titles in [server.rs](crates/teatimed/src/server.rs)
   so a busy or stalled shell cannot block `teatime list`. Isolate Linux
   `/proc/<pid>/cwd` string lookup behind the existing OS boundary in
   [pty.rs](crates/teatimed/src/pty.rs) and fall back cleanly on non-Linux hosts.
-- [ ] **Keep restricted sockets isolated.** Exclude `SESSION_INFO` from
+- [x] **Keep restricted sockets isolated.** Exclude `SESSION_INFO` from
   agent-capture and live-viewer socket negotiation so session names, titles
   and working directories cannot leak across Unix accounts.
-- [ ] **Surface metadata in the desktop picker.** Update the
+- [x] **Surface metadata in the desktop picker.** Update the
   [session picker dialog](crates/teatime/src/gui/dialogs.rs) to show state,
   pane count, age and title/CWD alongside each session name, with graceful
   fallback for older daemons.

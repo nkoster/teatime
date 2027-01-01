@@ -18,8 +18,9 @@ use teatime_protocol::{
     EXTENDED_SGR, ErrorCode, FrameReader, HISTORY, HISTORY_STREAM, Incoming, KEYBOARD_MODES,
     MAX_PANES, MAX_SCROLLBACK_LINES, MAX_SESSIONS, MULTI_ATTACH, MULTIPLEX, Message, Name,
     PaneIdentity, PaneInput, PaneTarget, READ_ONLY, RESUME_PANE, SCROLLBACK, SCROLLBACK_PAGE,
-    SCROLLBACK_WRAPS, SERVER_CONTROL, ScrollbackPosition, ServerStatus, SessionInfo, SessionLayout,
-    Size, SplitAxis, TERMINAL_META, VERSION, WORKING_DIRECTORY, invalid, write_frame,
+    SCROLLBACK_WRAPS, SERVER_CONTROL, SESSION_INFO, ScrollbackPosition, ServerStatus,
+    SessionDetail, SessionInfo, SessionLayout, Size, SplitAxis, TERMINAL_META, VERSION,
+    WORKING_DIRECTORY, invalid, write_frame,
 };
 use tokio::{
     io::AsyncWrite,
@@ -55,12 +56,14 @@ struct PaneEntry {
     stop: watch::Sender<()>,
     finished: watch::Sender<Option<bool>>,
     attachments: Arc<AtomicU16>,
+    title: watch::Receiver<String>,
 }
 
 struct SessionEntry {
     layout: ServerSession,
     // Window IDs never repeat, even if the first window has since closed.
     generation: u32,
+    created_at: Instant,
     agent_capture: bool,
     viewer: bool,
     closing: bool,
@@ -73,6 +76,7 @@ impl SessionEntry {
         Self {
             layout: ServerSession::new(window_id, pane_id),
             generation: window_id,
+            created_at: Instant::now(),
             agent_capture: false,
             viewer: false,
             closing: false,
@@ -545,6 +549,7 @@ fn publish_pane(
     let (commands, inbox) = mpsc::channel(COMMAND_QUEUE);
     let (finished, _) = watch::channel(None);
     let (stop, stopping) = watch::channel(());
+    let (title_tx, title) = watch::channel(String::new());
     let attachments = Arc::new(AtomicU16::new(0));
     let task = state
         .tasks
@@ -554,6 +559,7 @@ fn publish_pane(
             shutdown,
             stopping,
             attachments.clone(),
+            title_tx,
             scrollback_lines,
         ))
         .id();
@@ -568,6 +574,7 @@ fn publish_pane(
             stop,
             finished,
             attachments,
+            title,
         },
     );
     pid
@@ -801,6 +808,52 @@ async fn close_pane(registry: &Registry, name: &Name, pane_id: u32) -> Result<()
     }
 }
 
+async fn list_session_details(registry: &Registry) -> Vec<SessionDetail> {
+    let mut entries: Vec<SessionDetail> = {
+        let state = registry.lock();
+        state
+            .sessions
+            .iter()
+            .filter_map(|(name, session)| {
+                let pane_id = session.layout.active_pane_id()?;
+                let active = state.panes.get(&pane_id)?;
+                let pane_ids = session.layout.all_pane_ids();
+                let windows = u8::try_from(session.layout.windows.len()).unwrap_or(u8::MAX);
+                let panes = u8::try_from(pane_ids.len()).unwrap_or(u8::MAX);
+                let attachments = pane_ids
+                    .iter()
+                    .filter_map(|id| state.panes.get(id))
+                    .fold(0u16, |acc, pane| {
+                        acc.saturating_add(pane.attachments.load(Ordering::Relaxed))
+                    });
+                Some(SessionDetail {
+                    name: name.clone(),
+                    pid: active.pid,
+                    windows,
+                    panes,
+                    attachments,
+                    age_secs: session.created_at.elapsed().as_secs(),
+                    title: active.title.borrow().clone(),
+                    cwd: String::new(),
+                })
+            })
+            .collect()
+    };
+    let pids: Vec<u32> = entries.iter().map(|entry| entry.pid).collect();
+    if let Ok(cwds) = tokio::task::spawn_blocking(move || {
+        pids.into_iter()
+            .map(crate::pty::working_directory_path)
+            .collect::<Vec<_>>()
+    })
+    .await
+    {
+        for (entry, cwd) in entries.iter_mut().zip(cwds) {
+            entry.cwd = cwd;
+        }
+    }
+    entries
+}
+
 async fn send(writer: &mut (impl AsyncWrite + Unpin), message: Message) -> io::Result<()> {
     timeout(IO_TIMEOUT, write_frame(writer, &message)).await?
 }
@@ -836,7 +889,8 @@ async fn connection(
         | KEYBOARD_MODES
         | ALTERNATE_SCREEN
         | RESUME_PANE
-        | READ_ONLY;
+        | READ_ONLY
+        | SESSION_INFO;
     let supported = match access {
         Access::Owner => supported,
         Access::Capture(_) => ANSI_DISPLAY | AGENT_IO,
@@ -958,6 +1012,9 @@ async fn connection(
                     .collect(),
             ))
         }
+        Message::ListDetails if capabilities & SESSION_INFO != 0 => Ok(Message::SessionDetails(
+            list_session_details(&registry).await,
+        )),
         Message::Kill(name) => tokio::select! {
             biased;
             _ = shutdown.changed() => return Ok(()),
@@ -1486,6 +1543,7 @@ mod tests {
                         stop: watch::channel(()).0,
                         finished: watch::channel(None).0,
                         attachments: Arc::new(AtomicU16::new(0)),
+                        title: watch::channel(String::new()).1,
                     },
                 );
                 state.sessions.insert(name.clone(), SessionEntry::new(1, 1));
@@ -1721,6 +1779,7 @@ mod tests {
                     stop,
                     finished,
                     attachments: Arc::new(AtomicU16::new(0)),
+                    title: watch::channel(String::new()).1,
                 },
             );
             state

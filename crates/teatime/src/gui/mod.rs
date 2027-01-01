@@ -34,11 +34,11 @@ use std::{
 
 use eframe::egui::{self, Ui, ViewportBuilder, ViewportCommand, ViewportId};
 use teatime_config::lua::Layer;
-use teatime_protocol::SessionInfo;
 use tokio::{runtime::Runtime, sync::mpsc};
 
 use crate::{
     action::Action,
+    client::SessionListing,
     config::Config,
     control::{ClientMeta, ControlCommand, ControlServer, clients_dir},
     keybind::KeyDispatcher,
@@ -290,7 +290,7 @@ enum Popup {
     Sessions {
         window: usize,
         host: Option<String>,
-        entries: Option<Vec<SessionInfo>>,
+        entries: Option<SessionListing>,
         error: Option<String>,
     },
     History {
@@ -343,7 +343,7 @@ impl FindState {
 }
 
 enum ResultEvent {
-    Sessions(u64, io::Result<Vec<SessionInfo>>),
+    Sessions(u64, io::Result<SessionListing>),
     History(ReadJob, io::Result<String>),
     Search(ReadJob, io::Result<ServerSearchResults>),
     End(u64, io::Result<()>),

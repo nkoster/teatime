@@ -357,6 +357,12 @@ fn server_lifecycle_autostart_logs_json_and_service_install() {
     let rows: serde_json::Value = serde_json::from_slice(&listed.stdout).unwrap();
     assert_eq!(rows.as_array().unwrap().len(), 1);
     assert_eq!(rows[0]["name"], "work");
+    assert_eq!(rows[0]["windows"], 1);
+    assert_eq!(rows[0]["panes"], 1);
+    assert_eq!(rows[0]["attachments"], 0);
+    assert!(rows[0]["age_secs"].is_u64());
+    assert!(rows[0]["title"].is_string());
+    assert!(rows[0]["cwd"].is_string());
 
     let status = fixture.call(&["server", "status", "--json"]);
     assert!(status.status.success());
@@ -2151,5 +2157,71 @@ fi
     assert_eq!(
         fs::read_dir(installed.parent().unwrap()).unwrap().count(),
         1
+    );
+}
+
+#[tokio::test]
+async fn list_falls_back_to_legacy_sessions_on_older_daemons() {
+    use teatime_protocol::{
+        ANSI_DISPLAY, FrameReader, Incoming, Message, SessionInfo, VERSION, write_frame,
+    };
+    use tokio::net::UnixListener;
+
+    let fixture = Fixture::new();
+    let socket = fixture.0.join("legacy.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+
+    let server = tokio::spawn(async move {
+        for _ in 0..2 {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (read, mut write) = stream.into_split();
+            let mut reader = FrameReader::new(read, Incoming::Requests);
+            let Some(Message::Hello { .. }) = reader.read().await.unwrap() else {
+                panic!("expected Hello");
+            };
+            // Advertise only ANSI_DISPLAY (no SESSION_INFO).
+            write_frame(
+                &mut write,
+                &Message::Welcome {
+                    version: VERSION,
+                    capabilities: ANSI_DISPLAY,
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(reader.read().await.unwrap(), Some(Message::List));
+            write_frame(
+                &mut write,
+                &Message::Sessions(vec![SessionInfo {
+                    name: "legacy-box".parse().unwrap(),
+                    pid: 7777,
+                }]),
+            )
+            .await
+            .unwrap();
+        }
+    });
+
+    let socket_arg = socket.to_str().unwrap().to_owned();
+    let (json_out, tsv_out) = tokio::task::spawn_blocking(move || {
+        let json_out = fixture.call(&["--socket", &socket_arg, "list", "--json"]);
+        let tsv_out = fixture.call(&["--socket", &socket_arg, "list"]);
+        (json_out, tsv_out)
+    })
+    .await
+    .unwrap();
+    server.await.unwrap();
+
+    assert!(json_out.status.success(), "{json_out:?}");
+    let rows: serde_json::Value = serde_json::from_slice(&json_out.stdout).unwrap();
+    assert_eq!(
+        rows,
+        serde_json::json!([{ "name": "legacy-box", "pid": 7777 }])
+    );
+
+    assert!(tsv_out.status.success(), "{tsv_out:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&tsv_out.stdout),
+        "legacy-box\t7777\n"
     );
 }

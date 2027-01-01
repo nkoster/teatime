@@ -1,7 +1,7 @@
 use proptest::prelude::*;
 use teatime_protocol::{
-    FrameReader, Incoming, LayoutNode, MAX_COLS, MAX_INPUT, MAX_PANES_PER_WINDOW, MAX_ROWS,
-    Message, SessionLayout, Size, SplitAxis, WindowLayout,
+    FrameReader, Incoming, LayoutNode, MAX_COLS, MAX_CWD, MAX_INPUT, MAX_PANES_PER_WINDOW,
+    MAX_ROWS, MAX_TITLE, Message, SessionDetail, SessionLayout, Size, SplitAxis, WindowLayout,
 };
 
 proptest! {
@@ -76,6 +76,39 @@ proptest! {
             }
             assert!(reader.read().await.unwrap().is_none());
         });
+    }
+
+    #[test]
+    fn session_details_roundtrip_only_valid_sanitized_entries(
+        windows in 0u8..=4,
+        panes in 0u8..=8,
+        attachments in any::<u16>(),
+        age_secs in any::<u64>(),
+        title in "[a-zA-Z0-9 _-]{0,70}",
+        cwd in "[a-zA-Z0-9/_-]{0,270}",
+    ) {
+        let detail = SessionDetail {
+            name: "sess-1".parse().unwrap(),
+            pid: 1234,
+            windows,
+            panes,
+            attachments,
+            age_secs,
+            title: title.clone(),
+            cwd: cwd.clone(),
+        };
+        let valid = windows >= 1
+            && panes >= windows
+            && title.len() <= MAX_TITLE
+            && cwd.len() <= MAX_CWD;
+        let msg = Message::SessionDetails(vec![detail]);
+        assert_eq!(msg.encode().is_ok(), valid);
+        if let Ok(frame) = msg.encode() {
+            prop_assert_eq!(
+                Message::decode(&frame[4..], Incoming::Responses).unwrap(),
+                msg
+            );
+        }
     }
 }
 

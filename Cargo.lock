@@ -2561,6 +2561,7 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "unicode-width",
  "x11rb",
 ]
 

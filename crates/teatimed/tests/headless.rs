@@ -1892,3 +1892,97 @@ async fn viewers_follow_the_owner_without_changing_the_pty_or_writing_input() {
     stale.send(Message::ResumeView(identity)).await;
     assert_error(stale.receive().await, ErrorCode::Missing);
 }
+
+#[tokio::test]
+async fn list_details_reports_windows_panes_attachments_title_and_cwd() {
+    use teatime_protocol::{MULTIPLEX, SESSION_INFO};
+
+    let daemon = Daemon::start().await;
+
+    // Requesting ListDetails without negotiating SESSION_INFO fails cleanly.
+    assert_error(
+        daemon.request(Message::ListDetails).await,
+        ErrorCode::Invalid,
+    );
+
+    let list_details = || async {
+        let mut peer = Peer::connect_with(&daemon.socket, ANSI_DISPLAY | SESSION_INFO).await;
+        peer.send(Message::ListDetails).await;
+        match peer.receive().await {
+            Message::SessionDetails(entries) => entries,
+            other => panic!("expected SessionDetails, got {other:?}"),
+        }
+    };
+    assert!(list_details().await.is_empty());
+
+    let name: Name = "work".parse().unwrap();
+    daemon.create(&name).await;
+
+    // Split the initial pane and open a second window (2 windows, 3 panes total).
+    let mut ctl = Peer::connect_with(&daemon.socket, ANSI_DISPLAY | MULTIPLEX).await;
+    ctl.send(Message::LayoutQuery(name.clone())).await;
+    let Message::Layout(layout) = ctl.receive().await else {
+        panic!("expected session layout");
+    };
+    let initial_pane = layout.windows[0].active_pane;
+
+    let mut split = Peer::connect_with(&daemon.socket, ANSI_DISPLAY | MULTIPLEX).await;
+    split
+        .send(Message::SplitPane {
+            session: name.clone(),
+            pane_id: initial_pane,
+            axis: SplitAxis::Horizontal,
+        })
+        .await;
+    assert!(matches!(split.receive().await, Message::PaneCreated { .. }));
+
+    let mut win = Peer::connect_with(&daemon.socket, ANSI_DISPLAY | MULTIPLEX).await;
+    win.send(Message::NewWindow {
+        session: name.clone(),
+        title: "logs".into(),
+    })
+    .await;
+    let Message::PaneCreated {
+        pid: active_pid, ..
+    } = win.receive().await
+    else {
+        panic!("expected PaneCreated for new window");
+    };
+
+    // Attach to the active pane and set an OSC 2 title from inside the shell.
+    let (mut display, mut attached) = Display::attach(&daemon, &name, Size::DEFAULT).await;
+    attached
+        .input(b"printf '\\033]2;build-box\\007ready-%s\\n' title\r")
+        .await;
+    display.until(&mut attached, "ready-title").await;
+
+    let details = list_details().await;
+    assert_eq!(details.len(), 1);
+    let entry = &details[0];
+    assert_eq!(entry.name, name);
+    assert_eq!(entry.pid, active_pid);
+    assert_eq!(entry.windows, 2);
+    assert_eq!(entry.panes, 3);
+    assert_eq!(entry.attachments, 1);
+    assert_eq!(entry.title, "build-box");
+    #[cfg(target_os = "linux")]
+    assert!(
+        entry.cwd.starts_with('/'),
+        "unexpected cwd: {:?}",
+        entry.cwd
+    );
+
+    // Detaching updates attachment count to 0; legacy List remains compatible.
+    attached.detach().await;
+    let detached = list_details().await;
+    assert_eq!(detached.len(), 1);
+    assert_eq!(detached[0].attachments, 0);
+    let legacy = daemon.list().await;
+    assert_eq!(
+        legacy,
+        vec![SessionInfo {
+            name: name.clone(),
+            pid: active_pid,
+        }]
+    );
+}

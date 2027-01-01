@@ -11,7 +11,7 @@ use std::{
     ptr,
 };
 
-use teatime_protocol::Size;
+use teatime_protocol::{MAX_CWD, Size};
 use teatime_unix::{PollFile, cvt};
 use tokio::process::{Child, Command};
 
@@ -150,6 +150,33 @@ fn pty_io(result: io::Result<usize>) -> io::Result<usize> {
     }
 }
 
+#[cfg(target_os = "linux")]
+pub fn working_directory_path(pid: u32) -> String {
+    std::fs::read_link(format!("/proc/{pid}/cwd"))
+        .ok()
+        .map(|path| sanitize_cwd(&path.to_string_lossy()))
+        .unwrap_or_default()
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn working_directory_path(_pid: u32) -> String {
+    String::new()
+}
+
+pub(crate) fn sanitize_cwd(raw: &str) -> String {
+    let cleaned: String = raw.chars().filter(|ch| !ch.is_control()).collect();
+    if cleaned.len() <= MAX_CWD {
+        return cleaned;
+    }
+    const ELLIPSIS: &str = "…";
+    let budget = MAX_CWD - ELLIPSIS.len();
+    let mut start = cleaned.len() - budget;
+    while start < cleaned.len() && !cleaned.is_char_boundary(start) {
+        start += 1;
+    }
+    format!("{ELLIPSIS}{}", &cleaned[start..])
+}
+
 pub fn status_code(status: ExitStatus) -> i32 {
     status
         .code()
@@ -243,4 +270,27 @@ fn set_ctty_request() -> libc::Ioctl {
 #[cfg(target_os = "freebsd")]
 fn set_ctty_request() -> libc::c_ulong {
     libc::TIOCSCTTY
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sanitize_cwd_strips_controls_and_preserves_utf8_tail_within_limit() {
+        assert_eq!(sanitize_cwd("/tmp/clean"), "/tmp/clean");
+        assert_eq!(sanitize_cwd("/tmp/a\x1b[31mb\nc"), "/tmp/a[31mbc");
+
+        let long_ascii = format!("/{}/project", "a".repeat(MAX_CWD + 40));
+        let truncated = sanitize_cwd(&long_ascii);
+        assert!(truncated.len() <= MAX_CWD);
+        assert!(truncated.starts_with('…'));
+        assert!(truncated.ends_with("/project"));
+
+        let long_utf8 = format!("/{}", "界".repeat(MAX_CWD));
+        let truncated_utf8 = sanitize_cwd(&long_utf8);
+        assert!(truncated_utf8.len() <= MAX_CWD);
+        assert!(truncated_utf8.starts_with('…'));
+        assert!(truncated_utf8.chars().all(|ch| !ch.is_control()));
+    }
 }

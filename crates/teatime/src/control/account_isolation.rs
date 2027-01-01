@@ -358,6 +358,7 @@ async fn check_agent_access() {
         Message::Resize(size),
         Message::New("other".parse().unwrap()),
         Message::List,
+        Message::ListDetails,
         Message::View(PaneTarget::Pane(1)),
         Message::Status,
         Message::Shutdown,
@@ -383,18 +384,21 @@ async fn check_agent_access() {
 }
 
 async fn viewer() -> Client {
-    use teatime_protocol::{ATTACH_CAPABILITIES, READ_ONLY, SCROLLBACK_PAGE, SERVER_CONTROL};
+    use teatime_protocol::{
+        ATTACH_CAPABILITIES, READ_ONLY, SCROLLBACK_PAGE, SERVER_CONTROL, SESSION_INFO,
+    };
     let client = Client::connect_pinned(
         Path::new(VIEW),
         10001,
         ATTACH_CAPABILITIES | READ_ONLY | SCROLLBACK_PAGE,
-        AGENT_IO | SERVER_CONTROL,
+        AGENT_IO | SERVER_CONTROL | SESSION_INFO,
         WAIT,
     )
     .await
     .unwrap();
     assert!(!client.supports(AGENT_IO));
     assert!(!client.supports(SERVER_CONTROL));
+    assert!(!client.supports(SESSION_INFO));
     client
 }
 

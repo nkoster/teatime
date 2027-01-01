@@ -130,6 +130,7 @@ struct Session {
     size: Size,
     attachments: Vec<Attachment>,
     attachment_count: Arc<AtomicU16>,
+    title: watch::Sender<String>,
     input: VecDeque<u8>,
 }
 
@@ -358,6 +359,9 @@ impl Session {
 
     fn display_terminal_meta(&mut self) {
         if let Some((title, hyperlinks)) = self.terminal.take_meta_if_dirty() {
+            if *self.title.borrow() != title {
+                self.title.send_replace(title.clone());
+            }
             self.broadcast_meta(title, hyperlinks);
         }
     }
@@ -400,6 +404,7 @@ pub async fn run(
     mut shutdown: watch::Receiver<bool>,
     mut stop: watch::Receiver<()>,
     attachment_count: Arc<AtomicU16>,
+    title: watch::Sender<String>,
     scrollback_lines: usize,
 ) -> io::Result<ExitStatus> {
     let mut session = Session {
@@ -407,6 +412,7 @@ pub async fn run(
         size: Size::DEFAULT,
         attachments: Vec::new(),
         attachment_count,
+        title,
         input: VecDeque::new(),
     };
     let mut buffer = [0; PTY_CHUNK];
@@ -605,6 +611,7 @@ mod tests {
             size,
             attachments: vec![client],
             attachment_count: Arc::new(AtomicU16::new(1)),
+            title: watch::channel(String::new()).0,
             input: VecDeque::new(),
         };
 
@@ -650,6 +657,7 @@ mod tests {
             size: small,
             attachments: vec![closed, slow, next, healthy],
             attachment_count: Arc::new(AtomicU16::new(4)),
+            title: watch::channel(String::new()).0,
             input: VecDeque::new(),
         };
 

@@ -1,9 +1,8 @@
 //! Apply desktop actions to the layout, active terminal and native windows.
 
-use std::{io, time::Instant};
+use std::time::Instant;
 
 use eframe::egui::{self, Ui, ViewportCommand, ViewportId};
-use teatime_protocol::Message;
 
 use super::{
     App, FindState, Popup, ReadJob, ResultEvent, SettingsView,
@@ -91,10 +90,8 @@ impl App {
                 self.spawn(ctx, async move {
                     let result = async {
                         connection.prepare().await?;
-                        match Client::request(&connection.target, Message::List).await? {
-                            Message::Sessions(entries) => Ok(entries),
-                            _ => Err(io::Error::other("unexpected session listing")),
-                        }
+                        Client::list_with_timeout(&connection.target, crate::client::IO_TIMEOUT)
+                            .await
                     }
                     .await;
                     ResultEvent::Sessions(job, result)

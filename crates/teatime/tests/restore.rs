@@ -406,16 +406,30 @@ exec "$RECONNECT_TEATIME" --socket "$RECONNECT_FIXTURE/server.sock" proxy
         .await
         .unwrap();
     client.read_through(b"old-surface").await;
-    let list_sessions = || {
-        Command::new(executable)
+    let list_sessions = || -> serde_json::Value {
+        let out = Command::new(executable)
             .arg("--socket")
             .arg(client.directory.join("server.sock"))
             .args(["list", "--json"])
             .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        serde_json::from_slice(&out.stdout).unwrap()
+    };
+    let active_shells = |rows: &serde_json::Value| -> Vec<(String, u64)> {
+        rows.as_array()
             .unwrap()
-            .stdout
+            .iter()
+            .map(|r| {
+                (
+                    r["name"].as_str().unwrap().to_owned(),
+                    r["pid"].as_u64().unwrap(),
+                )
+            })
+            .collect()
     };
     let sessions = list_sessions();
+    assert_eq!(sessions[0]["attachments"], 1);
 
     fs::write(client.directory.join("offline"), "").unwrap();
     let pid: libc::pid_t = fs::read_to_string(client.directory.join("ssh.pid"))
@@ -435,7 +449,9 @@ exec "$RECONNECT_TEATIME" --socket "$RECONNECT_FIXTURE/server.sock" proxy
         .unwrap();
     assert!(split.status.success(), "{split:?}");
     let changed = list_sessions();
-    assert_ne!(changed, sessions);
+    assert_ne!(active_shells(&changed), active_shells(&sessions));
+    assert_eq!(changed[0]["attachments"], 0);
+    assert_eq!(changed[0]["panes"], 2);
     client
         .master
         .write_all(b"RECONNECT_VALUE=wrong\r")
@@ -445,7 +461,9 @@ exec "$RECONNECT_TEATIME" --socket "$RECONNECT_FIXTURE/server.sock" proxy
     fs::remove_file(client.directory.join("offline")).unwrap();
     client.read_through(b"old-surface").await;
     // Resuming must neither follow nor change the session's active pane.
-    assert_eq!(list_sessions(), changed);
+    let resumed = list_sessions();
+    assert_eq!(active_shells(&resumed), active_shells(&changed));
+    assert_eq!(resumed[0]["attachments"], 1);
     client
         .master
         .write_all(b"printf 'state=%s\\n' \"$RECONNECT_VALUE\"\r")

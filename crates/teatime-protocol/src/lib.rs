@@ -32,6 +32,8 @@ pub const ALTERNATE_SCREEN: u32 = 1 << 14;
 pub const RESUME_PANE: u32 = 1 << 15;
 /// View and ResumeView subscribe without contributing a PTY size or accepting input.
 pub const READ_ONLY: u32 = 1 << 16;
+/// ListDetails returns bounded session metadata alongside legacy List.
+pub const SESSION_INFO: u32 = 1 << 17;
 /// Required for every attachment, including the first one.
 pub const ATTACH_CAPABILITIES: u32 = ANSI_DISPLAY | RESUME_PANE;
 pub const ALTERNATE_SCREEN_PREFIX: &str = "\x1b[?1049h";
@@ -64,6 +66,7 @@ pub const MAX_WINDOWS_PER_SESSION: usize = 16;
 pub const MAX_PANES_PER_WINDOW: usize = 16;
 pub const MAX_PANES: usize = 64;
 pub const MAX_TITLE: usize = 64;
+pub const MAX_CWD: usize = 256;
 const MAX_NAME: usize = 64;
 
 /// Accept only the complete sequences used by the ANSI screen projection.
@@ -255,6 +258,35 @@ impl TryFrom<u8> for ErrorCode {
 pub struct SessionInfo {
     pub name: Name,
     pub pid: u32,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SessionDetail {
+    pub name: Name,
+    pub pid: u32,
+    pub windows: u8,
+    pub panes: u8,
+    pub attachments: u16,
+    pub age_secs: u64,
+    pub title: String,
+    pub cwd: String,
+}
+
+impl SessionDetail {
+    const MAX_ENCODED_BYTES: usize = 1 + MAX_NAME + 4 + 1 + 1 + 2 + 8 + 1 + MAX_TITLE + 2 + MAX_CWD;
+
+    fn validate(&self) -> io::Result<()> {
+        if self.windows == 0
+            || usize::from(self.windows) > MAX_WINDOWS_PER_SESSION
+            || self.panes < self.windows
+            || usize::from(self.panes) > MAX_PANES
+        {
+            return Err(invalid("invalid window or pane count in session detail"));
+        }
+        validate_title(&self.title)?;
+        validate_cwd(&self.cwd)?;
+        Ok(())
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -453,6 +485,15 @@ fn validate_title(title: &str) -> io::Result<()> {
     if title.len() > MAX_TITLE || title.chars().any(char::is_control) {
         return Err(invalid(
             "window title must be at most 64 UTF-8 bytes without control characters",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_cwd(cwd: &str) -> io::Result<()> {
+    if cwd.len() > MAX_CWD || cwd.chars().any(char::is_control) {
+        return Err(invalid(
+            "working directory must be at most 256 UTF-8 bytes without control characters",
         ));
     }
     Ok(())
@@ -789,6 +830,8 @@ pub enum Message {
         identity: PaneIdentity,
         size: Size,
     },
+    ListDetails,
+    SessionDetails(Vec<SessionDetail>),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -853,6 +896,29 @@ impl Message {
             Self::ResumePane { .. } => (44, PaneIdentity::BYTES + 4),
             Self::View(target) => (45, target.encoded_len()),
             Self::ResumeView(_) => (46, PaneIdentity::BYTES),
+            Self::ListDetails => (47, 0),
+            Self::SessionDetails(entries) => {
+                if entries.len() > MAX_SESSIONS {
+                    return Err(invalid("too many listed sessions"));
+                }
+                let mut payload = Vec::new();
+                payload.push(entries.len() as u8);
+                for entry in entries {
+                    entry.validate()?;
+                    payload.push(entry.name.0.len() as u8);
+                    payload.extend(entry.name.0.as_bytes());
+                    payload.extend(entry.pid.to_be_bytes());
+                    payload.push(entry.windows);
+                    payload.push(entry.panes);
+                    payload.extend(entry.attachments.to_be_bytes());
+                    payload.extend(entry.age_secs.to_be_bytes());
+                    payload.push(entry.title.len() as u8);
+                    payload.extend(entry.title.as_bytes());
+                    payload.extend((entry.cwd.len() as u16).to_be_bytes());
+                    payload.extend(entry.cwd.as_bytes());
+                }
+                return frame_from_payload(48, payload, MAX_RESPONSE);
+            }
             Self::List => (4, 0),
             Self::Attach { name, .. } => (5, 4 + name.0.len()),
             Self::Kill(name) => (6, name.0.len()),
@@ -1120,7 +1186,7 @@ impl Message {
                 return frame_from_payload(35, payload, MAX_RESPONSE);
             }
         };
-        let limit = if matches!(tag, 1 | 3..=9 | 16 | 18 | 20 | 21 | 23 | 25..=31 | 33 | 40 | 44..=46)
+        let limit = if matches!(tag, 1 | 3..=9 | 16 | 18 | 20 | 21 | 23 | 25..=31 | 33 | 40 | 44..=47)
         {
             MAX_REQUEST
         } else {
@@ -1166,7 +1232,12 @@ impl Message {
                 identity.encode(&mut out)?;
                 size.encode(&mut out);
             }
-            Self::List | Self::Detach | Self::Ok | Self::Status | Self::Shutdown => {}
+            Self::List
+            | Self::ListDetails
+            | Self::Detach
+            | Self::Ok
+            | Self::Status
+            | Self::Shutdown => {}
             Self::Attach { name, size } => {
                 size.encode(&mut out);
                 out.extend(name.0.as_bytes());
@@ -1329,7 +1400,8 @@ impl Message {
             Self::ScrollbackSlice { .. }
             | Self::ScrollbackPage(_)
             | Self::SearchResults { .. }
-            | Self::TerminalMeta { .. } => unreachable!("early-returned frame"),
+            | Self::TerminalMeta { .. }
+            | Self::SessionDetails(_) => unreachable!("early-returned frame"),
         }
         Ok(out)
     }
@@ -1770,6 +1842,40 @@ impl Message {
                 identity: PaneIdentity::decode(&mut fields)?,
                 size: size(&mut fields)?,
             },
+            47 => Self::ListDetails,
+            48 => {
+                let count = usize::from(take::<1>(&mut fields)?[0]);
+                if count > MAX_SESSIONS {
+                    return Err(invalid("too many listed sessions"));
+                }
+                let mut entries = Vec::with_capacity(count);
+                for _ in 0..count {
+                    let name_len = usize::from(take::<1>(&mut fields)?[0]);
+                    let name: Name = text(take_slice(&mut fields, name_len)?)?.parse()?;
+                    let pid = u32::from_be_bytes(take(&mut fields)?);
+                    let windows = take::<1>(&mut fields)?[0];
+                    let panes = take::<1>(&mut fields)?[0];
+                    let attachments = u16::from_be_bytes(take(&mut fields)?);
+                    let age_secs = u64::from_be_bytes(take(&mut fields)?);
+                    let title_len = usize::from(take::<1>(&mut fields)?[0]);
+                    let title = text(take_slice(&mut fields, title_len)?)?.to_owned();
+                    let cwd_len = usize::from(u16::from_be_bytes(take(&mut fields)?));
+                    let cwd = text(take_slice(&mut fields, cwd_len)?)?.to_owned();
+                    let detail = SessionDetail {
+                        name,
+                        pid,
+                        windows,
+                        panes,
+                        attachments,
+                        age_secs,
+                        title,
+                        cwd,
+                    };
+                    detail.validate()?;
+                    entries.push(detail);
+                }
+                Self::SessionDetails(entries)
+            }
             _ => return Err(invalid("unknown message tag or invalid payload")),
         };
         if !fields.is_empty() {
@@ -1874,7 +1980,7 @@ impl Incoming {
         let sizes = match (self, tag) {
             (Self::Requests, 1) => 9..=9,
             (Self::Requests, 3 | 6 | 21) => 2..=1 + MAX_NAME,
-            (Self::Requests, 4 | 9 | 18 | 20) | (Self::Responses, 10) => 1..=1,
+            (Self::Requests, 4 | 9 | 18 | 20 | 47) | (Self::Responses, 10) => 1..=1,
             (Self::Requests, 5 | 26) => 6..=5 + MAX_NAME,
             (Self::Requests, 7) => 2..=MAX_REQUEST,
             (Self::Requests, 8) | (Self::Responses, 15) => 5..=5,
@@ -1908,6 +2014,7 @@ impl Incoming {
             (Self::Requests, 45) => 4..=3 + MAX_NAME,
             (Self::Responses, 43) | (Self::Requests, 46) => return size == 1 + PaneIdentity::BYTES,
             (Self::Requests, 44) => return size == 5 + PaneIdentity::BYTES,
+            (Self::Responses, 48) => 2..=2 + MAX_SESSIONS * SessionDetail::MAX_ENCODED_BYTES,
             _ => return false,
         };
         sizes.contains(&size)
@@ -2591,6 +2698,10 @@ mod tests {
             (Incoming::Responses, [0, 0, 0, 9, 34]),
             (Incoming::Responses, [0, 0, 0, 2, 35]),
             (Incoming::Requests, [0, 0, 0, 3, 35]),
+            (Incoming::Requests, [0, 0, 0, 2, 47]),
+            (Incoming::Responses, [0, 0, 0, 1, 47]),
+            (Incoming::Requests, [0, 0, 0, 2, 48]),
+            (Incoming::Responses, [0, 0, 0, 1, 48]),
         ] {
             let (mut output, input) = tokio::io::duplex(16);
             output.write_all(&prefix).await.unwrap();
@@ -2619,7 +2730,7 @@ mod tests {
             input.push(if iteration % 3 == 0 {
                 next()
             } else {
-                next() % 40
+                next() % 50
             });
             input.extend((0..length).map(|_| next()));
             for incoming in [Incoming::Requests, Incoming::Responses] {
@@ -2628,5 +2739,88 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn session_details_roundtrip_and_validate_bounds() {
+        let req = Message::ListDetails.encode().unwrap();
+        assert_eq!(
+            Message::decode(&req[4..], Incoming::Requests).unwrap(),
+            Message::ListDetails
+        );
+        assert!(Message::decode(&req[4..], Incoming::Responses).is_err());
+
+        let empty = Message::SessionDetails(Vec::new()).encode().unwrap();
+        assert_eq!(
+            Message::decode(&empty[4..], Incoming::Responses).unwrap(),
+            Message::SessionDetails(Vec::new())
+        );
+        assert!(Message::decode(&empty[4..], Incoming::Requests).is_err());
+
+        let valid = SessionDetail {
+            name: "work".parse().unwrap(),
+            pid: 4242,
+            windows: 2,
+            panes: 3,
+            attachments: 2,
+            age_secs: 6_660,
+            title: "nvim — main.rs".into(),
+            cwd: "/home/niels/src/rust/teatime".into(),
+        };
+        let frame = Message::SessionDetails(vec![valid.clone()])
+            .encode()
+            .unwrap();
+        assert_eq!(
+            Message::decode(&frame[4..], Incoming::Responses).unwrap(),
+            Message::SessionDetails(vec![valid.clone()])
+        );
+
+        // Trailing bytes are rejected.
+        let mut trailing = frame[4..].to_vec();
+        trailing.push(0);
+        assert!(Message::decode(&trailing, Incoming::Responses).is_err());
+
+        // Invalid counts, control chars, and oversized fields are rejected.
+        for bad in [
+            SessionDetail {
+                windows: 0,
+                ..valid.clone()
+            },
+            SessionDetail {
+                windows: 2,
+                panes: 1,
+                ..valid.clone()
+            },
+            SessionDetail {
+                panes: (MAX_PANES + 1) as u8,
+                ..valid.clone()
+            },
+            SessionDetail {
+                title: "bad\x1btitle".into(),
+                ..valid.clone()
+            },
+            SessionDetail {
+                title: "a".repeat(MAX_TITLE + 1),
+                ..valid.clone()
+            },
+            SessionDetail {
+                cwd: "/tmp/bad\npath".into(),
+                ..valid.clone()
+            },
+            SessionDetail {
+                cwd: "/".repeat(MAX_CWD + 1),
+                ..valid.clone()
+            },
+        ] {
+            assert!(Message::SessionDetails(vec![bad]).encode().is_err());
+        }
+
+        let too_many = (0..=MAX_SESSIONS)
+            .map(|i| SessionDetail {
+                name: format!("s{i}").parse().unwrap(),
+                ..valid.clone()
+            })
+            .collect();
+        assert!(Message::SessionDetails(too_many).encode().is_err());
     }
 }
