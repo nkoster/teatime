@@ -435,6 +435,16 @@ async fn resize_snapshots_reflow_completed_output_while_shell_is_idle() {
         .await;
     display.until(&mut peer, "resize-preserves-letters").await;
 
+    // The PTY can deliver the text before the line ending. Only completed
+    // lines above the cursor are eligible for reflow.
+    timeout(WAIT, async {
+        while display.terminal.screen().cursor_position() != (1, 0) {
+            display.apply(peer.receive().await);
+        }
+    })
+    .await
+    .expect("cursor did not advance past the completed line");
+
     peer.send(Message::Resize(narrow)).await;
     display.until_size(&mut peer, narrow).await;
     assert!(display.contents().contains("resize-preserves-letters"));
