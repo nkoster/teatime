@@ -56,13 +56,14 @@ mod callbacks;
 pub mod capture;
 mod cell;
 mod grid;
+mod keyboard;
 mod parser;
 mod perform;
 mod row;
 mod screen;
 mod term;
 
-pub use attrs::Color;
+pub use attrs::{Color, Underline};
 pub use callbacks::Callbacks;
 pub use cell::Cell;
 pub use parser::Parser;

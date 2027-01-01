@@ -1,0 +1,37 @@
+{
+  "source": {
+    "date": "2026-12-22",
+    "os": "Linux Mint 21.3",
+    "desktop": "Cinnamon",
+    "terminator": "2.1.1",
+    "vte": "0.68.0",
+    "pango": "1.50.6",
+    "cairo": "1.16.0",
+    "freetype": "2.11.1",
+    "screenshot_sha256": "a480e0d9d1b65679c8217b5a522ba5f25c1686fd0427293d141aeb77e91782c7",
+    "crop_xywh_px": [56, 72, 396, 23]
+  },
+  "text": "## Dit is termeniator font rendering",
+  "font": {
+    "family": "Fira Mono for Powerline",
+    "style": "Regular",
+    "file": "FuraMono-Regular Powerline.otf",
+    "face_index": 0,
+    "sha256": "0ec545673b102dfe637f52b07aec1d4692228d938e330554d3eff2afc99b74b1",
+    "size_pt": 14,
+    "dpi": 96,
+    "size_26_6_px": 1195
+  },
+  "cell_width_px": 11,
+  "cell_height_px": 23,
+  "baseline_px": 18,
+  "foreground": "#AAAAAA",
+  "background": "#000000",
+  "opacity": 1.0,
+  "antialiasing": "rgba",
+  "subpixel_order": "horizontal RGB",
+  "hint_style": "slight",
+  "freetype_load_target": "light",
+  "lcd_filter": "default",
+  "rgb8_sha256": "1f0f10e5d56f18b93930a08d449e81f72478089756918663b59a23d2397adaa6"
+}

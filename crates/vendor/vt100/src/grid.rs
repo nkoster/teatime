@@ -1,6 +1,8 @@
 use crate::term::BufWrite as _;
 use alloc::{collections::VecDeque, string::String, sync::Arc, vec::Vec};
 
+mod reflow;
+
 #[derive(Clone, Debug)]
 pub struct Grid {
     size: Size,

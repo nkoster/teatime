@@ -34,10 +34,18 @@ do-install:
 	${INSTALL_PROGRAM} ${CARGO_TARGET_DIR}/${_TEATIME_PROFILE}/teatime ${STAGEDIR}${PREFIX}/bin
 	${INSTALL_PROGRAM} ${CARGO_TARGET_DIR}/${_TEATIME_PROFILE}/teatimed ${STAGEDIR}${PREFIX}/bin
 	${MKDIR} ${STAGEDIR}${PREFIX}/share/applications \
-		${STAGEDIR}${PREFIX}/share/icons/hicolor/128x128/apps
+		${STAGEDIR}${PREFIX}/share/icons/hicolor/128x128/apps \
+		${STAGEDIR}${PREFIX}/share/icons/hicolor/scalable/apps
 	${INSTALL_DATA} ${WRKSRC}/packaging/linux/io.teatime.Terminal.desktop \
 		${STAGEDIR}${PREFIX}/share/applications
 	${INSTALL_DATA} ${WRKSRC}/packaging/linux/io.teatime.Terminal.png \
 		${STAGEDIR}${PREFIX}/share/icons/hicolor/128x128/apps
+	${INSTALL_DATA} ${WRKSRC}/packaging/linux/io.teatime.Terminal.svg \
+		${STAGEDIR}${PREFIX}/share/icons/hicolor/scalable/apps
+.for size in 16 22 24 32 48 64 256 512
+	${MKDIR} ${STAGEDIR}${PREFIX}/share/icons/hicolor/${size}x${size}/apps
+	${INSTALL_DATA} ${WRKSRC}/packaging/linux/icons/${size}x${size}/io.teatime.Terminal.png \
+		${STAGEDIR}${PREFIX}/share/icons/hicolor/${size}x${size}/apps
+.endfor
 
 .include <bsd.port.mk>

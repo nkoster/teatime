@@ -3,13 +3,13 @@ use std::{
     io,
     os::{
         fd::AsRawFd,
-        unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt},
+        unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt},
     },
     path::{Path, PathBuf},
     time::Duration,
 };
 
-use teatime_unix::{cvt, effective_uid};
+use teatime_unix::{bind_private_socket, cvt, effective_uid};
 use tokio::{
     net::{UnixListener, UnixStream},
     time::timeout,
@@ -98,16 +98,14 @@ impl Socket {
             Err(error) => return Err(error),
         }
 
-        let listener = UnixListener::bind(path)?;
+        let listener = bind_private_socket(path)?;
         let metadata = fs::symlink_metadata(path)?;
-        let socket = Self {
+        Ok(Self {
             listener,
             path: path.to_owned(),
             identity: (metadata.dev(), metadata.ino()),
             _lease: lease,
-        };
-        fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
-        Ok(socket)
+        })
     }
 }
 

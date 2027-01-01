@@ -19,7 +19,13 @@ The daemon and headless client have no font dependencies.
 
 Fontique chooses the preferred face within a family. Teatime checks the
 file size, table bounds, layout metrics, character map and fixed-pitch flag
-for each selectable face. Keep the collection index with the file and
+for each selectable face. When the flag is zero, use the preferred cmap
+subtable to look up all 95 printable ASCII characters. Each must map to
+a nonzero, in-range glyph with the same positive horizontal advance as
+space. This admits Fira Mono for Powerline with its wider symbols. Missing
+or malformed required tables still fail validation.
+
+Keep the collection index with the file and
 repeat validation on selection because the file may have changed.
 Use the weight axis first. For static bold, look up the selected face's
 typographic and legacy family names, then match style and width and choose

@@ -13,7 +13,6 @@ use std::{
 
 use teatime_protocol::{
     ErrorCode, HyperlinkSpan, Message, PaneInput, ScrollbackPage, ScrollbackPosition, Size,
-    pane_key_bytes,
 };
 use tokio::{
     sync::{mpsc, oneshot, watch},
@@ -23,29 +22,20 @@ use tokio::{
 use crate::{
     Fault,
     pty::{Pty, status_code},
-    terminal::{SearchOutcome, Terminal},
+    terminal::{HistoryChunk, HistoryRequest, SearchOutcome, Terminal},
 };
 
+pub(super) const DISPLAY_QUEUE: usize = 16;
 const MAX_PENDING_INPUT: usize = 32 * 1024;
 const MAX_ATTACHMENTS: usize = 8;
 const PTY_CHUNK: usize = 8192;
 const PTY_CLOSE_GRACE: Duration = Duration::from_millis(250);
 const SYNCHRONIZED_OUTPUT_TIMEOUT: Duration = Duration::from_millis(250);
 
-pub enum RowSource {
-    Scrollback,
-    Capture { history: bool },
-}
-
 pub enum Command {
     Attach {
-        id: u64,
-        size: Size,
-        shared: bool,
-        meta: bool,
-        events: mpsc::Sender<Message>,
+        client: Attachment,
         done: oneshot::Sender<Result<(), Fault>>,
-        lagging: oneshot::Sender<()>,
     },
     Input(u64, Vec<u8>),
     Resize(u64, Size),
@@ -53,8 +43,12 @@ pub enum Command {
     Disconnected,
     WorkingDirectory(oneshot::Sender<Option<File>>),
     History(u16, oneshot::Sender<String>),
-    ReadRows {
-        source: RowSource,
+    ReadHistory {
+        request: HistoryRequest,
+        reply: oneshot::Sender<Option<HistoryChunk>>,
+    },
+    Capture {
+        history: bool,
         offset: u32,
         limit: u16,
         reply: oneshot::Sender<(u32, u32, Vec<String>)>,
@@ -77,17 +71,46 @@ pub enum Command {
     },
 }
 
-struct Attachment {
+pub(super) struct Attachment {
     id: u64,
     seq: u64,
     size: Size,
     shared: bool,
     meta: bool,
     events: mpsc::Sender<Message>,
+    exit: mpsc::OwnedPermit<Message>,
     lagging: oneshot::Sender<()>,
 }
 
 impl Attachment {
+    pub(super) fn channel(
+        id: u64,
+        size: Size,
+        shared: bool,
+        meta: bool,
+        lagging: oneshot::Sender<()>,
+        display_capacity: usize,
+    ) -> io::Result<(Self, mpsc::Receiver<Message>)> {
+        // Reserve capacity before the first snapshot. Exit joins the FIFO only
+        // when sent, after all queued display frames, without waiting on the peer.
+        let (events, receiver) = mpsc::channel(display_capacity + 1);
+        let exit = events
+            .clone()
+            .try_reserve_owned()
+            .map_err(|_| io::Error::other("could not reserve attachment exit slot"))?;
+        let client = Self {
+            id,
+            seq: 0,
+            size,
+            shared,
+            meta,
+            events,
+            exit,
+            lagging,
+        };
+        Ok((client, receiver))
+    }
+
     fn enqueue(self, message: Message) -> Option<Self> {
         match self.events.try_send(message) {
             Ok(()) => Some(self),
@@ -152,13 +175,15 @@ impl Session {
                 "pane has an exclusive attachment",
             ));
         }
+        let key_bytes;
         let (prefix, bytes, suffix): (&[u8], &[u8], &[u8]) = match &input {
-            PaneInput::Key(key) => (
-                b"",
-                pane_key_bytes(key, self.terminal.application_cursor())
-                    .ok_or_else(|| Fault::new(ErrorCode::Invalid, "unknown pane key"))?,
-                b"",
-            ),
+            PaneInput::Key(key) => {
+                key_bytes = self
+                    .terminal
+                    .pane_key(key)
+                    .ok_or_else(|| Fault::new(ErrorCode::Invalid, "unknown pane key"))?;
+                (b"", &key_bytes, b"")
+            }
             PaneInput::Text(text) if self.terminal.bracketed_paste() => {
                 (b"\x1b[200~", text.as_bytes(), b"\x1b[201~")
             }
@@ -349,7 +374,7 @@ impl Session {
 
     fn broadcast_exit(&mut self, status: i32) {
         for client in std::mem::take(&mut self.attachments) {
-            let _ = client.events.try_send(Message::Exit(status));
+            client.exit.send(Message::Exit(status));
         }
         self.sync_count();
     }
@@ -417,23 +442,12 @@ pub async fn run(
                 }
             }
             command = commands.recv() => match command {
-                Some(Command::Attach { id, size, shared, meta, events, done, lagging }) => {
+                Some(Command::Attach { client, done }) => {
                     if !done.is_closed() {
                         let result = if closing.is_some() {
                             Err(Fault::new(ErrorCode::System, "PTY is closing"))
                         } else {
-                            session.attach(
-                                Attachment {
-                                    id,
-                                    seq: 0,
-                                    size,
-                                    shared,
-                                    meta,
-                                    events,
-                                    lagging,
-                                },
-                                &pty,
-                            )
+                            session.attach(client, &pty)
                         };
                         session.reconcile_size(|size| resize_pty(&pty, size));
                         let _ = done.send(result);
@@ -472,13 +486,14 @@ pub async fn run(
                         let _ = reply.send(session.terminal.history(lines));
                     }
                 }
-                Some(Command::ReadRows { source, offset, limit, reply }) => {
+                Some(Command::ReadHistory { request, reply }) => {
                     if !reply.is_closed() {
-                        let rows = match source {
-                            RowSource::Scrollback => session.terminal.scrollback_slice(offset, limit),
-                            RowSource::Capture { history } => session.terminal.capture(offset, limit, history),
-                        };
-                        let _ = reply.send(rows);
+                        let _ = reply.send(session.terminal.read_history(request));
+                    }
+                }
+                Some(Command::Capture { history, offset, limit, reply }) => {
+                    if !reply.is_closed() {
+                        let _ = reply.send(session.terminal.capture(offset, limit, history));
                     }
                 }
                 Some(Command::ReadScrollbackPage { position, before, limit, reply }) => {
@@ -561,20 +576,50 @@ mod tests {
     use super::*;
 
     fn subscriber(id: u64, size: Size, capacity: usize) -> (Attachment, mpsc::Receiver<Message>) {
-        let (events, receiver) = mpsc::channel(capacity);
         let (lagging, _) = oneshot::channel();
-        (
-            Attachment {
-                id,
-                seq: 0,
-                size,
-                shared: true,
-                meta: true,
-                events,
-                lagging,
-            },
-            receiver,
-        )
+        Attachment::channel(id, size, true, true, lagging, capacity).unwrap()
+    }
+
+    #[test]
+    fn exit_follows_the_snapshot_that_fills_the_display_queue() {
+        let size = Size::DEFAULT;
+        let (lagging, mut lagged) = oneshot::channel();
+        let (client, mut reader) =
+            Attachment::channel(1, size, true, true, lagging, DISPLAY_QUEUE).unwrap();
+        let mut session = Session {
+            terminal: Terminal::with_scrollback(size, 0),
+            size,
+            attachments: vec![client],
+            attachment_count: Arc::new(AtomicU16::new(1)),
+            input: VecDeque::new(),
+        };
+
+        for _ in 1..DISPLAY_QUEUE {
+            session.display(false, "x".into());
+        }
+        session.display(true, session.terminal.snapshot());
+        assert_eq!(reader.capacity(), 0);
+        session.broadcast_exit(42);
+
+        // An eviction signal would cancel the socket writer before it drains.
+        assert_eq!(lagged.try_recv(), Err(oneshot::error::TryRecvError::Closed));
+        let last = DISPLAY_QUEUE as u64;
+        for expected in 1..last {
+            assert!(matches!(
+                reader.try_recv(),
+                Ok(Message::Update { seq, .. }) if seq == expected
+            ));
+        }
+        assert!(matches!(
+            reader.try_recv(),
+            Ok(Message::Snapshot { seq, .. }) if seq == last
+        ));
+        assert_eq!(reader.try_recv(), Ok(Message::Exit(42)));
+        assert_eq!(
+            reader.try_recv(),
+            Err(mpsc::error::TryRecvError::Disconnected)
+        );
+        assert_eq!(session.attachment_count.load(Ordering::Relaxed), 0);
     }
 
     #[test]

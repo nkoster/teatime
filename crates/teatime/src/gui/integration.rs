@@ -6,7 +6,6 @@ use std::{
 };
 
 use eframe::egui;
-use teatime_config::config::Icon;
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
 use teatime_unix::paths::absolute_env;
 use teatime_unix::paths::user_home;
@@ -14,8 +13,71 @@ use tokio::{process::Command, runtime::Handle};
 
 #[cfg(target_os = "linux")]
 mod x11_activation;
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+mod x11_icon;
 
-const ORIGINAL: &[u8] = include_bytes!("../../../../packaging/linux/io.teatime.Terminal.png");
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+pub(super) use x11_icon::WindowIcons;
+
+const CLASSIC_ICON: &[u8] = include_bytes!("../../../../packaging/linux/io.teatime.Terminal.png");
+const ICON_16: &[u8] =
+    include_bytes!("../../../../packaging/linux/icons/16x16/io.teatime.Terminal.png");
+const ICON_22: &[u8] =
+    include_bytes!("../../../../packaging/linux/icons/22x22/io.teatime.Terminal.png");
+const ICON_24: &[u8] =
+    include_bytes!("../../../../packaging/linux/icons/24x24/io.teatime.Terminal.png");
+const ICON_32: &[u8] =
+    include_bytes!("../../../../packaging/linux/icons/32x32/io.teatime.Terminal.png");
+const ICON_48: &[u8] =
+    include_bytes!("../../../../packaging/linux/icons/48x48/io.teatime.Terminal.png");
+const ICON_64: &[u8] =
+    include_bytes!("../../../../packaging/linux/icons/64x64/io.teatime.Terminal.png");
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+const ICON_256: &[u8] =
+    include_bytes!("../../../../packaging/linux/icons/256x256/io.teatime.Terminal.png");
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+const ICON_512: &[u8] =
+    include_bytes!("../../../../packaging/linux/icons/512x512/io.teatime.Terminal.png");
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+const ICON_SVG: &[u8] = include_bytes!("../../../../packaging/linux/io.teatime.Terminal.svg");
+
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+pub(super) const WINDOW_ICONS: &[&[u8]] = &[
+    ICON_16,
+    ICON_22,
+    ICON_24,
+    ICON_32,
+    ICON_48,
+    ICON_64,
+    CLASSIC_ICON,
+];
+
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+const DESKTOP_ICONS: &[(&str, &[u8])] = &[
+    ("icons/hicolor/16x16/apps/io.teatime.Terminal.png", ICON_16),
+    ("icons/hicolor/22x22/apps/io.teatime.Terminal.png", ICON_22),
+    ("icons/hicolor/24x24/apps/io.teatime.Terminal.png", ICON_24),
+    ("icons/hicolor/32x32/apps/io.teatime.Terminal.png", ICON_32),
+    ("icons/hicolor/48x48/apps/io.teatime.Terminal.png", ICON_48),
+    ("icons/hicolor/64x64/apps/io.teatime.Terminal.png", ICON_64),
+    (
+        "icons/hicolor/128x128/apps/io.teatime.Terminal.png",
+        CLASSIC_ICON,
+    ),
+    (
+        "icons/hicolor/256x256/apps/io.teatime.Terminal.png",
+        ICON_256,
+    ),
+    (
+        "icons/hicolor/512x512/apps/io.teatime.Terminal.png",
+        ICON_512,
+    ),
+    (
+        "icons/hicolor/scalable/apps/io.teatime.Terminal.svg",
+        ICON_SVG,
+    ),
+];
+
 const ACTIVATION_TIMEOUT: Duration = Duration::from_millis(250);
 
 #[derive(Default)]
@@ -113,19 +175,35 @@ fn browser_command(uri: &str, token: Option<&str>) -> Command {
     command
 }
 
-pub fn icon(variant: Icon) -> io::Result<Arc<egui::IconData>> {
-    let mut icon = eframe::icon_data::from_png_bytes(ORIGINAL).map_err(io::Error::other)?;
-    for [red, green, blue, _] in icon.rgba.as_chunks_mut::<4>().0 {
-        match variant {
-            Icon::Classic => break,
-            Icon::Midnight => std::mem::swap(green, blue),
-            Icon::Porcelain => {
-                let shade = 255 - *green;
-                [*red, *green, *blue] = [shade, shade.saturating_sub(12), shade.saturating_sub(23)];
-            }
-        }
+pub fn icon() -> io::Result<Arc<egui::IconData>> {
+    eframe::icon_data::from_png_bytes(CLASSIC_ICON)
+        .map(Arc::new)
+        .map_err(io::Error::other)
+}
+
+pub fn icon_bucket_for_pixels(physical_px: u32) -> u32 {
+    match physical_px {
+        0..=18 => 16,
+        19..=23 => 22,
+        24..=28 => 24,
+        29..=40 => 32,
+        41..=56 => 48,
+        57..=96 => 64,
+        _ => 128,
     }
-    Ok(Arc::new(icon))
+}
+
+pub fn icon_for_pixels(physical_px: u32) -> io::Result<egui::IconData> {
+    let bytes = match icon_bucket_for_pixels(physical_px) {
+        16 => ICON_16,
+        22 => ICON_22,
+        24 => ICON_24,
+        32 => ICON_32,
+        48 => ICON_48,
+        64 => ICON_64,
+        _ => CLASSIC_ICON,
+    };
+    eframe::icon_data::from_png_bytes(bytes).map_err(io::Error::other)
 }
 
 pub fn is_wayland() -> bool {
@@ -183,8 +261,63 @@ pub fn install_cli() -> io::Result<String> {
 }
 
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
-pub fn install_desktop(variant: Icon) -> io::Result<String> {
-    use image::{ExtendedColorType, ImageEncoder};
+fn install_icon_file(path: &std::path::Path, contents: &[u8]) -> io::Result<()> {
+    use std::io::Write;
+
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    match path.symlink_metadata() {
+        Ok(meta) => {
+            if !meta.is_file() {
+                return Err(io::Error::other(format!(
+                    "{}: refusing to replace non-regular file",
+                    path.display()
+                )));
+            }
+            if meta.len() == contents.len() as u64 && fs::read(path)? == contents {
+                return Ok(());
+            }
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(io::Error::other(format!("{}: {error}", path.display()))),
+    }
+
+    let parent = path
+        .parent()
+        .ok_or_else(|| io::Error::other(format!("{}: missing parent directory", path.display())))?;
+    let name = path
+        .file_name()
+        .and_then(|value| value.to_str())
+        .unwrap_or("icon");
+    let pid = std::process::id();
+    for attempt in 0..32u32 {
+        let staging = parent.join(format!(".{name}.{pid}.{attempt}.tmp"));
+        match fs::File::create_new(&staging) {
+            Ok(mut file) => {
+                if let Err(error) = file.write_all(contents).and_then(|()| file.sync_all()) {
+                    let _ = fs::remove_file(&staging);
+                    return Err(error);
+                }
+                drop(file);
+                if let Err(error) = fs::rename(&staging, path) {
+                    let _ = fs::remove_file(&staging);
+                    return Err(io::Error::other(format!("{}: {error}", path.display())));
+                }
+                return Ok(());
+            }
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(io::Error::other(format!("{}: {error}", staging.display()))),
+        }
+    }
+    Err(io::Error::other(format!(
+        "{}: could not create staging file",
+        path.display()
+    )))
+}
+
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+pub fn install_desktop() -> io::Result<String> {
     use std::{io::Write, path::Path};
 
     fn install(path: &Path, contents: &[u8]) -> io::Result<()> {
@@ -232,33 +365,11 @@ pub fn install_desktop(variant: Icon) -> io::Result<String> {
             _ => escaped.push(ch),
         }
     }
-    let icon_name = match variant {
-        Icon::Classic => "io.teatime.Terminal",
-        Icon::Midnight => "io.teatime.Terminal-midnight",
-        Icon::Porcelain => "io.teatime.Terminal-porcelain",
-    };
-    let bytes = if variant == Icon::Classic {
-        ORIGINAL.to_vec()
-    } else {
-        let icon = icon(variant)?;
-        let mut bytes = Vec::new();
-        image::codecs::png::PngEncoder::new(&mut bytes)
-            .write_image(
-                &icon.rgba,
-                icon.width,
-                icon.height,
-                ExtendedColorType::Rgba8,
-            )
-            .map_err(io::Error::other)?;
-        bytes
-    };
     let entry = include_str!("../../../../packaging/linux/io.teatime.Terminal.desktop")
-        .replace("Exec=teatime gui", &format!("Exec=\"{escaped}\" gui"))
-        .replace("Icon=io.teatime.Terminal", &format!("Icon={icon_name}"));
-    install(
-        &data.join(format!("icons/hicolor/128x128/apps/{icon_name}.png")),
-        &bytes,
-    )?;
+        .replace("Exec=teatime gui", &format!("Exec=\"{escaped}\" gui"));
+    for (relative, contents) in DESKTOP_ICONS {
+        install_icon_file(&data.join(relative), contents)?;
+    }
     install(&launcher, entry.as_bytes())?;
     Ok(format!(
         "Desktop launcher installed at {}",
@@ -287,16 +398,97 @@ mod tests {
     }
 
     #[test]
-    fn window_icons_decode_with_expected_dimensions_and_colors() {
-        for variant in [Icon::Classic, Icon::Midnight, Icon::Porcelain] {
-            let decoded = icon(variant).expect("embedded icon should decode");
-            assert_eq!((decoded.width, decoded.height), (128, 128));
-            assert_eq!(decoded.rgba.len(), 128 * 128 * 4);
-            assert_eq!(decoded.rgba[3], 0, "corners should remain transparent");
-        }
-
-        let classic = icon(Icon::Classic).expect("classic icon should decode");
+    fn window_icon_uses_classic_colors_and_transparent_corners() {
+        let classic = icon().expect("embedded icon should decode");
+        assert_eq!((classic.width, classic.height), (128, 128));
+        assert_eq!(classic.rgba.len(), 128 * 128 * 4);
+        assert_eq!(classic.rgba[3], 0, "corners should remain transparent");
         let bg = (15 * 128 + 64) * 4;
         assert_eq!(&classic.rgba[bg..bg + 4], &[147, 51, 234, 255]);
+    }
+
+    #[test]
+    fn icon_for_pixels_selects_matching_optically_tuned_size() {
+        for (requested, expected) in [
+            (16, 16),
+            (22, 22),
+            (24, 24),
+            (32, 32),
+            (44, 48),
+            (64, 64),
+            (128, 128),
+        ] {
+            let decoded = icon_for_pixels(requested).expect("bucket icon should decode");
+            assert_eq!((decoded.width, decoded.height), (expected, expected));
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    #[test]
+    fn desktop_icon_set_has_expected_sizes_and_brand_colors() {
+        let expected = [
+            (16, ICON_16),
+            (22, ICON_22),
+            (24, ICON_24),
+            (32, ICON_32),
+            (48, ICON_48),
+            (64, ICON_64),
+            (128, CLASSIC_ICON),
+            (256, ICON_256),
+            (512, ICON_512),
+        ];
+        for (size, bytes) in expected {
+            let decoded = eframe::icon_data::from_png_bytes(bytes)
+                .unwrap_or_else(|error| panic!("{size}x{size} icon should decode: {error}"));
+            assert_eq!((decoded.width, decoded.height), (size, size));
+            assert_eq!(
+                decoded.rgba[3], 0,
+                "{size}x{size} top-left corner should remain transparent"
+            );
+            let mut has_purple = false;
+            let mut has_black = false;
+            let mut has_green = false;
+            for &px in decoded.rgba.as_chunks::<4>().0 {
+                if px == [147, 51, 234, 255] {
+                    has_purple = true;
+                } else if px == [0, 0, 0, 255] {
+                    has_black = true;
+                } else if px[3] == 255 && px[1] >= 200 && px[0] <= 60 && px[2] <= 60 {
+                    has_green = true;
+                }
+            }
+            assert!(has_purple, "{size}x{size} icon should contain purple tile");
+            assert!(has_black, "{size}x{size} icon should contain black teapot");
+            assert!(has_green, "{size}x{size} icon should contain green prompt");
+        }
+        let svg = std::str::from_utf8(ICON_SVG).expect("SVG icon should be valid UTF-8");
+        assert!(svg.contains("<svg") && svg.contains("#9333EA"));
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    #[test]
+    fn install_icon_file_updates_existing_and_refuses_symlinks() {
+        let root = std::env::temp_dir().join(format!(
+            "teatime-icon-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let target = root.join("icons/hicolor/16x16/apps/io.teatime.Terminal.png");
+        install_icon_file(&target, b"old-icon").expect("initial install should succeed");
+        assert_eq!(fs::read(&target).unwrap(), b"old-icon");
+
+        install_icon_file(&target, b"new-icon").expect("updating regular icon should succeed");
+        assert_eq!(fs::read(&target).unwrap(), b"new-icon");
+
+        let link = root.join("symlink.png");
+        std::os::unix::fs::symlink(&target, &link).expect("symlink creation should succeed");
+        let err = install_icon_file(&link, b"evil").expect_err("symlink replacement must fail");
+        assert!(err.to_string().contains("non-regular file"));
+        assert_eq!(fs::read(&target).unwrap(), b"new-icon");
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

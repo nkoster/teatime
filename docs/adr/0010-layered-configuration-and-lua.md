@@ -17,8 +17,10 @@ graphics.
 Defaults, JSON and then Lua determine the effective configuration. The GUI keeps
 a JSON draft and applies accepted Lua declarations to it for live presentation.
 JSON edits use the existing optimistic check under a file lock with atomic
-replacement. Schema v3 adds the icon, font family and mouse reporting options.
-Old configuration schemas load with defaults for the new fields. Standalone
+replacement. Schema v3 introduced icon, font family and mouse reporting
+options. Windows and desktop launchers now share the Classic icon. Both JSON
+and Lua loaders discard the retired `appearance.icon` key before validation
+so existing configurations still load without a schema change. Standalone
 theme files retain their version.
 
 Each evaluation uses a fresh `mlua` VM with vendored Lua 5.4. The text chunk runs
@@ -31,7 +33,8 @@ approximately 200,000 instructions. Rust conversion separately caps declaration
 count (256), copied data (512 KiB) and nesting (12 levels). The normal schema
 limits still apply to merged bindings, remote hosts and themes.
 
-The existing GUI polling checks both JSON and Lua every 500 ms. A reload
+The [desktop watcher](0031-idle-repaints.md) checks both JSON and Lua
+in the background every 500 ms. A reload
 validates a complete candidate before replacing active preferences. Views and
 attachments retain their identities. The same reload path serves the action
 dispatcher and settings window.

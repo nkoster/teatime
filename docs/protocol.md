@@ -53,8 +53,18 @@ capacity, retention and frame sizes.
 | 39 | S → C | ScrollbackPage: oldest retained line u64, first live line u64, first returned line u64, row_count u16 (0–512), then rows (len u16, UTF-8 ANSI display stream to render on an independent single-row grid) |
 | 40 | C → S | NewFrom: name_len u8, name, source PaneTarget |
 | 41 | S → C | AttachedPane: nonzero pane_id u32 |
+| 42 | S → C | ScrollbackPage with wrap widths. Same fields as tag 39 followed by row_count u16 values in row order (0 for no continuation, 1–1000 for the original wrap width in cells) |
 
 ## Capability negotiation
+
+Protocol v1 relies on the [transport](security.md#known-risks-and-limitations)
+for peer authentication and on SSH for encryption and integrity over the
+network. The frames themselves provide none of these protections.
+
+Capabilities select features for one connection. Any client admitted to
+the daemon socket can request any supported bit, including `AGENT_IO` and
+`SERVER_CONTROL`. Omitting bits from Hello cannot restrict future connections.
+The daemon has no per-session access list or read-only client role.
 
 Hello and Welcome are required on every connection. The client must advertise
 bit 0, the ANSI display format. The following bits are optional.
@@ -67,7 +77,12 @@ bit 0, the ANSI display format. The following bits are optional.
 - bit 6 (`TERMINAL_META`) for out-of-band sanitized OSC 2 titles and OSC 8 hyperlinks (tag 35),
 - bit 7 (`AGENT_IO`) for attached or detached pane capture and one-shot input (tags 36–37),
 - bit 8 (`SCROLLBACK_PAGE`) for anchored scrollback pages (tags 38–39),
-- bit 9 (`WORKING_DIRECTORY`) for session creation from a source pane and attachment pane IDs (tags 40–41).
+- bit 9 (`WORKING_DIRECTORY`) for session creation from a source pane and attachment pane IDs (tags 40–41),
+- bit 10 (`HISTORY_STREAM`) with bit 5 for one anchored history range across multiple responses (tags 31–32),
+- bit 11 (`SCROLLBACK_WRAPS`) with bit 8 for scrollback pages with wrap widths (tags 38 and 42),
+- bit 12 (`EXTENDED_SGR`) for underline styles and colors (tags 13, 14, 32, 39 and 42),
+- bit 13 (`KEYBOARD_MODES`) for clients encoding key events (tags 13 and 14),
+- bit 14 (`ALTERNATE_SCREEN`) for clients that rebuild a fresh display on every snapshot (tag 13).
 
 Welcome advertises supported requested bits. Unknown bits are
 ignored. Error codes are 1 invalid request, 2 incompatible version or
@@ -113,8 +128,10 @@ Attaching by name can now select a different shell.
 
 The client continues with `Input`, `Resize` or `Detach`. A successful `Detach`
 receives `Ok` and ends the connection. Neither detach nor connection loss
-terminates the shell. A shell exit may send `Exit` after any final display
-frames. Closing the last pane ends the session.
+terminates the shell. On shell exit, the daemon queues `Exit` after the final
+display frames for each remaining attachment. A reserved slot keeps the status
+in order even when the last frame fills the display queue. Closing the last
+pane ends the session.
 
 Up to 8 clients may share a pane when every attachment negotiates bit 3
 (`MULTI_ATTACH`). The daemon takes the minimum row count and minimum column
@@ -122,7 +139,9 @@ count independently across active attachments. It recomputes these dimensions on
 attach, resize, detach, disconnect and eviction of a client with a full display
 queue. When the dimensions change, the daemon resizes the PTY and terminal
 and sends each remaining client a replacement `Snapshot` at its next display
-sequence number. With no attachments the pane retains its last size until
+sequence number. The snapshot includes reflowed output above the active line
+on the primary screen. See [ADR 0029](adr/0029-primary-screen-reflow.md).
+With no attachments the pane retains its last size until
 the next attach. Clients that do not advertise
 `MULTI_ATTACH` keep exclusive single-attachment semantics (`ErrorCode::Attached`).
 
@@ -181,22 +200,38 @@ the daemon falls back to plain text for formatted rows over 16 KiB, cutting
 the plain text at a UTF-8 boundary if it still exceeds 16 KiB. Pagination
 preserves each stored row, including its formatting and any empty rows.
 
-The daemon returns the newest contiguous rows that fit, oldest first. A
-count below `min(limit, total_lines - actual_offset)` means the byte budget
-was reached. To continue, open a new connection and request the same target
-at `actual_offset + row_count` with the remaining limit. Prepend that older
-page to the previous result. Stop at the requested count or the oldest
-retained row. An empty slice is valid only at the end of history. Offsets
-are relative to each read, so pages join exactly while the pane and its
-history remain unchanged. See [ADR 0019](adr/0019-scrollback-slice-budget.md).
+Each slice contains the newest contiguous rows that fit, oldest first.
+A count below `min(limit, total_lines - actual_offset)` means the byte budget
+was reached. An empty slice is valid only at the end of history.
+
+With `HISTORY_STREAM` and `SCROLLBACK`, the daemon resolves the pane once
+and fixes the absolute interval on the first read. It sends the remaining
+slices on the same connection without further requests. Every slice uses
+the initial `total_lines` and the initial live edge. Each subsequent offset
+equals the previous actual offset plus its row count. The client prepends
+each older slice until it has `min(limit, total_lines - initial_actual_offset)`
+rows. There is no separate end marker. The daemon returns `Missing` if
+the pane closes, an unread row has been evicted or a resize restores history
+to the live grid during the stream. Discard all slices on
+error, early disconnect, changed total, unexpected offset, stalled progress
+or a row or count over its limit. The extension leaves `Capture` unchanged.
+See [ADR 0027](adr/0027-stable-history-and-unicode-search.md).
+
+With `SCROLLBACK` alone, the daemon sends one slice. To continue, open a
+new connection and request the same target at `actual_offset + row_count`
+with the remaining limit. Offsets are relative to each read. A changed
+total invalidates the result. A constant total cannot rule out eviction
+or a different active pane. See [ADR 0019](adr/0019-scrollback-slice-budget.md).
 
 `SearchQuery` searches retained scrollback rows first, then the live viewport.
-Case-sensitive substring searches match literal text. Case-insensitive
-substring searches lowercase each Unicode character in both the query and
-the row, treating `Σ`, `σ` and `ς` as equivalent. Neither mode normalizes
-composed and decomposed accents. Regex searches use the bounded linear-time
-regex engine's own case rules. Invalid or overly complex patterns return
-`ErrorCode::Invalid`.
+Case-sensitive substrings match literal text. Case-insensitive substring
+searches lowercase each Unicode character in the query and row, treating
+`Σ`, `σ` and `ς` as equivalent, then compare NFC text. Both `é` and
+`e` followed by U+0301 match either spelling. Queries consisting entirely
+of non-starters (nonzero canonical combining class) compare in NFD so an
+accent can still be found on its own. Regex searches use the bounded
+linear-time regex engine's own case rules. Invalid or overly complex
+patterns return `ErrorCode::Invalid`.
 
 Each `SearchHit` reports a global 0-based line coordinate (`0..total_scrollback`
 for scrollback, `total_scrollback..total_scrollback + screen_rows` for the live
@@ -207,7 +242,10 @@ the combining accent in `é` highlights the cell containing the `e`.
 `ScrollbackPageQuery` (tag 38) uses a single-request connection and requires
 bit 8 (`SCROLLBACK_PAGE`). Line numbers are pane-local and start at zero.
 Each row appended to the primary screen's history advances the first live
-line by one, including when the oldest history row is evicted. The server
+line by one, including when the oldest history row is evicted. A resize can
+move the live edge back by restoring recent rows to the screen. Earlier
+history keeps its line numbers. Clients should refresh cached pages spanning
+the live edge after a resize. The server
 clamps the requested position between the oldest retained line and the first
 live line, then includes up to the requested number of preceding rows.
 It returns up to `limit` consecutive rows, with
@@ -215,6 +253,63 @@ formatted history and live rows in a single snapshot.
 Oversized formatted rows can fall back to bounded plain text. The alternate
 screen returns an empty page with all three line numbers set to the first live
 line. Clients can fall back to `ScrollbackQuery` on older servers.
+
+When both bits 8 and 11 are negotiated, tag 38 receives tag 42. With bit 8
+alone it receives tag 39. In tag 42 each nonzero width marks an automatic
+wrap **after** that row, including a wrap from history into the live screen.
+The width must match the client's rendering width for the rows to join.
+A truncated row has width zero. The width list counts towards the 4 MiB
+response limit. Legacy pages carry no wrap information.
+
+## Active screen buffer
+
+With `ALTERNATE_SCREEN`, an alternate-screen `Snapshot` begins with exactly
+one `CSI ? 1049 h` (bytes `1b 5b 3f 31 30 34 39 68`) before the usual mode
+reset. A primary snapshot starts directly with the reset. The receiver
+creates a fresh primary screen for every snapshot and feeds the entire
+validated stream to its parser, including any prefix. Switching back to
+primary therefore needs no exit sequence.
+
+The daemon sends a replacement snapshot when the displayed buffer changes.
+The same rule applies to initial attachment, resize, synchronized redraws
+and plain-text fallback. The prefix counts toward the response limit.
+Reject all other buffer switches, including repeated or misplaced prefixes,
+prefixes in updates or history, and any prefix without negotiation.
+
+The desktop requests this capability on attach and reconnect. Physical TTY
+attachments manage their outer terminal independently and omit the bit.
+Without negotiation the daemon omits the prefix for both screens.
+See [ADR 0037](adr/0037-alternate-screen-snapshots.md).
+
+## Keyboard modes and text decoration
+
+The daemon interprets application requests and projects the resulting state
+to each attachment. Enable only the intersection of Hello and Welcome bits
+on the frame reader. Capabilities are independent on history connections.
+
+With `KEYBOARD_MODES`, a Snapshot or Update may include these absolute
+settings at the end of the display stream, in the order shown.
+
+| Sequence | Meaning |
+| --- | --- |
+| `CSI = 0 u` or `CSI = 1 u` | Disable or enable Kitty escape-code disambiguation |
+| `CSI > 4 ; N m` | Set xterm `modifyOtherKeys` to 0, 1 or 2 |
+
+Each snapshot starts with both settings off. A diff includes changes only.
+Kitty takes precedence while enabled. The daemon keeps up to 32 saved
+Kitty settings per screen, discards the oldest on overflow and resets on
+underflow. It handles queries and stack operations locally. Other Kitty
+flags remain zero. Neither history rows nor TTY attachments accept private
+keyboard settings. A mode-only update can have an empty ANSI body for a
+legacy client and still advances the sequence number.
+
+With `EXTENDED_SGR`, the projection may contain standalone SGR parameters
+`4:2` (double), `4:3` (curly), `4:4` (dotted), `4:5` (dashed),
+`58:5:I` (palette) or `58:2::R:G:B` (RGB). Each color component or index
+is a decimal byte. Without this bit the daemon substitutes single underlines
+and omits the explicit color. Numeric SGR 4/24, 9/29 and 59 select or clear
+underlining, select or clear strikethrough and reset underline color.
+The existing byte limits and plain-text fallbacks apply.
 
 ## Terminal metadata and synchronized output
 
@@ -254,8 +349,9 @@ attachment returns `Attached`. A successful acknowledgment confirms queueing.
 Clients must account for ambiguous delivery if the acknowledgment is lost.
 The key names are lowercase ASCII `enter`, `tab`, `escape`, `backspace`,
 `delete`, `page-up`, `page-down`, `up`, `down`, `left`, `right`,
-`home`, `end`, and `ctrl-a` through `ctrl-z`. The pane's current cursor
-mode determines cursor-key encoding. A text event contains 1–4084 UTF-8
+`home`, `end`, and `ctrl-a` through `ctrl-z`. The daemon encodes named keys
+using the pane's cursor and [keyboard modes](#keyboard-modes-and-text-decoration).
+A text event contains 1–4084 UTF-8
 bytes and excludes control characters and Unicode line and paragraph
 separators. The actor adds bracketed paste markers when that mode is active.
 
@@ -266,7 +362,8 @@ include the tag and exclude the four-byte length prefix.
 The receiver checks the length and tag before allocating the body. The daemon
 gives Hello and the first request up to five seconds each. It allows idle
 attachments and applies a five-second completion deadline once it starts reading
-a frame. It closes a stalled writer or an attachment whose output queue fills.
+a frame. It closes a stalled writer or an attachment whose next display
+message would exceed the queue limit.
 Such a close can interrupt a frame in flight. Each replacement frame resets
 display attributes, cursor and supported input modes before redrawing. Display
 streams are generated from the server-owned terminal state.
@@ -278,7 +375,10 @@ account's Unix socket. Reconnection performs a new Hello/Welcome and Attach
 or AttachPane exchange. Its initial Snapshot starts at sequence zero. The
 client discards pending input and previous projection sequence state when
 the transport drops. The snapshot shows the selected pane's current screen.
-Pane IDs can be reused after a daemon restart.
+Sequence numbers order frames within one attachment. They cannot establish
+that a new attachment reaches the original shell. A named session can
+change its active pane or be recreated, and a restarted daemon can reuse
+pane IDs. Protocol v1 has no persistent identity check across connections.
 
 Snapshot and Update contain complete ANSI projection operations. Valid
 sequences cover cursor position, cursor visibility and shape, erase display or

@@ -54,6 +54,12 @@ impl BasicFormattedCaptureState {
 pub struct RowContents<'a>(pub(crate) &'a crate::row::Row);
 
 impl RowContents<'_> {
+    /// Original width of a soft-wrapped row, including when captured after a resize.
+    #[must_use]
+    pub fn wrap_width(&self) -> Option<u16> {
+        self.0.wrap_width()
+    }
+
     /// Writes the contents of the row to the provided buffer, in the same
     /// format as [`Screen::contents_formatted_basic`].
     ///

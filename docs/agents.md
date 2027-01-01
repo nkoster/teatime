@@ -1,5 +1,21 @@
 # Using Teatime with agents
 
+## Session access
+
+**An agent running as you with access to the daemon socket can control
+all sessions on that daemon.** It can read other panes and their history,
+send commands, end sessions and stop the daemon. This applies even without
+installing the skills. A session name or pane ID selects a target. Teatime
+does not enforce a per-agent session list or a read-only role.
+
+Run less trusted agents under a separate Unix account with its own daemon.
+Keep your personal daemon and GUI control sockets and SSH credentials
+out of that account. If an agent only needs a transcript, share a reviewed
+excerpt. Captures can contain secrets and untrusted instructions printed
+by an application. See the [threat model](security.md#known-risks-and-limitations).
+
+## Install skills
+
 ```sh
 teatime skill setup --check --json
 teatime skill setup --agent codex --json
@@ -74,7 +90,9 @@ the value to preserve leading dashes. Pressing Enter is a separate
 `send-key` request. Input follows the terminal's current modes and fails
 if the pane has an exclusive attachment or its input queue is full. An
 acknowledgment confirms queueing, and a lost acknowledgment leaves delivery
-unknown. Use capture to check the pane before repeating an input.
+unknown. After a disconnect, check the session layout again and inspect
+the current pane before retrying. Pane IDs can be reused after a daemon
+restart. Avoid repeating a command if you cannot confirm its outcome.
 
 Refer to [configuration migration](configuration.md) and
 [remote host setup](remote.md) for the workflows embedded in the skills.

@@ -26,6 +26,29 @@ by any attached client. For example, 30 × 100 and 40 × 80 share a 30 × 80
 terminal. A CLI attachment with `--exclusive` requires an unattached pane
 and blocks other attachments to that pane until it disconnects.
 
+## Rearranging panes
+
+When a tab shows two or more panes, hover over any pane to reveal a six-dot
+grip in its upper-right corner. Drag the grip with the left mouse button.
+The highlight shows where the dragged terminal will end up.
+
+- Drop in the center of another pane to swap the two terminals.
+- Drop in the outer quarter along an edge to place the terminal left,
+  right, above or below the target. The two panes share the target's space
+  equally after the old gap closes. In a corner, the nearest edge relative
+  to the pane's width and height wins. A tie favors left or right.
+
+Release to focus the moved terminal. To cancel, press Escape or release
+over the source, a divider or outside the pane area. Clicking the grip alone
+leaves focus unchanged. Hold Shift to select text beneath the grip.
+
+Dragging stays within the current tab and keeps local and SSH attachments
+open. In a split layout, each pane divides the space left over after fitting
+whole terminal rows between the top and bottom margins.
+
+Zooming a pane hides the grips. In scrollback, the scroll button takes
+priority if both controls cannot fit. See [ADR 0035](adr/0035-desktop-pane-drag.md).
+
 ## History and scrolling
 
 History, Find and scrolling follow the shell shown in the view, even when
@@ -44,6 +67,35 @@ dialog to the configured row count and the negotiated
 [history limits](architecture.md#operational-limits). Setting the count to
 zero disables the dialog. The daemon reads its retention setting at startup.
 Use the mouse wheel or **Shift+PageUp** to browse earlier retained rows.
+
+While scrolling back, the upper-right button shows how many rows you are
+above the bottom and how many rows are available. Click the counter or the
+down arrow to follow new output again. The button then disappears. The
+“Scroll to bottom” tooltip appears on hover only once per pane.
+
+With **Mouse reporting** enabled, scroll over a document in `less` or
+`glow -p` to navigate it without changing pane focus. Press **q** to return
+to the shell and scroll through its history again. Applications that request
+mouse tracking continue to receive wheel reports.
+
+For any alternate-screen application without mouse tracking, Teatime sends
+Up or Down arrows for unmodified vertical scrolling. An editor can move its
+cursor as a result. Each wheel line sends three arrows, with a limit of one
+screenful per event. Trackpad motion accumulates separately in each pane.
+Hold Shift to suppress the arrows or turn off **Mouse reporting**
+(`terminal.mouse_reporting`) to disable wheel forwarding. Primary-screen
+pagers such as `less -X` retain the usual scrollback behavior. This feature
+requires a daemon that supports [`ALTERNATE_SCREEN`](protocol.md#active-screen-buffer).
+
+With `HISTORY_STREAM`, the dialog and `teatime history` keep the same pane
+and rows while output continues. If the pane closes or an unread row
+expires, reopen History to request a fresh range. Older daemons can skip
+or repeat rows when output changes between replies.
+
+**Find** matches both spellings of accented text such as `café` during
+case-insensitive literal search. Highlights and excerpts use the original
+text. Case-sensitive search and regular expressions distinguish the two
+spellings.
 
 ## Launch and layout
 
@@ -77,7 +129,11 @@ press Escape to return to the terminal.
 
 ## Selection, paste and links
 
-Double-click a word or drag with the left mouse button to select terminal text.
+Double-click any part of a word to select it across visible rows where the
+terminal wrapped the text automatically. Copying keeps the word together.
+Spaces and explicit line breaks still separate words. In scrollback this
+requires a daemon with `SCROLLBACK_WRAPS` and the original wrap width.
+Drag with the left mouse button to select a range of terminal text.
 Selected cells swap their foreground and background colors, including ANSI
 colors. Turn off **Reverse selection colors** in **Settings → Themes** to use
 the theme's selection color.

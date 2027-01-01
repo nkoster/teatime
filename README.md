@@ -6,6 +6,7 @@
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Rust Edition 2024](https://img.shields.io/badge/Rust-edition%202024-orange?logo=rust)](Cargo.toml)
 [![Platform: Linux](https://img.shields.io/badge/platform-Linux%20%28x86__64%20%7C%20aarch64%29-lightgrey?logo=linux&logoColor=white)](.github/workflows/platforms.yml)
+[![GitHub Release](https://img.shields.io/github/v/release/nkoster/teatime?include_prereleases&logo=github)](https://github.com/nkoster/teatime/releases)
 
 **It's terminal o'clock!**
 
@@ -17,11 +18,11 @@ panes, and scrollback across local shells, remote SSH hosts, and AI coding agent
 
 No Electron. No tmux wrapper. Just one persistent workspace.
 
-![Teatime desktop running Neovim, OpenAI Codex, and Antigravity CLI in split panes](docs/assets/teatime-desktop.png)
+![Teatime desktop running OpenCode, Antigravity CLI, and Neovim in split panes](docs/assets/teatime-desktop.png)
 
-*Neovim, OpenAI Codex, and Antigravity CLI side by side in a single persistent Teatime workspace.*
+*OpenCode, Antigravity CLI, and Neovim side by side in a single persistent Teatime workspace.*
 
-- **Persistent by design:** Named sessions, windows, and split panes live in `teatimed` with their own PTYs and scrollback. Detach, close the window, or reconnect later right where you left off.
+- **Persistent by design:** Named sessions, windows, and split panes live in `teatimed` with their own PTYs and scrollback. Your shells keep running when you detach or close the window.
 - **Native desktop + headless CLI:** Native Wayland/X11 GUI with tabs, split panes, and a collapsible host sidebar, paired with a zero-graphics static musl binary for servers.
 - **Built for agents & automation:** Machine-readable JSON CLI, bounded pane capture and input, and built-in skill installers for Codex, Claude Code, Copilot, Gemini CLI, Antigravity, Cursor, and OpenCode.
 - **Your setup, your rules:** Hot-reloaded Lua config (`init.lua`), themes, and dry-run migration from tmux, Ghostty, or Herd.
@@ -35,9 +36,22 @@ For v0.1.5 and earlier, use the [direct Linux downloads](https://github.com/nkos
 The [installer](docs/packaging.md#linux-installer) requires newer release assets.
 Before updating, review [how to preserve running sessions and roll back](docs/packaging.md#upgrade-and-rollback).
 
+## Security
+
+**Your Unix account is the trust boundary.** Any process running as you
+with access to the daemon socket can read scrollback, send input and end
+sessions across that daemon. Use a separate Unix account for
+[agents](docs/agents.md#session-access) that should have limited access.
+After a [remote reconnect](docs/remote.md#test-and-attach), check which
+shell is active before entering sensitive data. See the
+[known risks and precautions](docs/security.md#known-risks-and-limitations).
+
 ## Run locally
 
-Build with stable Rust and launch the desktop app:
+Use stable Rust. On Linux the GUI build needs a C compiler, `pkg-config`,
+FreeType, Fontconfig and HarfBuzz. On Ubuntu install `libfreetype-dev`,
+`libfontconfig1-dev` and `libharfbuzz-dev`. See
+[Linux build dependencies](.github/workflows/platforms.yml) for the full list.
 
 ```sh
 cargo build --workspace

@@ -665,26 +665,41 @@ async fn cli_server_multiplexing_and_client_control_ipc() {
     assert!(fixture.call(&["server", "stop"]).status.success());
 }
 
-async fn history_with_replies(replies: &[(u32, u16, u32, &[&str])]) -> Output {
-    use teatime_protocol::{PaneTarget, SCROLLBACK};
+fn history_slice(offset: u32, total_lines: u32, rows: &[&str]) -> Message {
+    Message::ScrollbackSlice {
+        total_lines,
+        offset,
+        rows: rows.iter().map(|row| row.to_string()).collect(),
+    }
+}
+
+async fn history_with_replies(streaming: bool, replies: &[Message]) -> Output {
+    use teatime_protocol::{HISTORY_STREAM, PaneTarget, SCROLLBACK};
 
     let fixture = Fixture::new();
     let socket = fixture.0.join("history.sock");
     let listener = tokio::net::UnixListener::bind(&socket).unwrap();
     let server = async {
-        for &(offset, limit, total_lines, rows) in replies {
+        let mut received = 0u16;
+        let mut replies = replies.iter().peekable();
+        while replies.peek().is_some() {
             let (stream, _) = listener.accept().await.unwrap();
             let (read, mut write) = stream.into_split();
             let mut reader = FrameReader::new(read, Incoming::Requests);
-            assert!(matches!(
-                reader.read().await.unwrap(),
-                Some(Message::Hello { .. })
-            ));
+            let Some(Message::Hello { capabilities, .. }) = reader.read().await.unwrap() else {
+                panic!("expected handshake");
+            };
+            assert_ne!(capabilities & SCROLLBACK, 0);
+            if streaming {
+                assert_ne!(capabilities & HISTORY_STREAM, 0);
+            }
             write_frame(
                 &mut write,
                 &Message::Welcome {
                     version: VERSION,
-                    capabilities: ANSI_DISPLAY | SCROLLBACK,
+                    capabilities: ANSI_DISPLAY
+                        | SCROLLBACK
+                        | if streaming { HISTORY_STREAM } else { 0 },
                 },
             )
             .await
@@ -693,20 +708,19 @@ async fn history_with_replies(replies: &[(u32, u16, u32, &[&str])]) -> Output {
                 reader.read().await.unwrap(),
                 Some(Message::ScrollbackQuery {
                     target: PaneTarget::Pane(42),
-                    offset,
-                    limit,
+                    offset: 7 + u32::from(received),
+                    limit: 512 - received,
                 })
             );
-            write_frame(
-                &mut write,
-                &Message::ScrollbackSlice {
-                    total_lines,
-                    offset,
-                    rows: rows.iter().map(|row| row.to_string()).collect(),
-                },
-            )
-            .await
-            .unwrap();
+            for reply in replies.by_ref() {
+                write_frame(&mut write, reply).await.unwrap();
+                if let Message::ScrollbackSlice { rows, .. } = reply {
+                    received += rows.len() as u16;
+                }
+                if !streaming {
+                    break;
+                }
+            }
         }
     };
     let mut command = tokio::process::Command::from(fixture.command(&[
@@ -733,29 +747,63 @@ async fn history_with_replies(replies: &[(u32, u16, u32, &[&str])]) -> Output {
 #[tokio::test]
 async fn cli_history_joins_short_slices_from_newest_to_oldest() {
     let styled = "\x1b[32m界e\u{301}\x1b[0m";
-    let output = history_with_replies(&[
-        (7, 512, 11, &["", "last"]),
-        (9, 510, 11, &[styled]),
-        (10, 509, 11, &["first"]),
-    ])
-    .await;
-    assert!(output.status.success(), "{output:?}");
-    let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(result["offset"], 7);
-    assert_eq!(result["total_lines"], 11);
-    assert_eq!(
-        result["rows"],
-        serde_json::json!(["first", styled, "", "last"])
-    );
+    for streaming in [false, true] {
+        let output = history_with_replies(
+            streaming,
+            &[
+                history_slice(7, 11, &["", "last"]),
+                history_slice(9, 11, &[styled]),
+                history_slice(10, 11, &["first"]),
+            ],
+        )
+        .await;
+        assert!(output.status.success(), "{output:?}");
+        let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(result["offset"], 7);
+        assert_eq!(result["total_lines"], 11);
+        assert_eq!(
+            result["rows"],
+            serde_json::json!(["first", styled, "", "last"])
+        );
+    }
 }
 
 #[tokio::test]
 async fn cli_history_rejects_stalled_or_changed_ranges_without_partial_output() {
-    for (total, rows) in [(11, &[][..]), (12, &["older"][..])] {
-        let output = history_with_replies(&[(7, 512, 11, &["last"]), (8, 511, total, rows)]).await;
+    for streaming in [false, true] {
+        for reply in [
+            history_slice(8, 11, &[]),
+            history_slice(8, 12, &["older"]),
+            history_slice(7, 11, &["duplicate"]),
+            history_slice(8, 11, &["1", "2", "3", "4"]),
+        ] {
+            let output =
+                history_with_replies(streaming, &[history_slice(7, 11, &["last"]), reply]).await;
+            assert!(!output.status.success());
+            assert!(output.stdout.is_empty());
+            assert!(String::from_utf8_lossy(&output.stderr).contains("scrollback"));
+        }
+    }
+}
+
+#[tokio::test]
+async fn interrupted_history_stream_discards_rows_on_disconnect_or_missing_range() {
+    for missing in [false, true] {
+        let mut replies = vec![history_slice(7, 11, &["last"])];
+        if missing {
+            replies.push(Message::Error {
+                code: teatime_protocol::ErrorCode::Missing,
+                detail: "scrollback range unavailable".into(),
+            });
+        }
+        let output = history_with_replies(true, &replies).await;
         assert!(!output.status.success());
         assert!(output.stdout.is_empty());
-        assert!(String::from_utf8_lossy(&output.stderr).contains("scrollback"));
+        if missing {
+            assert!(
+                String::from_utf8_lossy(&output.stderr).contains("scrollback range unavailable")
+            );
+        }
     }
 }
 

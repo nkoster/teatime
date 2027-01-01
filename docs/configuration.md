@@ -8,11 +8,17 @@ JSON. `teatime config show` shows the effective configuration.
 
 The first launch opens a terminal with the built-in defaults. Existing
 configuration files remain compatible. Teatime ignores the former
-`onboarding_complete` field and drops it on the next settings save.
+`onboarding_complete` and `appearance.icon` fields and drops them on the
+next JSON save. It also ignores `appearance.icon` in `init.lua`.
 
 The interface defaults to the dark color scheme. Use **Settings → General →
 Color scheme** to choose Light or Automatic. The terminal uses its own
 `appearance.terminal_scheme` setting.
+
+Menus, tab titles and dialogs use the bundled Cantarell font. Light
+hinting aligns horizontal strokes to pixel rows while preserving the
+spacing between letters. This applies automatically at each display
+scale, independently of the selected terminal font and renderer.
 
 ## Terminal font
 
@@ -21,7 +27,9 @@ family or the built-in font. The selection applies to open panes and saves to
 `config.json`. To load a font from an absolute path, expand **Custom font file**.
 Font settings in `init.lua` take precedence.
 
-Choose a regular file of at most 16 MiB marked as monospaced. For a font
+Choose a regular file of at most 16 MiB. Teatime accepts a face marked
+as monospaced or one with an unset flag and the same positive advance
+for all 95 printable ASCII characters, including space. For a font
 collection, a custom path selects the first face. Use the installed family
 picker to select the preferred face by family. If the configured font
 cannot be loaded, the GUI reports the problem and uses the built-in font.
@@ -32,6 +40,37 @@ For glyphs missing from the
 selected font and bundled fonts, Teatime loads installed system fonts on
 demand. The selected monospace font determines the terminal grid. If no font
 provides a Braille pattern, Teatime draws it within the cell.
+
+### Experimental Linux terminal renderer
+
+The default renderer is egui. To try the Linux renderer with system
+preferences, start a fresh GUI process with
+`TEATIME_TEXT_RENDERER=freetype-auto target/release/teatime`.
+
+| Value | Terminal coverage |
+| --- | --- |
+| `freetype-auto` | Read Fontconfig and Xft preferences and check the current X11 output |
+| `freetype` | Always use grayscale |
+| `freetype-rgb` | Request horizontal RGB |
+| `freetype-bgr` | Request horizontal BGR |
+
+Use an explicit order only for a known panel. All modes use grayscale for
+translucency, fractional scaling, transformed outputs, conflicting panel
+orders, windows spanning displays and unknown geometry, including Wayland.
+A direct 200% X11 framebuffer can use LCD. The renderer reads system
+hinting and subpixel preferences at startup. Close existing GUI windows
+before switching settings. Server sessions persist.
+
+Set `TEATIME_TEXT_GAMMA` from `0.5` to `2.0` to adjust FreeType coverage
+independently of the interface. The default `1.0` preserves coverage.
+Smaller values make thin strokes heavier.
+
+The [prototype](adr/0026-linux-display-and-shaping.md) requires desktop
+OpenGL 3.3. It uses FreeType for regular ASCII and HarfBuzz for styled
+and complex outline text within the assigned cells. Color emoji, variable
+bold and unsupported clusters use egui. The integer grid may change the
+number of columns or rows. See the [reference test](../crates/teatime/tests/fixtures/fonts/README.md)
+for exact font size and spacing.
 
 ## Terminal cursor
 
@@ -56,9 +95,8 @@ teatime.config {
     toolbar = "left",
     padding = 4,
     auto_hide_tab_bar = false,
-    dark_theme = "Obsidian",
+    dark_theme = "Teatime",
     light_theme = "Paper",
-    icon = "midnight",
   },
   terminal = { font_family = "DejaVu Sans Mono", font_size = 16 },
   keybindings = { prefix = "Ctrl+A" },
@@ -91,8 +129,10 @@ teatime.remote { label = "Dev", host = "niels@dev.example.com" }
   merge key for entries from JSON and Lua.
 
 Only the Teatime API is available globally. Use local variables and functions
-for reuse. The file watcher checks both files, including replacement and
-removal. `client.config.reload` (`Ctrl+Shift+R` by default) reloads immediately.
+for reuse. The desktop checks both files in the background every 500 ms,
+including replacement and removal. Automatic reload waits while Settings
+has unsaved edits. `client.config.reload` (`Ctrl+Shift+R` by default) reloads
+immediately.
 If a reload fails, the GUI reports the source location and continues using its
 last accepted preferences and live terminal attachments. Server scrollback
 limits are applied when the daemon starts. Open attachments keep their
@@ -166,11 +206,12 @@ directives are reported as skipped.
 Teatime maps imported mouse preferences to graphical terminal mouse reporting.
 Font families resolve against the installed fonts visible to the graphical
 client. Teatime uses its bundled monospace font if the requested face is absent
-or unusable. Window icon support depends on the compositor.
+or unusable.
 
-Choose an application icon in **Settings → General**. **Settings → Advanced**
-can add a CLI symlink in `~/.local/bin` and install a Linux launcher under
-`$XDG_DATA_HOME`. Existing files at those destinations are preserved.
+Teatime uses the Classic icon for its windows and desktop launcher.
+**Settings → Advanced** can add a CLI symlink in `~/.local/bin` and install
+a Linux launcher under `$XDG_DATA_HOME`. Existing files at those destinations
+are preserved.
 
 Source formats are documented in the [tmux manual](https://www.man7.org/linux/man-pages/man1/tmux.1.html),
 [Ghostty configuration reference](https://ghostty.org/docs/config/reference),

@@ -33,11 +33,6 @@ options!(Scheme {
     Dark
 });
 options!(Interface { Classic, Glass });
-options!(Icon {
-    Classic,
-    Midnight,
-    Porcelain
-});
 options!(Toolbar {
     Above,
     Below,
@@ -82,7 +77,6 @@ pub struct Appearance {
     pub opacity: f32,
     pub padding: u16,
     pub auto_hide_tab_bar: bool,
-    pub icon: Icon,
 }
 
 impl Default for Appearance {
@@ -93,11 +87,10 @@ impl Default for Appearance {
             interface: Interface::Classic,
             toolbar: Toolbar::Above,
             light_theme: "Paper".into(),
-            dark_theme: "Obsidian".into(),
+            dark_theme: "Teatime".into(),
             opacity: 0.88,
             padding: 4,
             auto_hide_tab_bar: false,
-            icon: Icon::Classic,
         }
     }
 }
@@ -214,6 +207,33 @@ impl Default for Config {
     }
 }
 
+// Both JSON preferences and Lua overrides could specify a window icon in v3.
+pub(crate) fn remove_legacy_icon(settings: &mut serde_json::Map<String, Value>) {
+    if let Some(appearance) = settings
+        .get_mut("appearance")
+        .and_then(Value::as_object_mut)
+    {
+        appearance.remove("icon");
+    }
+}
+
+// Earlier releases named the default dark theme "Obsidian".
+pub(crate) fn migrate_legacy_theme_names(config: &mut Config) {
+    if config
+        .custom_themes
+        .iter()
+        .any(|theme| theme.name == "Obsidian")
+    {
+        return;
+    }
+    if config.appearance.dark_theme == "Obsidian" {
+        config.appearance.dark_theme = "Teatime".into();
+    }
+    if config.appearance.light_theme == "Obsidian" {
+        config.appearance.light_theme = "Teatime".into();
+    }
+}
+
 impl Config {
     pub fn load(paths: &Paths) -> io::Result<Self> {
         let base = Self::load_json(paths)?;
@@ -264,8 +284,10 @@ impl Config {
         }
         // Earlier clients saved this flag in the same schema version.
         object.remove("onboarding_complete");
+        remove_legacy_icon(object);
         object.insert("version".into(), VERSION.into());
-        let config: Self = serde_json::from_value(value)?;
+        let mut config: Self = serde_json::from_value(value)?;
+        migrate_legacy_theme_names(&mut config);
         config.validate()?;
         Ok(config)
     }
@@ -454,8 +476,8 @@ fn migrate_v1_shortcuts(object: &mut serde_json::Map<String, Value>) -> io::Resu
 }
 
 pub fn fallback_theme(dark: bool) -> &'static Theme {
-    let [obsidian, paper, ..] = &*BUILTINS;
-    if dark { obsidian } else { paper }
+    let [teatime, paper, ..] = &*BUILTINS;
+    if dark { teatime } else { paper }
 }
 
 fn valid_label(name: &str) -> bool {
@@ -560,9 +582,10 @@ impl Theme {
     }
 }
 
-const OBSIDIAN: [u32; 16] = [
-    0x272A30, 0xF07178, 0x5CC98D, 0xE5B567, 0x6AA3F8, 0xB894F6, 0x5EC4D4, 0xC8CDD6, 0x626875,
-    0xFF9399, 0x7EDBA6, 0xF3CB87, 0x8DBBFF, 0xCEB2FA, 0x80D8E6, 0xF3F5F8,
+// Terminator's Ambience palette. ANSI black is distinct from the shell background.
+const TEATIME: [u32; 16] = [
+    0x2E3436, 0xCC0000, 0x4E9A06, 0xC4A000, 0x3465A4, 0x75507B, 0x06989A, 0xD3D7CF, 0x555753,
+    0xEF2929, 0x8AE234, 0xFCE94F, 0x729FCF, 0xAD7FA8, 0x34E2E2, 0xEEEEEC,
 ];
 const PAPER: [u32; 16] = [
     0x242830, 0xC62839, 0x1D7A4C, 0x9A6208, 0x2563EB, 0x7C3AED, 0x0E7490, 0xD8DCE3, 0x636A78,
@@ -583,11 +606,7 @@ const EMBER: [u32; 16] = [
 
 static BUILTINS: std::sync::LazyLock<[Theme; 5]> = std::sync::LazyLock::new(|| {
     [
-        builtin(
-            "Obsidian",
-            [0xAAAAAA, 0x121316, 0x5B9BF8, 0x273952],
-            OBSIDIAN,
-        ),
+        builtin("Teatime", [0xAAAAAA, 0x000000, 0x5B9BF8, 0x273952], TEATIME),
         builtin("Paper", [0x1A1D23, 0xFAFAFB, 0x2563EB, 0xD7E6FD], PAPER),
         builtin("Juniper", [0xDCE9E1, 0x101918, 0xA0E4C6, 0x35574D], JUNIPER),
         builtin(
@@ -662,6 +681,32 @@ mod tests {
     }
 
     #[test]
+    fn legacy_icons_are_ignored_in_json_and_lua_and_omitted_on_save() {
+        let temp = Temp::new();
+        let paths = temp.paths();
+        let path = paths.config_file();
+        storage::write(
+            &path,
+            &serde_json::json!({"version": 3, "appearance": {"icon": "midnight", "padding": 8}}),
+        )
+        .unwrap();
+        storage::write_bytes(
+            &paths.lua_file(),
+            br#"teatime.config { appearance = { icon = "porcelain", scheme = "light" } }"#,
+        )
+        .unwrap();
+        let effective = Config::load(&paths).unwrap();
+        assert_eq!(effective.appearance.padding, 8);
+        assert_eq!(effective.appearance.scheme, Scheme::Light);
+
+        let base = Config::load_json(&paths).unwrap();
+        base.save(&paths, &base).unwrap();
+        let saved = storage::read::<Value>(&path).unwrap().unwrap();
+        assert!(saved["appearance"].get("icon").is_none());
+        assert_eq!(Config::load(&paths).unwrap(), effective);
+    }
+
+    #[test]
     fn migrates_v1_shortcuts_and_tracks_lines() {
         let temp = Temp::new();
         let paths = temp.paths();
@@ -701,6 +746,22 @@ mod tests {
             alt_t.source,
             crate::keybind::BindingSource::File { line: Some(line), .. } if line > 1
         ));
+    }
+
+    #[test]
+    fn teatime_matches_terminator_panel_and_menu_colors() {
+        let config = Config::default();
+        let theme = config.theme("Teatime").unwrap();
+        for (index, expected) in [
+            (0, 0x2E3436),  // labels and selected menu background
+            (4, 0x3465A4),  // panels
+            (6, 0x06989A),  // selection, menu and function keys
+            (7, 0xD3D7CF),  // panel borders and regular files
+            (11, 0xFCE94F), // headings and selected menu text
+            (15, 0xEEEEEC), // directories and menu text
+        ] {
+            assert_eq!(theme.palette[index], Rgb::hex(expected), "ANSI {index}");
+        }
     }
 
     #[test]
@@ -760,12 +821,13 @@ mod tests {
         let defaults = Config::default();
         assert_eq!(defaults.appearance.scheme, Scheme::Dark);
         assert_eq!(defaults.appearance.terminal_scheme, Scheme::Automatic);
-        assert_eq!(defaults.appearance.dark_theme, "Obsidian");
+        assert_eq!(defaults.appearance.dark_theme, "Teatime");
         assert_eq!(defaults.appearance.light_theme, "Paper");
         assert_eq!(defaults.appearance.padding, 4);
         assert!(!defaults.appearance.auto_hide_tab_bar);
-        assert_eq!(fallback_theme(true).name, "Obsidian");
+        assert_eq!(fallback_theme(true).name, "Teatime");
         assert_eq!(fallback_theme(true).foreground, Rgb::hex(0xAAAAAA));
+        assert_eq!(fallback_theme(true).background, Rgb::hex(0x000000));
         assert_eq!(fallback_theme(false).name, "Paper");
 
         // Legacy saved themes and configs missing newer appearance fields still load cleanly.
@@ -802,5 +864,46 @@ mod tests {
         let mut bad = defaults;
         bad.appearance.padding = 25;
         assert!(bad.validate().is_err());
+    }
+
+    #[test]
+    fn legacy_obsidian_theme_migrates_in_json_and_lua_unless_custom() {
+        let temp = Temp::new();
+        let paths = temp.paths();
+        let path = paths.config_file();
+        storage::write(
+            &path,
+            &serde_json::json!({
+                "version": VERSION,
+                "appearance": { "dark_theme": "Obsidian", "light_theme": "Obsidian" }
+            }),
+        )
+        .unwrap();
+        let loaded = Config::load_json(&paths).unwrap();
+        assert_eq!(loaded.appearance.dark_theme, "Teatime");
+        assert_eq!(loaded.appearance.light_theme, "Teatime");
+        loaded.save(&paths, &loaded).unwrap();
+        let saved = storage::read::<Value>(&path).unwrap().unwrap();
+        assert_eq!(saved["appearance"]["dark_theme"], "Teatime");
+        assert_eq!(saved["appearance"]["light_theme"], "Teatime");
+
+        storage::write_bytes(
+            &paths.lua_file(),
+            br#"teatime.config { appearance = { dark_theme = "Obsidian" } }"#,
+        )
+        .unwrap();
+        let effective = Config::load(&paths).unwrap();
+        assert_eq!(effective.appearance.dark_theme, "Teatime");
+
+        // An explicit custom theme named "Obsidian" stays selectable.
+        let mut custom = fallback_theme(true).clone();
+        custom.name = "Obsidian".into();
+        let mut with_custom = Config::default();
+        with_custom.custom_themes.push(custom);
+        with_custom.appearance.dark_theme = "Obsidian".into();
+        storage::write(&path, &with_custom).unwrap();
+        let _ = std::fs::remove_file(paths.lua_file());
+        let kept = Config::load(&paths).unwrap();
+        assert_eq!(kept.appearance.dark_theme, "Obsidian");
     }
 }

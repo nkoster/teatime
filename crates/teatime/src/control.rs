@@ -1,3 +1,5 @@
+#[cfg(test)]
+use std::os::unix::fs::PermissionsExt;
 use std::{
     fs, io,
     os::unix::fs::{FileTypeExt, MetadataExt},
@@ -5,24 +7,19 @@ use std::{
     time::Duration,
 };
 #[cfg(any(feature = "gui", test))]
-use std::{
-    fs::DirBuilder,
-    os::unix::fs::{DirBuilderExt, PermissionsExt},
-    sync::Arc,
-};
+use std::{fs::DirBuilder, os::unix::fs::DirBuilderExt, sync::Arc};
 
 use serde::{Deserialize, Serialize};
 use teatime_protocol::invalid;
 use teatime_unix::{effective_uid, paths::runtime_dir, verify_peer};
+#[cfg(test)]
+use tokio::net::UnixListener;
+#[cfg(any(feature = "gui", test))]
+use tokio::sync::{mpsc, oneshot};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     net::UnixStream,
     time::timeout,
-};
-#[cfg(any(feature = "gui", test))]
-use tokio::{
-    net::UnixListener,
-    sync::{mpsc, oneshot},
 };
 #[cfg(feature = "gui")]
 use tokio::{
@@ -109,8 +106,7 @@ impl ControlServer {
             fs::remove_file(&path)?;
         }
         let _guard = runtime.enter();
-        let listener = UnixListener::bind(&path)?;
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+        let listener = teatime_unix::bind_private_socket(&path)?;
         let stat = fs::symlink_metadata(&path)?;
         let identity = (stat.dev(), stat.ino());
         let (shutdown, mut stopping) = watch::channel(false);

@@ -18,12 +18,26 @@ pub const TERMINAL_META: u32 = 64;
 pub const AGENT_IO: u32 = 128;
 pub const SCROLLBACK_PAGE: u32 = 256;
 pub const WORKING_DIRECTORY: u32 = 512;
+/// With SCROLLBACK, one query delivers the complete anchored range on one connection.
+pub const HISTORY_STREAM: u32 = 1024;
+/// With SCROLLBACK_PAGE, return the original soft wrap width of each row.
+pub const SCROLLBACK_WRAPS: u32 = 2048;
+/// Allow canonical underline style and color subparameters.
+pub const EXTENDED_SGR: u32 = 4096;
+/// Project keyboard settings to clients that encode their own key events.
+pub const KEYBOARD_MODES: u32 = 8192;
+/// Preserve the displayed buffer on clients that rebuild their parser for each snapshot.
+pub const ALTERNATE_SCREEN: u32 = 1 << 14;
+pub const ALTERNATE_SCREEN_PREFIX: &str = "\x1b[?1049h";
+pub const SCROLLBACK_PAGE_HEADER_BYTES: usize = 1 + 3 * size_of::<u64>() + size_of::<u16>();
 pub const MAX_ROWS: u16 = 500;
 pub const MAX_COLS: u16 = 1000;
 pub const MAX_HISTORY: u16 = 128;
 pub const DEFAULT_SCROLLBACK_LINES: u32 = 10_000;
 pub const MAX_SCROLLBACK_LINES: u32 = 50_000;
 pub const MAX_SCROLLBACK_SLICE: u16 = 512;
+/// Stored history row, including SGR formatting. Live screen rows have separate limits.
+pub const MAX_HISTORY_ROW_BYTES: usize = 16 * 1024;
 /// Tag, total lines, offset and row count, excluding the frame length prefix.
 pub const SCROLLBACK_SLICE_HEADER_BYTES: usize = 1 + 2 * size_of::<u32>() + size_of::<u16>();
 pub const SCROLLBACK_ROW_PREFIX_BYTES: usize = size_of::<u16>();
@@ -49,10 +63,32 @@ const MAX_NAME: usize = 64;
 /// Accept only the complete sequences used by the ANSI screen projection.
 /// Validate an entire frame before forwarding it to a physical terminal.
 pub fn validate_display_ansi(input: &str) -> io::Result<()> {
-    validate_ansi(input, false)
+    validate_display_with_capabilities(input, 0)
 }
 
-fn validate_ansi(mut input: &str, sgr_only: bool) -> io::Result<()> {
+/// Validate display ANSI after any snapshot-only prefix has been handled.
+/// Physical TTY clients must leave KEYBOARD_MODES and ALTERNATE_SCREEN disabled.
+pub fn validate_display_with_capabilities(input: &str, capabilities: u32) -> io::Result<()> {
+    validate_ansi(input, false, capabilities)
+}
+
+fn decoration(params: &str) -> bool {
+    if matches!(params, "4:2" | "4:3" | "4:4" | "4:5") {
+        return true;
+    }
+    let byte =
+        |s: &str| s.len() <= 3 && s.bytes().all(|b| b.is_ascii_digit()) && s.parse::<u8>().is_ok();
+    if let Some(index) = params.strip_prefix("58:5:") {
+        return byte(index);
+    }
+    if let Some(rgb) = params.strip_prefix("58:2::") {
+        let mut values = rgb.split(':');
+        return (0..3).all(|_| values.next().is_some_and(byte)) && values.next().is_none();
+    }
+    false
+}
+
+fn validate_ansi(mut input: &str, sgr_only: bool, capabilities: u32) -> io::Result<()> {
     const BAD: &str = "unexpected control sequence in terminal projection";
     loop {
         let (plain, rest) = input.split_once('\x1b').unwrap_or((input, ""));
@@ -75,7 +111,13 @@ fn validate_ansi(mut input: &str, sgr_only: bool) -> io::Result<()> {
             let final_byte = command.as_bytes()[0];
             let numeric = || params.bytes().all(|b| b.is_ascii_digit() || b == b';');
             let valid = match final_byte {
-                b'm' => numeric(),
+                b'u' if capabilities & KEYBOARD_MODES != 0 => matches!(params, "=0" | "=1"),
+                b'm' => {
+                    numeric()
+                        || (capabilities & EXTENDED_SGR != 0 && decoration(params))
+                        || (capabilities & KEYBOARD_MODES != 0
+                            && matches!(params, ">4;0" | ">4;1" | ">4;2"))
+                }
                 b'H' | b'C' | b'X' if !sgr_only => numeric(),
                 b'J' if !sgr_only => matches!(params, "" | "0" | "2"),
                 b'K' if !sgr_only => matches!(params, "" | "0"),
@@ -100,9 +142,14 @@ fn validate_ansi(mut input: &str, sgr_only: bool) -> io::Result<()> {
     }
 }
 
-fn display_text(fields: &[u8]) -> io::Result<String> {
+fn display_text(fields: &[u8], capabilities: u32) -> io::Result<String> {
     let ansi = text(fields)?;
-    validate_display_ansi(ansi)?;
+    let body = if capabilities & ALTERNATE_SCREEN != 0 {
+        ansi.strip_prefix(ALTERNATE_SCREEN_PREFIX).unwrap_or(ansi)
+    } else {
+        ansi
+    };
+    validate_display_with_capabilities(body, capabilities)?;
     Ok(ansi.to_owned())
 }
 
@@ -707,6 +754,8 @@ pub struct ScrollbackPage {
     pub live: u64,
     pub start: u64,
     pub rows: Vec<String>,
+    /// One width per row, zero for a hard break. Absent on legacy pages.
+    pub wrap_cols: Option<Vec<u16>>,
 }
 
 impl ScrollbackPage {
@@ -721,6 +770,11 @@ impl ScrollbackPage {
                 .is_none_or(|end| end > self.live.saturating_add(u64::from(MAX_ROWS)))
         {
             return Err(invalid("invalid scrollback page range"));
+        }
+        if let Some(widths) = &self.wrap_cols
+            && (widths.len() != self.rows.len() || widths.iter().any(|&width| width > MAX_COLS))
+        {
+            return Err(invalid("invalid scrollback wrap widths"));
         }
         Ok(())
     }
@@ -931,6 +985,12 @@ impl Message {
                 payload.extend(page.live.to_be_bytes());
                 payload.extend(page.start.to_be_bytes());
                 encode_scrollback_rows(&mut payload, &page.rows)?;
+                if let Some(widths) = &page.wrap_cols {
+                    for width in widths {
+                        payload.extend(width.to_be_bytes());
+                    }
+                    return frame_from_payload(42, payload, MAX_RESPONSE);
+                }
                 return frame_from_payload(39, payload, MAX_RESPONSE);
             }
             Self::SearchQuery {
@@ -1216,6 +1276,15 @@ impl Message {
     }
 
     pub fn decode(body: &[u8], incoming: Incoming) -> io::Result<Self> {
+        Self::decode_with_capabilities(body, incoming, 0)
+    }
+
+    /// Decode a payload using only the optional extensions negotiated by both peers.
+    pub fn decode_with_capabilities(
+        body: &[u8],
+        incoming: Incoming,
+        capabilities: u32,
+    ) -> io::Result<Self> {
         let (tag, mut fields) = body.split_first().ok_or_else(|| invalid("empty frame"))?;
         if !incoming.valid_size(*tag, body.len()) {
             return Err(invalid("invalid frame size or message direction"));
@@ -1269,11 +1338,14 @@ impl Message {
             13 => Self::Snapshot {
                 seq: u64::from_be_bytes(take(&mut fields)?),
                 size: size(&mut fields)?,
-                ansi: display_text(std::mem::take(&mut fields))?,
+                ansi: display_text(std::mem::take(&mut fields), capabilities)?,
             },
             14 => Self::Update {
                 seq: u64::from_be_bytes(take(&mut fields)?),
-                ansi: display_text(std::mem::take(&mut fields))?,
+                ansi: display_text(
+                    std::mem::take(&mut fields),
+                    capabilities & !ALTERNATE_SCREEN,
+                )?,
             },
             15 => Self::Exit(i32::from_be_bytes(take(&mut fields)?)),
             16 => {
@@ -1459,7 +1531,7 @@ impl Message {
                 Self::ScrollbackSlice {
                     total_lines,
                     offset,
-                    rows: decode_scrollback_rows(&mut fields, true)?,
+                    rows: decode_scrollback_rows(&mut fields, true, capabilities)?,
                 }
             }
             33 => {
@@ -1608,13 +1680,21 @@ impl Message {
                     limit,
                 }
             }
-            39 => {
-                let page = ScrollbackPage {
+            39 | 42 => {
+                let mut page = ScrollbackPage {
                     first: u64::from_be_bytes(take(&mut fields)?),
                     live: u64::from_be_bytes(take(&mut fields)?),
                     start: u64::from_be_bytes(take(&mut fields)?),
-                    rows: decode_scrollback_rows(&mut fields, false)?,
+                    rows: decode_scrollback_rows(&mut fields, false, capabilities)?,
+                    wrap_cols: None,
                 };
+                if *tag == 42 {
+                    let mut widths = Vec::with_capacity(page.rows.len());
+                    for _ in &page.rows {
+                        widths.push(u16::from_be_bytes(take(&mut fields)?));
+                    }
+                    page.wrap_cols = Some(widths);
+                }
                 page.validate()?;
                 Self::ScrollbackPage(page)
             }
@@ -1654,7 +1734,11 @@ fn encode_scrollback_rows(payload: &mut Vec<u8>, rows: &[String]) -> io::Result<
     Ok(())
 }
 
-fn decode_scrollback_rows(fields: &mut &[u8], sgr_only: bool) -> io::Result<Vec<String>> {
+fn decode_scrollback_rows(
+    fields: &mut &[u8],
+    sgr_only: bool,
+    capabilities: u32,
+) -> io::Result<Vec<String>> {
     let count = usize::from(u16::from_be_bytes(take(fields)?));
     if count > usize::from(MAX_SCROLLBACK_SLICE) {
         return Err(invalid("scrollback slice exceeds row limit"));
@@ -1663,7 +1747,7 @@ fn decode_scrollback_rows(fields: &mut &[u8], sgr_only: bool) -> io::Result<Vec<
     for _ in 0..count {
         let len = usize::from(u16::from_be_bytes(take(fields)?));
         let row = text(take_slice(fields, len)?)?;
-        validate_ansi(row, sgr_only)?;
+        validate_ansi(row, sgr_only, capabilities & EXTENDED_SGR)?;
         rows.push(row.to_owned());
     }
     Ok(rows)
@@ -1759,7 +1843,7 @@ impl Incoming {
             (Self::Requests, 36) => 11..=10 + MAX_NAME,
             (Self::Requests, 37) => 7..=6 + MAX_PANE_TEXT,
             (Self::Requests, 38) => 17..=16 + MAX_NAME,
-            (Self::Responses, 39) => 27..=MAX_RESPONSE,
+            (Self::Responses, 39 | 42) => SCROLLBACK_PAGE_HEADER_BYTES..=MAX_RESPONSE,
             (Self::Requests, 40) => 6..=4 + 2 * MAX_NAME,
             (Self::Responses, 41) => 5..=5,
             _ => return false,
@@ -1772,6 +1856,7 @@ impl Incoming {
 pub struct FrameReader<R> {
     inner: R,
     incoming: Incoming,
+    capabilities: u32,
     prefix: [u8; 5],
     header_read: usize,
     body: Vec<u8>,
@@ -1783,11 +1868,17 @@ impl<R: AsyncRead + Unpin> FrameReader<R> {
         Self {
             inner,
             incoming,
+            capabilities: 0,
             prefix: [0; 5],
             header_read: 0,
             body: Vec::new(),
             body_read: 0,
         }
+    }
+
+    /// Enable only display extensions both peers agreed to during the handshake.
+    pub fn set_capabilities(&mut self, capabilities: u32) {
+        self.capabilities = capabilities;
     }
 
     /// Wait for the first byte without imposing a timeout on idle streams.
@@ -1832,7 +1923,8 @@ impl<R: AsyncRead + Unpin> FrameReader<R> {
             let count = self.inner.read(&mut self.body[self.body_read..]).await?;
             self.body_read += require_bytes(count)?;
         }
-        let result = Message::decode(&self.body, self.incoming);
+        let result =
+            Message::decode_with_capabilities(&self.body, self.incoming, self.capabilities);
         self.header_read = 0;
         self.body_read = 0;
         self.body.clear();
@@ -1862,6 +1954,102 @@ pub async fn write_frame<W: AsyncWrite + Unpin>(
 mod tests {
     use super::*;
     use tokio::io::AsyncWriteExt;
+
+    #[test]
+    fn only_negotiated_snapshots_accept_one_leading_buffer_switch() {
+        let decode = |message: &Message, capabilities| {
+            let frame = message.encode().unwrap();
+            Message::decode_with_capabilities(&frame[4..], Incoming::Responses, capabilities)
+        };
+        let snapshot = |ansi: &str| Message::Snapshot {
+            seq: 0,
+            size: Size::DEFAULT,
+            ansi: ansi.into(),
+        };
+        let valid = snapshot("\x1b[?1049h\x1b[0mpage");
+        assert_eq!(decode(&valid, ALTERNATE_SCREEN).unwrap(), valid);
+        assert!(decode(&valid, KEYBOARD_MODES | EXTENDED_SGR).is_err());
+        for ansi in [
+            "\x1b[?1049h\x1b[?1049h",
+            "x\x1b[?1049h",
+            "\x1b[?1049l",
+            "\x1b[?1049",
+            "\x1b[?1049;1h",
+            "\x1b[?47h",
+            "\x1b[?1047h",
+            "\x1b[?1049h\x1b]52;bad\x07",
+        ] {
+            assert!(decode(&snapshot(ansi), u32::MAX).is_err(), "{ansi:?}");
+        }
+        for message in [
+            Message::Update {
+                seq: 1,
+                ansi: ALTERNATE_SCREEN_PREFIX.into(),
+            },
+            Message::ScrollbackSlice {
+                total_lines: 1,
+                offset: 0,
+                rows: vec![ALTERNATE_SCREEN_PREFIX.into()],
+            },
+            Message::ScrollbackPage(ScrollbackPage {
+                first: 0,
+                live: 0,
+                start: 0,
+                rows: vec![ALTERNATE_SCREEN_PREFIX.into()],
+                wrap_cols: None,
+            }),
+            Message::HistoryText(ALTERNATE_SCREEN_PREFIX.into()),
+        ] {
+            assert!(decode(&message, u32::MAX).is_err());
+        }
+    }
+
+    #[test]
+    fn private_keyboard_settings_and_extended_styles_require_negotiation() {
+        let decode = |ansi: &str, capabilities| {
+            let frame = Message::Update {
+                seq: 1,
+                ansi: ansi.into(),
+            }
+            .encode()
+            .unwrap();
+            Message::decode_with_capabilities(&frame[4..], Incoming::Responses, capabilities)
+        };
+        for ansi in ["\x1b[=1u", "\x1b[>4;2m"] {
+            assert!(decode(ansi, KEYBOARD_MODES).is_ok());
+            assert!(decode(ansi, EXTENDED_SGR).is_err());
+            assert!(validate_display_ansi(ansi).is_err());
+            let frame = Message::ScrollbackSlice {
+                total_lines: 1,
+                offset: 0,
+                rows: vec![ansi.into()],
+            }
+            .encode()
+            .unwrap();
+            assert!(
+                Message::decode_with_capabilities(&frame[4..], Incoming::Responses, u32::MAX)
+                    .is_err()
+            );
+        }
+        for ansi in ["\x1b[4:3m", "\x1b[58:5:255m", "\x1b[58:2::3:70:0m"] {
+            assert!(decode(ansi, EXTENDED_SGR).is_ok());
+            assert!(decode(ansi, KEYBOARD_MODES).is_err());
+        }
+        for ansi in [
+            "\x1b[=2u",
+            "\x1b[>1u",
+            "\x1b[?u",
+            "\x1b[>4;3m",
+            "\x1b[4:6m",
+            "\x1b[58:5:256m",
+            "\x1b[58:2::0:1m",
+            "\x1b[58:2::1:2:3:4m",
+            "\x1b[4:3H",
+            "\x1b[4:2m\x1b]52;x\x07",
+        ] {
+            assert!(decode(ansi, u32::MAX).is_err(), "{ansi:?}");
+        }
+    }
 
     #[test]
     fn wire_vectors_and_round_trips() {
@@ -2044,6 +2232,7 @@ mod tests {
                 first: 20,
                 live: 22,
                 start: 21,
+                wrap_cols: None,
                 rows: vec!["history".into(), "\x1b[2Clive".into()],
             }),
             Message::SearchResults {
@@ -2129,12 +2318,37 @@ mod tests {
             first: 0,
             live: 1,
             start: 0,
+            wrap_cols: None,
             rows: vec!["\x1b]52;abc\x07".into()],
         });
         let mut wire = page.encode().unwrap();
         assert!(Message::decode(&wire[4..], Incoming::Responses).is_err());
         wire[12] = 2; // The retained range cannot start after live output.
         assert!(Message::decode(&wire[4..], Incoming::Responses).is_err());
+    }
+
+    #[test]
+    fn scrollback_wraps_require_one_valid_width_per_row() {
+        let mut page = ScrollbackPage {
+            first: 0,
+            live: 1,
+            start: 0,
+            rows: vec!["per".into(), "for".into(), "m".into()],
+            wrap_cols: Some(vec![3, 3, 0]),
+        };
+        let message = Message::ScrollbackPage(page.clone());
+        let mut wire = message.encode().unwrap();
+        assert_eq!(wire[4], 42);
+        assert_eq!(
+            Message::decode(&wire[4..], Incoming::Responses).unwrap(),
+            message
+        );
+        let last = wire.len() - 2;
+        assert!(Message::decode(&wire[4..last], Incoming::Responses).is_err());
+        wire[last..].copy_from_slice(&(MAX_COLS + 1).to_be_bytes());
+        assert!(Message::decode(&wire[4..], Incoming::Responses).is_err());
+        page.wrap_cols = Some(vec![3, 0]);
+        assert!(Message::ScrollbackPage(page).encode().is_err());
     }
 
     #[test]

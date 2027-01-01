@@ -19,3 +19,8 @@ package:
 install-desktop:
 	install -D -m 644 packaging/linux/io.teatime.Terminal.desktop "$(DESTDIR)$(DATADIR)/applications/io.teatime.Terminal.desktop"
 	install -D -m 644 packaging/linux/io.teatime.Terminal.png "$(DESTDIR)$(DATADIR)/icons/hicolor/128x128/apps/io.teatime.Terminal.png"
+	install -D -m 644 packaging/linux/io.teatime.Terminal.svg "$(DESTDIR)$(DATADIR)/icons/hicolor/scalable/apps/io.teatime.Terminal.svg"
+	for size in 16 22 24 32 48 64 256 512; do \
+		install -D -m 644 "packaging/linux/icons/$${size}x$${size}/io.teatime.Terminal.png" \
+			"$(DESTDIR)$(DATADIR)/icons/hicolor/$${size}x$${size}/apps/io.teatime.Terminal.png"; \
+	done

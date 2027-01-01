@@ -8,3 +8,6 @@ license.workspace = true
 libc.workspace = true
 tokio = { workspace = true, features = ["net"] }
 teatime-protocol.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt", "time"] }

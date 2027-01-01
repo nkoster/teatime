@@ -1,25 +1,39 @@
 <!DOCTYPE html>
-<html lang="en" data-theme="obsidian" data-release-version="0.1.7">
+<html lang="en" data-theme="teatime" data-release-version="0.1.14">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Teatime — Terminal Emulator &amp; Multiplexer</title>
   <meta name="description" content="Keep local shells, OpenSSH sessions and AI coding agents running when you close the window. Teatime is a native Rust terminal and multiplexer for Linux (pre-release).">
   <meta name="theme-color" content="#0b0c10">
-  <link rel="icon" type="image/svg+xml" href="./assets/favicon.svg">
+  <link rel="icon" type="image/svg+xml" href="./assets/favicon.svg?v=0.1.14">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600;700&display=swap" rel="stylesheet">
-  <link rel="stylesheet" href="./styles.css?v=0.1.7&amp;desktop=1">
+  <link rel="stylesheet" href="./styles.css?v=0.1.14&amp;desktop=2">
 </head>
 <body>
   <!-- Sticky Topbar -->
   <header class="topbar">
     <div class="container topbar-inner">
       <a class="brand" href="#top" aria-label="Teatime home">
-        <span class="brand-mark mono" aria-hidden="true">&gt;<span class="brand-cursor">_</span></span>
+        <svg class="brand-icon" viewBox="6 6 116 116" width="32" height="32" aria-hidden="true">
+          <rect x="6" y="6" width="116" height="116" rx="27" ry="27" fill="#9333EA"/>
+          <g fill="#000000">
+            <circle cx="61.5" cy="34" r="6"/>
+            <rect x="58" y="38" width="7" height="4"/>
+            <path d="M41.5 48 C41.5 41.2 50.5 38.8 61.5 38.8 C72.5 38.8 81.5 41.2 81.5 48 C81.5 50.4 79.8 51.6 77.2 51.6 L45.8 51.6 C43.2 51.6 41.5 50.4 41.5 48 Z"/>
+            <path d="M44.5 50.6 L78.5 50.6 C88.2 55 93.2 64.2 92.2 74.8 C91.3 84.4 86.2 91.2 80.2 94.4 C78.8 96.6 76.4 97.6 72.5 97.6 L50.5 97.6 C46.6 97.6 44.2 96.6 42.8 94.4 C36.8 91.2 31.7 84.4 30.8 74.8 C29.8 64.2 34.8 55 44.5 50.6 Z"/>
+            <path d="M37.5 56.8 C21.5 50.6 15 64 21.2 75.4 C24.6 81.6 32.2 83.2 39.2 81.6" fill="none" stroke="#000000" stroke-width="7.6" stroke-linecap="round" stroke-linejoin="round"/>
+            <path d="M87.2 63.6 C94.8 61.4 97.4 51.8 104.2 49 C107.8 47.5 111 48.6 112.2 50.4 C112.8 51.4 112.2 52.6 110.6 53.6 C106.2 56.6 104.8 66.2 101.2 73.8 C97.8 81.2 91.8 85.4 84.5 86.6 L84.5 63.6 Z"/>
+          </g>
+          <g fill="none" stroke="#14FF1E" stroke-width="5.6" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M47.2 64.6 L58.4 71.8 L47.2 79"/>
+            <line class="brand-cursor" x1="63.4" y1="80.6" x2="76.4" y2="80.6"/>
+          </g>
+        </svg>
         <span>Teatime</span>
-        <span class="version-tag mono">v0.1.7</span>
+        <span class="version-tag mono">v0.1.14</span>
       </a>
 
       <nav class="nav-links" aria-label="Primary">
@@ -31,7 +45,7 @@
       <div class="nav-actions">
         <div class="theme-switcher" role="group" aria-label="Switch Teatime theme">
           <button class="theme-dot" type="button" data-set-theme="juniper" aria-pressed="false" title="Juniper Dark"></button>
-          <button class="theme-dot" type="button" data-set-theme="obsidian" aria-pressed="true" title="Obsidian (Default Dark)"></button>
+          <button class="theme-dot" type="button" data-set-theme="teatime" aria-pressed="true" title="Teatime (Default Dark)"></button>
           <button class="theme-dot" type="button" data-set-theme="ember" aria-pressed="false" title="Ember Dark"></button>
           <button class="theme-dot" type="button" data-set-theme="porcelain" aria-pressed="false" title="Porcelain Light"></button>
         </div>
@@ -76,7 +90,7 @@
             <div class="ascii-meta-bar mono">
               <span class="ascii-meta-left">
                 <span class="t-green">&gt;_</span>
-                <span id="ascii-theme-label">theme: obsidian</span>
+                <span id="ascii-theme-label">theme: teatime</span>
                 <span class="ascii-hint">· click the teapot</span>
               </span>
               <span class="ascii-meta-controls">
@@ -110,7 +124,7 @@
 
           <div class="install-cmd-row">
             <div class="install-cmd-scroll mono" id="hero-cmd-display">
-              <span class="cmd-prompt">$</span><span class="cmd-bin">curl</span> <span class="cmd-flag">-fsSL</span> <span class="cmd-url">https://teatime.w3b.net/install.sh</span> <span class="cmd-op">|</span> <span class="cmd-bin">sh</span> <span class="cmd-flag">-s -- --version v0.1.7</span>
+              <span class="cmd-prompt">$</span><span class="cmd-bin">curl</span> <span class="cmd-flag">-fsSL</span> <span class="cmd-url">https://teatime.w3b.net/install.sh</span> <span class="cmd-op">|</span> <span class="cmd-bin">sh</span> <span class="cmd-flag">-s -- --version v0.1.14</span>
             </div>
             <button class="copy-btn" type="button" id="hero-copy-btn" data-copy-target="hero">
               <svg class="icon-copy" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
@@ -122,7 +136,7 @@
           </div>
 
           <div class="install-footnote mono">
-            <span id="hero-cmd-note">Pre-release v0.1.7 · detects architecture and verifies SHA-256</span>
+            <span id="hero-cmd-note">Pre-release v0.1.14 · detects architecture and verifies SHA-256</span>
             <span>glibc 2.35+ · Wayland &amp; X11</span>
           </div>
         </div>
@@ -139,11 +153,11 @@
 
         <figure class="desktop-preview">
           <a href="./assets/teatime-desktop.png" aria-label="View the Teatime desktop screenshot at full size">
-            <img src="./assets/teatime-desktop.png" width="1380" height="887"
-                 alt="Teatime desktop with Neovim on the left and OpenAI Codex above Antigravity CLI on the right">
+            <img src="./assets/teatime-desktop.png" width="1467" height="897"
+                 alt="Teatime desktop with OpenCode above Antigravity CLI on the left and Neovim on the right">
           </a>
           <figcaption>
-            Neovim, OpenAI Codex and Antigravity CLI in one persistent workspace.
+            OpenCode, Antigravity CLI and Neovim in one persistent workspace.
             <a href="./assets/teatime-desktop.png">View full size</a>
           </figcaption>
         </figure>
@@ -376,7 +390,7 @@
                   <button class="inspect-link mono" type="button" data-open-modal="true">View script</button>
                 </div>
                 <div class="snippet-body">
-                  <pre class="mono" id="installer-cmd-pre"><span class="cmd-prompt">$</span>curl -fsSL https://teatime.w3b.net/install.sh | sh -s -- --version v0.1.7</pre>
+                  <pre class="mono" id="installer-cmd-pre"><span class="cmd-prompt">$</span>curl -fsSL https://teatime.w3b.net/install.sh | sh -s -- --version v0.1.14</pre>
                   <button class="icon-copy-btn" type="button" id="installer-copy-btn" aria-label="Copy quick installer command">
                     <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
                   </button>
@@ -385,12 +399,12 @@
 
               <div class="snippet-card">
                 <div class="snippet-head mono">
-                  <span>2. Direct Release Tarball (v0.1.7)</span>
+                  <span>2. Direct Release Tarball (v0.1.14)</span>
                   <span id="tarball-arch-badge">linux-x86_64</span>
                 </div>
                 <div class="snippet-body">
-                  <pre class="mono" id="tarball-cmd-pre"><span class="cmd-prompt">$</span>curl -fLO https://github.com/nkoster/teatime/releases/download/v0.1.7/teatime-0.1.7-linux-x86_64.tar.gz</pre>
-                  <button class="icon-copy-btn" type="button" id="tarball-copy-btn" data-copy-text="curl -fLO https://github.com/nkoster/teatime/releases/download/v0.1.7/teatime-0.1.7-linux-x86_64.tar.gz" aria-label="Copy tarball download command">
+                  <pre class="mono" id="tarball-cmd-pre"><span class="cmd-prompt">$</span>curl -fLO https://github.com/nkoster/teatime/releases/download/v0.1.14/teatime-0.1.14-linux-x86_64.tar.gz</pre>
+                  <button class="icon-copy-btn" type="button" id="tarball-copy-btn" data-copy-text="curl -fLO https://github.com/nkoster/teatime/releases/download/v0.1.14/teatime-0.1.14-linux-x86_64.tar.gz" aria-label="Copy tarball download command">
                     <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
                   </button>
                 </div>
@@ -398,12 +412,12 @@
 
               <div class="snippet-card">
                 <div class="snippet-head mono">
-                  <span>3. Debian / Ubuntu Package (v0.1.7)</span>
+                  <span>3. Debian / Ubuntu Package (v0.1.14)</span>
                   <span id="deb-arch-badge">amd64</span>
                 </div>
                 <div class="snippet-body">
-                  <pre class="mono" id="deb-cmd-pre"><span class="cmd-prompt">$</span>curl -fLO https://github.com/nkoster/teatime/releases/download/v0.1.7/teatime_0.1.7_amd64.deb &amp;&amp; sudo apt install ./teatime_0.1.7_amd64.deb</pre>
-                  <button class="icon-copy-btn" type="button" id="deb-copy-btn" data-copy-text="curl -fLO https://github.com/nkoster/teatime/releases/download/v0.1.7/teatime_0.1.7_amd64.deb &amp;&amp; sudo apt install ./teatime_0.1.7_amd64.deb" aria-label="Copy Debian install command">
+                  <pre class="mono" id="deb-cmd-pre"><span class="cmd-prompt">$</span>curl -fLO https://github.com/nkoster/teatime/releases/download/v0.1.14/teatime_0.1.14_amd64.deb &amp;&amp; sudo apt install ./teatime_0.1.14_amd64.deb</pre>
+                  <button class="icon-copy-btn" type="button" id="deb-copy-btn" data-copy-text="curl -fLO https://github.com/nkoster/teatime/releases/download/v0.1.14/teatime_0.1.14_amd64.deb &amp;&amp; sudo apt install ./teatime_0.1.14_amd64.deb" aria-label="Copy Debian install command">
                     <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
                   </button>
                 </div>
@@ -493,7 +507,21 @@
   <footer class="footer">
     <div class="container footer-inner">
       <div class="brand">
-        <span class="brand-mark mono" aria-hidden="true">&gt;_</span>
+        <svg class="brand-icon" viewBox="6 6 116 116" width="32" height="32" aria-hidden="true">
+          <rect x="6" y="6" width="116" height="116" rx="27" ry="27" fill="#9333EA"/>
+          <g fill="#000000">
+            <circle cx="61.5" cy="34" r="6"/>
+            <rect x="58" y="38" width="7" height="4"/>
+            <path d="M41.5 48 C41.5 41.2 50.5 38.8 61.5 38.8 C72.5 38.8 81.5 41.2 81.5 48 C81.5 50.4 79.8 51.6 77.2 51.6 L45.8 51.6 C43.2 51.6 41.5 50.4 41.5 48 Z"/>
+            <path d="M44.5 50.6 L78.5 50.6 C88.2 55 93.2 64.2 92.2 74.8 C91.3 84.4 86.2 91.2 80.2 94.4 C78.8 96.6 76.4 97.6 72.5 97.6 L50.5 97.6 C46.6 97.6 44.2 96.6 42.8 94.4 C36.8 91.2 31.7 84.4 30.8 74.8 C29.8 64.2 34.8 55 44.5 50.6 Z"/>
+            <path d="M37.5 56.8 C21.5 50.6 15 64 21.2 75.4 C24.6 81.6 32.2 83.2 39.2 81.6" fill="none" stroke="#000000" stroke-width="7.6" stroke-linecap="round" stroke-linejoin="round"/>
+            <path d="M87.2 63.6 C94.8 61.4 97.4 51.8 104.2 49 C107.8 47.5 111 48.6 112.2 50.4 C112.8 51.4 112.2 52.6 110.6 53.6 C106.2 56.6 104.8 66.2 101.2 73.8 C97.8 81.2 91.8 85.4 84.5 86.6 L84.5 63.6 Z"/>
+          </g>
+          <g fill="none" stroke="#14FF1E" stroke-width="5.6" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M47.2 64.6 L58.4 71.8 L47.2 79"/>
+            <line class="brand-cursor" x1="63.4" y1="80.6" x2="76.4" y2="80.6"/>
+          </g>
+        </svg>
         <span>Teatime</span>
         <span style="font-weight: 400; color: var(--text-muted); font-size: 0.84rem;">· MIT License</span>
       </div>
@@ -531,7 +559,7 @@
     <span id="copy-toast-text">Copied to clipboard</span>
   </div>
 
-  <script src="./ascii-logo.js?v=0.1.7"></script>
-  <script src="./app.js?v=0.1.7&amp;installer=4"></script>
+  <script src="./ascii-logo.js?v=0.1.14"></script>
+  <script src="./app.js?v=0.1.14&amp;installer=4"></script>
 </body>
 </html>

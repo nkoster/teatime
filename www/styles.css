@@ -1,6 +1,6 @@
 /* ==========================================================================
    Teatime — Modern Native Terminal Website Stylesheet
-   Palette tokens derived from Teatime's built-in themes (Juniper, Obsidian,
+   Palette tokens derived from Teatime's built-in themes (Juniper, Teatime,
    Ember, Porcelain) in crates/teatime-config/src/config.rs
    ========================================================================== */
 
@@ -32,7 +32,7 @@
 }
 
 :root,
-[data-theme="obsidian"] {
+[data-theme="teatime"] {
   color-scheme: dark;
   --bg: #0b0c10;
   --bg-elevated: #111319;
@@ -213,23 +213,14 @@ pre,
   font-size: 1rem;
 }
 
-.brand-mark {
-  width: 28px;
-  height: 28px;
-  border-radius: 8px;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  background: var(--bg-terminal);
-  border: 1px solid var(--border-strong);
-  font-size: 0.78rem;
-  font-weight: 700;
-  color: var(--prompt);
-  letter-spacing: -0.05em;
+.brand-icon {
+  width: 32px;
+  height: 32px;
+  display: block;
+  flex-shrink: 0;
 }
 
 .brand-cursor {
-  display: inline-block;
   animation: blink-step 1s steps(1, end) infinite;
 }
 
@@ -300,7 +291,7 @@ pre,
 }
 
 .theme-dot[data-set-theme="juniper"]::before { background: linear-gradient(135deg, #101918 45%, #83c7aa 45%); }
-.theme-dot[data-set-theme="obsidian"]::before { background: linear-gradient(135deg, #12141a 45%, #5b9bf8 45%); }
+.theme-dot[data-set-theme="teatime"]::before { background: linear-gradient(135deg, #000000 45%, #5b9bf8 45%); }
 .theme-dot[data-set-theme="ember"]::before { background: linear-gradient(135deg, #1d1716 45%, #f6ba89 45%); }
 .theme-dot[data-set-theme="porcelain"]::before { background: linear-gradient(135deg, #f4f5ee 45%, #236452 45%); border-color: rgba(0, 0, 0, 0.2); }
 

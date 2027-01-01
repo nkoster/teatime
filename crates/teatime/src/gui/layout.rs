@@ -22,7 +22,7 @@ fn default_true() -> bool {
     true
 }
 
-#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 pub struct Session {
     pub name: String,
     #[serde(default)]
@@ -79,6 +79,12 @@ pub enum Pane {
         first: Box<Pane>,
         second: Box<Pane>,
     },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Placement {
+    Swap,
+    Edge(Direction),
 }
 
 impl Pane {
@@ -391,6 +397,42 @@ impl Pane {
         } else {
             None
         }
+    }
+
+    /// Compute a prospective desktop layout without detaching either view.
+    pub(super) fn drop_candidate(
+        &self,
+        source: &Session,
+        target: &Session,
+        placement: Placement,
+    ) -> Option<Self> {
+        if source == target {
+            return None;
+        }
+        let mut candidate = self.clone();
+        let changed = match placement {
+            Placement::Swap => candidate.swap_sessions(source, target),
+            Placement::Edge(direction) => {
+                let axis = match direction {
+                    Direction::Left | Direction::Right => Axis::Horizontal,
+                    Direction::Up | Direction::Down => Axis::Vertical,
+                };
+                // Removing a leaf may promote an entire subtree. Find the
+                // target by identity again in that collapsed tree.
+                if !candidate.remove(source) || !candidate.split(target, source.clone(), axis) {
+                    return None;
+                }
+                if matches!(direction, Direction::Left | Direction::Up) {
+                    candidate.swap_inner(source, target);
+                }
+                candidate != *self
+            }
+        };
+        if !changed {
+            return None;
+        }
+        candidate.validate(0, &mut BTreeSet::new()).ok()?;
+        Some(candidate)
     }
 
     fn swap_sessions(&mut self, a: &Session, b: &Session) -> bool {
@@ -844,6 +886,103 @@ mod tests {
             name: name.into(),
             host: None,
         }
+    }
+
+    #[test]
+    fn drag_preserves_hosts_and_surviving_ratios_on_every_edge() {
+        let a = sess("dev");
+        let b = Session {
+            host: Some("example.org".into()),
+            ..a.clone()
+        };
+        let c = sess("logs");
+        let leaf = |s: &Session| Pane::Terminal(s.clone());
+        let pair = |axis, share, first, second| Pane::Split {
+            axis,
+            share,
+            first: Box::new(first),
+            second: Box::new(second),
+        };
+        let tree = pair(
+            Axis::Horizontal,
+            0.3,
+            leaf(&a),
+            pair(Axis::Vertical, 0.65, leaf(&b), leaf(&c)),
+        );
+        let swapped = tree.drop_candidate(&a, &b, Placement::Swap).unwrap();
+        assert_eq!(
+            swapped,
+            pair(
+                Axis::Horizontal,
+                0.3,
+                leaf(&b),
+                pair(Axis::Vertical, 0.65, leaf(&a), leaf(&c))
+            )
+        );
+        assert_eq!(
+            swapped.drop_candidate(&b, &a, Placement::Swap),
+            Some(tree.clone())
+        );
+        let mut desktop = Desktop::default();
+        desktop.windows[0].add(a.clone());
+        let temp = Temp::new();
+        let file = temp.paths().desktop_file();
+        for (edge, axis, first, second) in [
+            (Direction::Left, Axis::Horizontal, &a, &b),
+            (Direction::Right, Axis::Horizontal, &b, &a),
+            (Direction::Up, Axis::Vertical, &a, &b),
+            (Direction::Down, Axis::Vertical, &b, &a),
+        ] {
+            let moved = tree.drop_candidate(&a, &b, Placement::Edge(edge)).unwrap();
+            assert_eq!(
+                moved,
+                pair(
+                    Axis::Vertical,
+                    0.65,
+                    pair(axis, 0.5, leaf(first), leaf(second)),
+                    leaf(&c)
+                )
+            );
+            desktop.windows[0].tabs[0].root = moved;
+            desktop.save(&file).unwrap();
+            assert_eq!(Desktop::load(&file).unwrap().as_ref(), Some(&desktop));
+        }
+    }
+
+    #[test]
+    fn sibling_drops_reject_noops_missing_and_duplicate_views() {
+        let a = sess("a");
+        let b = sess("b");
+        let mut pair = Pane::Terminal(a.clone());
+        assert!(pair.split(&a, b.clone(), Axis::Horizontal));
+        assert!(
+            pair.drop_candidate(&a, &b, Placement::Edge(Direction::Left))
+                .is_none()
+        );
+        assert_eq!(
+            pair.drop_candidate(&a, &b, Placement::Edge(Direction::Right)),
+            pair.drop_candidate(&a, &b, Placement::Swap)
+        );
+        let mut duplicate = pair.clone();
+        assert!(duplicate.split(&b, a.clone(), Axis::Vertical));
+        for operation in [Placement::Swap, Placement::Edge(Direction::Down)] {
+            assert!(duplicate.drop_candidate(&a, &b, operation).is_none());
+            assert!(pair.drop_candidate(&a, &a, operation).is_none());
+            assert!(
+                pair.drop_candidate(&a, &sess("missing"), operation)
+                    .is_none()
+            );
+            assert!(
+                pair.drop_candidate(&sess("missing"), &a, operation)
+                    .is_none()
+            );
+        }
+        let mut unequal = pair.clone();
+        assert!(unequal.resize(&a, Direction::Right, RESIZE_STEP));
+        assert_eq!(
+            unequal.drop_candidate(&a, &b, Placement::Edge(Direction::Left)),
+            Some(pair)
+        );
     }
 
     #[test]

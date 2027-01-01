@@ -11,6 +11,35 @@ destination uses Tailscale SSH with tailnet-advertised host keys and tailnet
 SSH policy. The proxy connects through the same UID-checked socket.
 See [ADR 0011](adr/0011-remote-transport-and-tailscale.md).
 
+## Known risks and limitations
+
+These limits apply to protocol v1. [P15](../ROADMAP.md#p15-protocol-security)
+tracks proposed changes and additional tests.
+
+- **Access to all sessions.** Any admitted client can request
+  [`AGENT_IO` and `SERVER_CONTROL`](protocol.md#capability-negotiation),
+  read history, send input and stop the daemon. A capture is a read-only
+  operation, but the client can also issue other requests. `--exclusive`
+  blocks concurrent attachments and one-shot input while attached. It
+  still allows capture and session termination. Use separate Unix accounts
+  for [agents](agents.md#session-access) or users who should be isolated.
+- **Reconnects can reach a different shell.** Clients discard pending input
+  and restart display sequencing on a fresh attachment. A session can
+  change its active pane or be recreated under the same name. Pane IDs
+  can repeat after a daemon restart. [Check the target](remote.md#test-and-attach)
+  before sending sensitive input. A command sent before the disconnect
+  may already have run.
+- **Network protection depends on SSH.** Protocol frames have no built-in
+  authentication, encryption or integrity protection. Never expose the
+  raw stream over TCP. For OpenSSH, [check agent forwarding](remote.md#check-ssh-agent-forwarding)
+  to avoid giving the remote host access to your local SSH agent.
+- **Unix account isolation needs further testing.** The daemon and GUI
+  enforce socket permissions and check peer UIDs. The automated suite
+  does not yet test both sides of these connections under two distinct
+  Unix accounts.
+
+## Local sockets and child processes
+
 The socket parent must be owned by the daemon UID, private, and a real directory.
 A per-socket advisory lease prevents concurrent daemons from replacing each
 other's endpoints. A stale socket can be reclaimed after the lease is acquired
@@ -18,26 +47,42 @@ and a connect probe confirms there is no listener. The client also checks the
 server UID. Do not locate a socket under a path whose ancestors another user
 can replace.
 
-The child inherits the daemon environment and working directory, with terminal
-identity overridden. There is no client-supplied executable, environment or
-directory on the wire. The daemon should therefore start without unnecessary
-secrets in its environment. A child is an ordinary same-user program.
+Each GUI exposes a separate control socket under
+`$XDG_RUNTIME_DIR/teatime/clients/` (directory mode `0700`, socket mode
+`0600`). Any same-UID process with access to that socket can dispatch GUI
+actions through `-C/--client`. The control channel checks peer UIDs, caps
+frames at 64 KiB and applies a five-second I/O deadline.
+
+Shells inherit the daemon's environment with `TERM` and `COLORTERM`
+overridden. Start the daemon without secrets that its shells should not
+receive. Shells start in the daemon's working directory by default. On Linux
+the daemon can [inherit a source pane's directory](protocol.md#sessions-and-server-control).
+Clients cannot supply an executable, environment or directory path on the wire.
+
+## Protocol and terminal data
 
 Frame sizes are checked before allocation. Connection count, session count,
 pane count, attachment count, parser scrollback, terminal size, PTY input and
-subscriber queues are bounded. Graphical clients expose a per-client control
-socket under `$XDG_RUNTIME_DIR/teatime/clients/` (`0o700` directory, `0o600`
-socket) with the same peer-UID verification (`verify_peer`), 64 KiB frame size
-cap, and 5-second I/O deadline so `-C/--client` action dispatch cannot cross
-Unix user boundaries or depend on `teatimed` graphics state. The model
-synthesizes display output from parsed state. Clipboard escape requests are
+subscriber queues are bounded.
+
+The model synthesizes display output from parsed state. Clipboard escape requests are
 discarded. Titles and validated hyperlinks travel as structured metadata and
 opening a link requires user interaction. The wire decoder checks display
 sequences before forwarding a frame to a TTY, allowing only the projection's
-cursor, styling and input-mode operations. Scrollback styling accepts SGR;
-plain history, search previews and tool diagnostics reject or remove terminal
+cursor, styling and input-mode operations. The client intersects advertised
+and returned capability bits. Only the GUI requests private keyboard
+settings. TTY attachments and scrollback rows reject those sequences.
+The decoder limits extended SGR to the [negotiated underline forms](protocol.md#keyboard-modes-and-text-decoration).
+Scrollback styling accepts SGR.
+Plain history, search previews and tool diagnostics reject or remove terminal
 controls. The layout parser verifies active IDs and rejects duplicates and
 oversized trees.
+
+A [streamed History read](protocol.md#scrollback-and-search) retains a
+pane command sender and a fixed range. The daemon writes one bounded
+slice at a time and keeps normal eviction active. The client accepts up
+to 512 rows of at most 16 KiB each, checks progress and discards incomplete
+results. A failed read cannot switch to another pane by retrying the name.
 
 Capture and one-shot pane input use the existing UID and SSH trust boundary.
 Capture returns plain terminal rows. Treat the captured text as content
@@ -47,8 +92,6 @@ same bounded input queue as attached clients. A named key can send an
 explicit Enter or control key. An input acknowledgment confirms queueing and
 may be lost during disconnect.
 
-A lost transport triggers a bounded reattachment window. Pending input is
-discarded, and IDs and sequence numbers are checked for each new projection.
 SSH diagnostics and management tool output are bounded. Remote deployment
 requires explicit confirmation and a verified executable before replacement
 under the remote user's home directory.
@@ -57,6 +100,8 @@ The frame reader and VT parser run in seeded AddressSanitizer fuzz smokes.
 Property tests cover message round trips, limits and layout invariants.
 These checks cover the project's frame and projection paths. The operating
 system, OpenSSH and Tailscale retain their own trust and update boundaries.
+
+## Local configuration and agent setup
 
 Local `init.lua` runs in a fresh bounded Lua VM. It receives a read-only
 declarative API and no standard-library access. The daemon does not execute Lua.

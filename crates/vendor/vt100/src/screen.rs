@@ -86,6 +86,7 @@ pub struct Screen {
     attrs: crate::attrs::Attrs,
     saved_attrs: crate::attrs::Attrs,
 
+    keyboards: [crate::keyboard::Keyboard; 2],
     modes: u8,
     mouse_protocol_mode: MouseProtocolMode,
     mouse_protocol_encoding: MouseProtocolEncoding,
@@ -110,6 +111,7 @@ impl Screen {
             attrs: crate::attrs::Attrs::default(),
             saved_attrs: crate::attrs::Attrs::default(),
 
+            keyboards: Default::default(),
             modes: 0,
             mouse_protocol_mode: MouseProtocolMode::default(),
             mouse_protocol_encoding: MouseProtocolEncoding::default(),
@@ -487,6 +489,26 @@ impl Screen {
         contents
     }
 
+    fn keyboard(&self) -> &crate::keyboard::Keyboard {
+        &self.keyboards[usize::from(self.alternate_screen())]
+    }
+
+    pub(crate) fn keyboard_mut(&mut self) -> &mut crate::keyboard::Keyboard {
+        &mut self.keyboards[usize::from(self.alternate_screen())]
+    }
+
+    /// Whether Kitty escape-code disambiguation is active.
+    #[must_use]
+    pub fn disambiguate_keys(&self) -> bool {
+        self.keyboard().disambiguate
+    }
+
+    /// The xterm modifyOtherKeys level, overridden by Kitty disambiguation.
+    #[must_use]
+    pub fn modify_other_keys(&self) -> u8 {
+        self.keyboard().modify_other_keys
+    }
+
     fn write_input_mode_formatted(&self, contents: &mut String) {
         crate::term::ApplicationKeypad::new(self.mode(MODE_APPLICATION_KEYPAD)).write_buf(contents);
         crate::term::ApplicationCursor::new(self.mode(MODE_APPLICATION_CURSOR)).write_buf(contents);
@@ -499,6 +521,7 @@ impl Screen {
         )
         .write_buf(contents);
         crate::term::CursorStyle::new(self.cursor_style, CursorStyle::Default).write_buf(contents);
+        self.keyboard().write_diff(contents, &Default::default());
     }
 
     /// Returns terminal escape sequences sufficient to change the previous
@@ -531,6 +554,7 @@ impl Screen {
         )
         .write_buf(contents);
         crate::term::CursorStyle::new(self.cursor_style, prev.cursor_style).write_buf(contents);
+        self.keyboard().write_diff(contents, prev.keyboard());
     }
 
     /// Returns terminal escape sequences sufficient to set the current
@@ -833,15 +857,10 @@ impl Screen {
         let pos = self.grid().pos();
         let size = self.grid().size();
 
-        // it doesn't make any sense to wrap if the last column in a row
-        // didn't already have contents. don't try to handle the case
-        // where a character wraps because there was only one column left
-        // in the previous row - literally everything handles this case
-        // differently, and this is tmux behavior (and also the
-        // simplest). i'm open to reconsidering this behavior, but only
-        // with a really good reason (xterm handles this by introducing
-        // the concept of triple width cells, which i really don't want
-        // to do).
+        // A wide glyph can wrap one column early, leaving a padding cell.
+        if width == 2 && pos.col == size.cols() - 1 {
+            return true;
+        }
         let mut wrap = false;
         if pos.col + width > size.cols() {
             let last_cell = self
@@ -997,6 +1016,11 @@ impl<CB: crate::Callbacks> WrappedScreen<CB> {
             .set_size(crate::grid::Size { rows, cols }, |row| {
                 callbacks.on_scroll(crate::capture::RowContents(row), true);
             });
+    }
+
+    pub fn resize_reflow(&mut self, size: crate::grid::Size) {
+        self.screen.grid.reflow(size, &mut self.callbacks);
+        self.set_size_with_cb(size.rows, size.cols);
     }
 
     pub fn text(&mut self, c: char) {
@@ -1414,63 +1438,57 @@ impl<CB: crate::Callbacks> WrappedScreen<CB> {
                 [1] => screen.attrs.set_bold(),
                 [2] => screen.attrs.set_dim(),
                 [3] => screen.attrs.set_italic(true),
-                [4] => screen.attrs.set_underline(true),
+                [4] | [4, 1] => screen.attrs.underline = crate::Underline::Single,
+                [4, 2] | [21] => screen.attrs.underline = crate::Underline::Double,
+                [4, 3] => screen.attrs.underline = crate::Underline::Curly,
+                [4, 4] => screen.attrs.underline = crate::Underline::Dotted,
+                [4, 5] => screen.attrs.underline = crate::Underline::Dashed,
+                [9] => screen.attrs.set_strike(true),
+                [29] => screen.attrs.set_strike(false),
                 [7] => screen.attrs.set_inverse(true),
                 [22] => screen.attrs.set_normal_intensity(),
                 [23] => screen.attrs.set_italic(false),
-                [24] => screen.attrs.set_underline(false),
+                [24] | [4, 0] => screen.attrs.underline = crate::Underline::None,
                 [27] => screen.attrs.set_inverse(false),
                 [n] if (30..=37).contains(n) => {
                     screen.attrs.fgcolor = crate::Color::Idx(to_u8!(*n) - 30);
                 }
-                [38, 2, r, g, b] => {
-                    screen.attrs.fgcolor = crate::Color::Rgb(to_u8!(*r), to_u8!(*g), to_u8!(*b));
+                [kind @ (38 | 48 | 58), rest @ ..] => {
+                    let color = match rest {
+                        [2, r, g, b] | [2, 0, r, g, b] => {
+                            crate::Color::Rgb(to_u8!(*r), to_u8!(*g), to_u8!(*b))
+                        }
+                        [5, i] => crate::Color::Idx(to_u8!(*i)),
+                        [] => match next_param!() {
+                            [2] => crate::Color::Rgb(
+                                next_param_u8!(),
+                                next_param_u8!(),
+                                next_param_u8!(),
+                            ),
+                            [5] => crate::Color::Idx(next_param_u8!()),
+                            _ => {
+                                unhandled(self);
+                                return;
+                            }
+                        },
+                        _ => {
+                            unhandled(self);
+                            continue;
+                        }
+                    };
+                    match kind {
+                        38 => screen.attrs.fgcolor = color,
+                        48 => screen.attrs.bgcolor = color,
+                        _ => screen.attrs.underline_color = color,
+                    }
                 }
-                [38, 5, i] => {
-                    screen.attrs.fgcolor = crate::Color::Idx(to_u8!(*i));
-                }
-                [38] => match next_param!() {
-                    [2] => {
-                        let r = next_param_u8!();
-                        let g = next_param_u8!();
-                        let b = next_param_u8!();
-                        screen.attrs.fgcolor = crate::Color::Rgb(r, g, b);
-                    }
-                    [5] => {
-                        screen.attrs.fgcolor = crate::Color::Idx(next_param_u8!());
-                    }
-                    _ => {
-                        unhandled(self);
-                        return;
-                    }
-                },
+                [59] => screen.attrs.underline_color = crate::Color::Default,
                 [39] => {
                     screen.attrs.fgcolor = crate::Color::Default;
                 }
                 [n] if (40..=47).contains(n) => {
                     screen.attrs.bgcolor = crate::Color::Idx(to_u8!(*n) - 40);
                 }
-                [48, 2, r, g, b] => {
-                    screen.attrs.bgcolor = crate::Color::Rgb(to_u8!(*r), to_u8!(*g), to_u8!(*b));
-                }
-                [48, 5, i] => {
-                    screen.attrs.bgcolor = crate::Color::Idx(to_u8!(*i));
-                }
-                [48] => match next_param!() {
-                    [2] => {
-                        let r = next_param_u8!();
-                        let g = next_param_u8!();
-                        let b = next_param_u8!();
-                        screen.attrs.bgcolor = crate::Color::Rgb(r, g, b);
-                    }
-                    [5] => {
-                        screen.attrs.bgcolor = crate::Color::Idx(next_param_u8!());
-                    }
-                    _ => {
-                        unhandled(self);
-                        return;
-                    }
-                },
                 [49] => {
                     screen.attrs.bgcolor = crate::Color::Default;
                 }

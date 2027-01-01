@@ -2541,12 +2541,14 @@ dependencies = [
 
 [[package]]
 name = "teatime"
-version = "0.1.7"
+version = "0.1.14"
 dependencies = [
+ "cc",
  "eframe",
  "fontique",
  "image",
  "libc",
+ "pkg-config",
  "read-fonts",
  "serde",
  "serde_json",
@@ -2554,17 +2556,17 @@ dependencies = [
  "teatime-config",
  "teatime-protocol",
  "teatime-unix",
+ "teatime-vt100",
  "teatimed",
  "tokio",
  "tracing",
  "tracing-subscriber",
- "vt100",
  "x11rb",
 ]
 
 [[package]]
 name = "teatime-config"
-version = "0.1.7"
+version = "0.1.14"
 dependencies = [
  "libc",
  "mlua",
@@ -2578,7 +2580,7 @@ dependencies = [
 
 [[package]]
 name = "teatime-protocol"
-version = "0.1.7"
+version = "0.1.14"
 dependencies = [
  "proptest",
  "tokio",
@@ -2586,7 +2588,7 @@ dependencies = [
 
 [[package]]
 name = "teatime-unix"
-version = "0.1.7"
+version = "0.1.14"
 dependencies = [
  "libc",
  "teatime-protocol",
@@ -2604,7 +2606,7 @@ dependencies = [
 
 [[package]]
 name = "teatimed"
-version = "0.1.7"
+version = "0.1.14"
 dependencies = [
  "libc",
  "regex",
@@ -2614,6 +2616,7 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "unicode-normalization",
  "unicode-width",
 ]
 
@@ -2679,6 +2682,12 @@ dependencies = [
  "weezl",
  "zune-jpeg",
 ]
+
+[[package]]
+name = "tinyvec"
+version = "1.13.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fd3ca314f692efd6c868f8408f53fe444634a845f96c028b97d35f6a1f79f0ee"
 
 [[package]]
 name = "tokio"
@@ -2825,6 +2834,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563"
 
 [[package]]
+name = "unicode-normalization"
+version = "0.1.26"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "75cd3fb03d5288b3ba9a1ee103ac7e9cbb59f0b03d64f8ddfcc04dd42758a85d"
+dependencies = [
+ "tinyvec",
+]
+
+[[package]]
 name = "unicode-properties"
 version = "0.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2891,17 +2909,6 @@ name = "version_check"
 version = "0.9.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
-
-[[package]]
-name = "vt100"
-version = "0.18.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "eb05cdd19ae8707bf6a0a269972c07e6358103a7079faec749dec318a5b3dc23"
-dependencies = [
- "itoa",
- "unicode-width",
- "vte",
-]
 
 [[package]]
 name = "vte"

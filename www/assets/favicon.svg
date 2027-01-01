@@ -1,11 +1,15 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
-  <rect width="64" height="64" rx="14" fill="#101918"/>
-  <rect x="2" y="2" width="60" height="60" rx="12" stroke="#83C7AA" stroke-opacity="0.28" stroke-width="1.5"/>
-  <!-- Lid knob -->
-  <circle cx="32" cy="14" r="3.6" fill="#060A09" stroke="#83C7AA" stroke-opacity="0.55" stroke-width="1.2"/>
-  <!-- Teapot silhouette -->
-  <path d="M21 22C21 18.5 26 16.5 32 16.5C38 16.5 43 18.5 43 22H44C47.5 24 49.5 27.5 49.8 31.5C52.5 29.5 54.5 25.8 57.5 24.5C59 23.9 60.2 25 59.3 26.4C56.8 30.2 55.2 38.5 48.5 42.2C47.2 46.2 44.5 49.2 41.5 50.5C41.5 52 40 53 37.5 53H26.5C24 53 22.5 52 22.5 50.5C19.5 49.2 16.8 46.2 15.5 42.2C10 42 5.5 37.5 5.5 31.5C5.5 25.8 9.8 21.8 14.8 22.2C16.8 22.4 18.4 23.3 19.6 24.5C20 23.5 20.5 22.7 21 22ZM14.8 26.2C11.8 26.2 9.5 28.4 9.5 31.5C9.5 34.8 11.9 37.6 15.1 38C14.8 34.4 15.6 30.2 17.5 27.4C16.7 26.6 15.8 26.2 14.8 26.2Z" fill="#060A09" stroke="#83C7AA" stroke-opacity="0.55" stroke-width="1.2"/>
-  <!-- Glowing >_ prompt -->
-  <path d="M23.5 31.5L30.5 35.5L23.5 39.5" stroke="#2EF25C" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
-  <line x1="33.5" y1="41.5" x2="41.5" y2="41.5" stroke="#2EF25C" stroke-width="3" stroke-linecap="round"/>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="6 6 116 116" width="128" height="128">
+  <rect x="6" y="6" width="116" height="116" rx="27" ry="27" fill="#9333EA"/>
+  <g fill="#000000">
+    <circle cx="61.5" cy="34" r="6"/>
+    <rect x="58" y="38" width="7" height="4"/>
+    <path d="M41.5 48 C41.5 41.2 50.5 38.8 61.5 38.8 C72.5 38.8 81.5 41.2 81.5 48 C81.5 50.4 79.8 51.6 77.2 51.6 L45.8 51.6 C43.2 51.6 41.5 50.4 41.5 48 Z"/>
+    <path d="M44.5 50.6 L78.5 50.6 C88.2 55 93.2 64.2 92.2 74.8 C91.3 84.4 86.2 91.2 80.2 94.4 C78.8 96.6 76.4 97.6 72.5 97.6 L50.5 97.6 C46.6 97.6 44.2 96.6 42.8 94.4 C36.8 91.2 31.7 84.4 30.8 74.8 C29.8 64.2 34.8 55 44.5 50.6 Z"/>
+    <path d="M37.5 56.8 C21.5 50.6 15 64 21.2 75.4 C24.6 81.6 32.2 83.2 39.2 81.6" fill="none" stroke="#000000" stroke-width="8" stroke-linecap="round" stroke-linejoin="round"/>
+    <path d="M87.2 63.6 C94.8 61.4 97.4 51.8 104.2 49 C107.8 47.5 111 48.6 112.2 50.4 C112.8 51.4 112.2 52.6 110.6 53.6 C106.2 56.6 104.8 66.2 101.2 73.8 C97.8 81.2 91.8 85.4 84.5 86.6 L84.5 63.6 Z"/>
+  </g>
+  <g fill="none" stroke="#14FF1E" stroke-width="6.4" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M47.2 64.6 L58.4 71.8 L47.2 79"/>
+    <line x1="63.4" y1="80.6" x2="76.4" y2="80.6"/>
+  </g>
 </svg>
