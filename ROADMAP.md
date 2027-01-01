@@ -26,6 +26,7 @@ are complete. Executable protocol examples and latency measurements remain open.
 | [P13](#p13-additional-platforms) | Proposed | Native macOS and FreeBSD validation |
 | [P14](#p14-terminal-font-rendering) | X11 matrix verified | Physical display transitions, readability and rendering performance still to test |
 | [P15](#p15-protocol-security) | Complete on Linux | SSH agent forwarding disabled, verified pane recovery, two-account isolation tests, restricted captures and live read-only attachments |
+| [P16](#p16-session-discoverability-and-naming) | Proposed | Human-friendly `teatime list` output, rich session metadata, readable default GUI names and session renaming |
 
 [PROJECT.md](PROJECT.md) describes the design goals and the
 [development phases](docs/roadmap.md) give the high-level sequence.
@@ -727,6 +728,104 @@ Separate Unix accounts can receive capture or live viewing grants on dedicated s
   detach, verified recovery and unchanged shell geometry. The two-account
   test rejects input, management and access outside the grant, including
   by pane ID. See [ADR 0040](docs/adr/0040-live-viewers.md).
+
+## P16 Session discoverability and naming
+
+Today `teatime list` prints raw `<name>\t<pid>` lines and the desktop creates
+sessions with opaque `shell-<timestamp_hex>-<gui_pid_hex>-<serial_hex>` names
+in [layout.rs](crates/teatime/src/gui/layout.rs). Both the CLI listing and the
+desktop [session picker](crates/teatime/src/gui/dialogs.rs) lack the context
+needed to tell sessions apart or type short names for `attach` and `kill`.
+
+Keep all wire extensions negotiated and backward compatible with older clients
+and daemons. Update [protocol v1](docs/protocol.md), the [threat model](docs/security.md)
+and an [architecture decision record](docs/adr/) when implementing each step.
+
+### 1. Human-friendly `teatime list` output
+
+- [ ] **Format interactive output as an aligned table.** When stdout is a TTY,
+  print column headers (`SESSION`, `STATE`, `PANES`, `AGE`, `TITLE`, `PID`),
+  align columns, apply `--color` styling and truncate `TITLE` to the terminal
+  width with an ellipsis. Print `No active sessions.` with exit code `0` when
+  no sessions exist. Against older daemons without rich metadata, render a
+  clean two-column `SESSION` and `PID` table instead of empty placeholder columns.
+- [ ] **Preserve scriptability.** When stdout is not a TTY (pipes and
+  redirects), keep the existing headerless `<name>\t<pid>` output so existing
+  scripts and [CLI tests](crates/teatime/tests/commands.rs) continue to work.
+  Extend `teatime list --json` additively while preserving the existing `name`
+  and `pid` fields (`windows`, `panes`, `attachments`, `age_secs`, `title`,
+  `cwd` when negotiated).
+
+### 2. Server-owned session metadata (`SESSION_INFO`)
+
+- [ ] **Negotiate rich session summaries.** Add a protocol capability bit
+  (`SESSION_INFO`) and bounded request/response frames (`ListDetails` /
+  `SessionDetails`) alongside legacy `List` / `Sessions` in
+  [teatime-protocol](crates/teatime-protocol/src/lib.rs). Each entry carries:
+  `name`, active-pane `pid`, `windows` count, `panes` count, total
+  `attachments`, monotonic `age_secs` from `SessionEntry` creation, sanitized
+  OSC 2 `title` (up to `MAX_TITLE`, 64 bytes) and sanitized `cwd` (bounded to
+  256 UTF-8 bytes without control characters; empty when unavailable).
+- [ ] **Keep listing non-blocking and portable.** Track `created_at: Instant`
+  and cached active-pane titles in [server.rs](crates/teatimed/src/server.rs)
+  so a busy or stalled shell cannot block `teatime list`. Isolate Linux
+  `/proc/<pid>/cwd` string lookup behind the existing OS boundary in
+  [pty.rs](crates/teatimed/src/pty.rs) and fall back cleanly on non-Linux hosts.
+- [ ] **Keep restricted sockets isolated.** Exclude `SESSION_INFO` from
+  agent-capture and live-viewer socket negotiation so session names, titles
+  and working directories cannot leak across Unix accounts.
+- [ ] **Surface metadata in the desktop picker.** Update the
+  [session picker dialog](crates/teatime/src/gui/dialogs.rs) to show state,
+  pane count, age and title/CWD alongside each session name, with graceful
+  fallback for older daemons.
+
+### 3. Readable default GUI session names
+
+- [ ] **Allocate short names (`shell-1`, `shell-2`, …).** Stop generating
+  `shell-<timestamp>-<pid>-<serial>` names for new desktop sessions. Assign
+  the lowest unused `shell-<N>` name (server-assigned under the session lock
+  when supported, with a bounded client-side retry fallback on `Exists` for
+  older daemons).
+- [ ] **Keep existing layouts compatible.** Continue opening and displaying
+  saved `desktop.json` layouts that reference legacy `shell-<hex>-…` names,
+  and simplify [sidebar](crates/teatime/src/gui/sidebar.rs) and tab labels
+  for short `shell-<N>` names.
+
+### 4. Session renaming (`SESSION_RENAME`)
+
+- [ ] **Add `RenameSession` to protocol and daemon.** Negotiate
+  `SESSION_RENAME` on the owner socket and add `RenameSession(old, new)`
+  returning `Ok` (including `old == new`), `Missing`, `Exists` or `Invalid`.
+  Validate `new` with `Name`, update the session map and every `PaneEntry`
+  atomically under the registry lock and preserve `SessionEntry.generation` so
+  active attachments and verified `ResumePane` / `ResumeView` identities keep
+  working uninterrupted.
+- [ ] **Preserve [P15](#p15-protocol-security) grant invariants.** Reject
+  renaming any session bound to an active `--agent-capture` or `--viewer`
+  grant in [grants.rs](crates/teatimed/src/grants.rs) (`Invalid`), and never
+  let a rename consume `pending_captures` or `pending_views` for the target
+  name. Reject `RenameSession` on restricted sockets.
+- [ ] **Expose rename in CLI and GUI.** Add `teatime rename <OLD|HOST/OLD> <NEW>`
+  (with `-S/--server`, `--json` and `--timeout`) in [main.rs](crates/teatime/src/main.rs)
+  and wire a `session.rename` action in the desktop that updates the open
+  layout, terminal map, focus and persisted `desktop.json` after daemon
+  acknowledgement.
+
+**Acceptance criteria**
+
+- Unit, property and fuzz tests cover `ListDetails`, `SessionDetails` and
+  `RenameSession` framing, length caps, control-character sanitization and
+  malformed frames.
+- Headless integration tests in [headless.rs](crates/teatimed/tests/headless.rs)
+  verify rich listing across attached/detached multi-pane sessions, stalled
+  shells, older-client compatibility, atomic rename during active attachments,
+  `ResumePane` continuity after rename, rename races with `Kill`/`SplitPane`,
+  and P15 two-account isolation (restricted sockets cannot list metadata,
+  rename sessions or hijack pending grants).
+- CLI and desktop tests cover TTY table alignment, truncation, empty state,
+  piped TSV compatibility, additive `--json`, short default GUI names
+  (`shell-1`, `shell-2`, …), legacy `desktop.json` compatibility and GUI
+  rename persistence.
 
 ## Engineering checks
 
