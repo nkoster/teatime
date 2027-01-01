@@ -6,9 +6,11 @@ arbitrary shell commands as that user. A different UID must be denied by the
 private socket directory and peer credentials. Root can bypass the boundary.
 The daemon exposes no network listener. Remote sessions relay frames through
 `teatime proxy` under the authenticated remote Unix account. OpenSSH uses
-strict host-key verification and batch authentication. A `tailscale://`
-destination uses Tailscale SSH with tailnet-advertised host keys and tailnet
-SSH policy. The proxy connects through the same UID-checked socket.
+strict host-key verification and batch authentication. Teatime disables
+[SSH agent forwarding](remote.md#ssh-agent-forwarding) on its connections.
+A `tailscale://` destination uses Tailscale SSH with tailnet-advertised host
+keys and tailnet SSH policy. The proxy connects through the same UID-checked
+socket.
 See [ADR 0011](adr/0011-remote-transport-and-tailscale.md).
 
 ## Known risks and limitations
@@ -31,8 +33,7 @@ tracks proposed changes and additional tests.
   may already have run.
 - **Network protection depends on SSH.** Protocol frames have no built-in
   authentication, encryption or integrity protection. Never expose the
-  raw stream over TCP. For OpenSSH, [check agent forwarding](remote.md#check-ssh-agent-forwarding)
-  to avoid giving the remote host access to your local SSH agent.
+  raw stream over TCP.
 - **Unix account isolation needs further testing.** The daemon and GUI
   enforce socket permissions and check peer UIDs. The automated suite
   does not yet test both sides of these connections under two distinct

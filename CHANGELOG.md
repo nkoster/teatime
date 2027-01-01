@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+
+- Teatime disables SSH agent forwarding even when `ForwardAgent yes` is
+  configured. You can still use your local SSH agent to log in.
+
 ## [0.1.14] - 2027-01-01
 
 ### Changed

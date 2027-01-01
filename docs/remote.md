@@ -20,25 +20,14 @@ Everyone connecting as the same remote Unix user shares access to that
 account's sessions. Use separate accounts when users or agents need
 isolation. Keep the daemon socket private and use SSH for network access.
 
-### Check SSH agent forwarding
+### SSH agent forwarding
 
-For regular OpenSSH destinations, Teatime respects your
-[`ForwardAgent` setting](https://man.openbsd.org/ssh_config#ForwardAgent).
-OpenSSH defaults to `no`. If forwarding is enabled, processes with access
-to the forwarded socket on the remote host can ask your local agent to
-authenticate using loaded keys.
-
-Check the [effective configuration](https://man.openbsd.org/ssh#G) before
-running even `remote test`. Use the SSH destination behind the Teatime
-label (`alice@lab.example` for `lab` above).
-
-```sh
-ssh -G -T alice@lab.example | grep '^forwardagent '
-```
-
-Unless you need forwarding, set `ForwardAgent no` in the matching `Host`
-block in `~/.ssh/config` before broader defaults. Repeat the check and
-look for `forwardagent no`. You can still use your local agent to log in.
+You can use your local SSH agent to log in. Teatime passes
+[`-a` to OpenSSH](https://man.openbsd.org/ssh#a) to disable agent
+forwarding even if `~/.ssh/config` sets `ForwardAgent yes`. This applies
+to remote tests, installation, session connections and reconnects.
+Commands you run on the remote host cannot use your local agent through
+that connection. Teatime leaves your SSH configuration unchanged.
 
 ## Install on a Linux host
 

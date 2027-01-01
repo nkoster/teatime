@@ -25,7 +25,7 @@ are complete. Executable protocol examples and latency measurements remain open.
 | [P12](#p12-maintenance-and-performance) | In progress | GUI refactoring, idle repaints and FreeType batching complete. Protocol examples and latency open |
 | [P13](#p13-additional-platforms) | Proposed | Native macOS and FreeBSD validation |
 | [P14](#p14-terminal-font-rendering) | X11 matrix verified | Physical display transitions, readability and rendering performance still to test |
-| [P15](#p15-protocol-security) | Proposed | SSH agent forwarding, pane identity on reconnect, Unix account isolation and restricted access for agents and viewers |
+| [P15](#p15-protocol-security) | In progress | SSH agent forwarding disabled. Reconnect identity, Unix account isolation tests and restricted access remain open |
 
 [PROJECT.md](PROJECT.md) describes the design goals and the
 [development phases](docs/roadmap.md) give the high-level sequence.
@@ -691,17 +691,17 @@ process with the same UID and access to the daemon socket can control all
 sessions. [Protocol capabilities](docs/protocol.md#capability-negotiation)
 describe supported features. Clients can request any supported capability.
 
-Start with SSH forwarding and reconnect identity. Run the two-account
+Next, verify pane identity on reconnect. Run the two-account
 tests before adding agent permissions, then use the same permission
 checks for read-only viewers.
 
 ### High priority
 
-- [ ] **Prevent unintended SSH agent forwarding.** Disable forwarding by
-  default for all Teatime SSH connections. Pass `-a` to OpenSSH even when
-  the user's configuration sets `ForwardAgent yes`. Test that the local
-  agent can still authenticate and that the remote process receives no
-  forwarded agent socket.
+- [x] **Prevent unintended SSH agent forwarding.** Both SSH transports
+  pass `-a`. The [local OpenSSH test](crates/teatime/tests/fixtures/ssh-agent.sh)
+  verifies agent login with `ForwardAgent yes` and checks that the remote
+  proxy receives no forwarded socket. The Tailscale adapter uses a simulated
+  CLI in the [transport tests](crates/teatime/tests/commands.rs).
 - [ ] **Resume only the original pane.** Bind the attachment to the daemon
   instance, session and pane. Have the daemon verify all three before
   reattaching or resizing the PTY. Switch the active pane during a disconnect

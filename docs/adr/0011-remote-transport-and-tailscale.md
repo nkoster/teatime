@@ -19,6 +19,12 @@ Tailscale SSH policy authorizes the incoming tailnet identity and Unix
 account. Under that account, `teatime proxy` connects to the private daemon
 socket and the same peer-UID check applies. [Tailscale SSH documentation](https://tailscale.com/docs/features/tailscale-ssh)
 
+Both transports pass [`-a`](https://man.openbsd.org/ssh#a) to OpenSSH
+for proxy and management commands. Honoring `ForwardAgent yes` would let
+remote processes request signatures from the local agent. Keeping
+`SSH_AUTH_SOCK` available to the local client preserves agent-based login
+without forwarding the socket.
+
 The TTY and GUI share a reconnect policy for established remote attachments.
 After transport loss, the client retires the stream, keeps the displayed
 state and retries with a 250 ms initial delay, doubling to a 3 s cap with up
