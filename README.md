@@ -42,9 +42,14 @@ Before updating, review [how to preserve running sessions and roll back](docs/pa
 with access to the daemon socket can read scrollback, send input and end
 sessions across that daemon. Use a separate Unix account for
 [agents](docs/agents.md#session-access) that should have limited access.
-After a [remote reconnect](docs/remote.md#test-and-attach), check which
-shell is active before entering sensitive data. See the
+After a manual attachment, check which shell is active before entering
+sensitive data. See the
 [known risks and precautions](docs/security.md#known-risks-and-limitations).
+
+**Upgrade both sides before attaching.** Local and remote attachments
+require `RESUME_PANE` on the client and running daemon. See the
+[upgrade guide](docs/packaging.md#upgrade-and-rollback) before stopping
+a daemon with live sessions.
 
 ## Run locally
 
@@ -94,7 +99,10 @@ target/debug/teatime new first-visit && target/debug/teatime attach first-visit
 - **Server split** (`teatime pane split`) starts another shell in the same
   session and makes the new pane active. Existing attachments stay with
   their original shells.
-- **Reconnect by name** opens the session's active pane at that moment.
+- **[Automatic SSH recovery](docs/remote.md#test-and-attach)** resumes
+  the original pane. If its identity cannot be verified, select a target
+  again.
+- **Attaching by name** opens the session's active pane at that moment.
   To return to a specific shell, find its pane ID and PID with
   `teatime session layout NAME` and use `teatime pane attach ID`.
   Pane IDs are local to the running daemon. See the

@@ -20,6 +20,10 @@ Suppose your desktop shows shell A, the only pane in session `dev`.
    shells, compare the pane IDs, PIDs and attachment counts in
    `teatime session layout NAME` for both sessions.
 
+If the SSH connection drops after step 2, [automatic recovery](remote.md#test-and-attach)
+returns to A. If Teatime cannot verify A, the view stays disconnected
+until you explicitly choose a new attachment.
+
 Up to eight attachments can share one server pane when all negotiate
 `MULTI_ATTACH`. The PTY uses the fewest rows and fewest columns requested
 by any attached client. For example, 30 × 100 and 40 × 80 share a 30 × 80
@@ -57,10 +61,9 @@ the attached server pane ends that attachment. On reconnect the desktop
 returns to live output, closes stale History and repeats an open search
 on the new attachment.
 
-Older daemons that omit `AttachedPane` can only be queried by session name
-from this view. If another client changes the active pane, reads can then
-show that pane's output. Use a daemon with `WORKING_DIRECTORY` support for
-pane-specific reads. See [ADR 0017](adr/0017-attachment-scoped-reads.md).
+The desktop requires `RESUME_PANE` for local and remote attachments.
+History, Find and scrolling use the pane ID from `AttachedIdentity`.
+See [ADR 0017](adr/0017-attachment-scoped-reads.md).
 
 **History** shows recent rows above the live screen. The desktop limits the
 dialog to the configured row count and the negotiated

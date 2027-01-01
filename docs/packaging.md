@@ -88,6 +88,13 @@ for limits on rollback.
 
 ## Upgrade and rollback
 
+**Attachment compatibility changed after v0.1.14.** The client and
+running daemon must both support `RESUME_PANE` for local and remote
+attachments. Both versions can report protocol v1. A successful `list`
+or `server status` alone does not establish attachment compatibility.
+Keep the previous client available to finish work on an older daemon.
+For remote destinations, `teatime remote test HOST` checks the capability.
+
 ### Before changing files
 
 Use a terminal outside the daemon you plan to update. Record the paths and

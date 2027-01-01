@@ -10,9 +10,8 @@ each read would still race a selection change.
 
 ## Decision
 
-Use the pane ID negotiated at attach time under [ADR 0015](0015-inherit-shell-working-directory.md)
-for all three reads, including relative scrollback requests. Keep the existing
-session-name fallback for attachments without an ID. A failed pane read never
+Use the pane ID from [`AttachedIdentity`](0038-verified-pane-resume.md)
+for all three reads, including relative scrollback requests. A failed pane read never
 falls back to a name or starts a daemon.
 
 Each initial snapshot gets a fresh client-local generation, including when a
@@ -22,9 +21,6 @@ page when the attachment changes. Redispatch an open search after reconnect.
 
 ## Trade-offs
 
-Reconnecting by name preserves existing session semantics and can select a
-different shell. Reusing an old numeric ID could select an unrelated pane
-after a daemon restart. Protocol v1 has no persistent daemon identity.
-Without `AttachedPane`, an older daemon can still resolve a name to a
-different pane after a split. The desktop keeps those legacy reads available
-with this documented limitation. No wire format changes are needed.
+Independent read requests still use IDs scoped to the current daemon.
+Requiring an identity at attachment time removes the session-name fallback
+that could redirect a read after a split. Older daemons cannot attach.

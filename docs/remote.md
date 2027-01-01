@@ -48,14 +48,22 @@ the selected local artifact, whose provenance is controlled by the operator.
 
 ## Test and attach
 
-Run `teatime remote test lab` to check the proxy and session list. Then
-run `teatime connect lab dev` to create or join the `dev` session. Press
+Run `teatime remote test lab` to check the proxy, attachment support and
+session list. If the running remote daemon lacks `RESUME_PANE`, follow
+the [upgrade guide](packaging.md#upgrade-and-rollback). Installing a new
+binary leaves an existing daemon running its previous code.
+
+Once the test succeeds, run `teatime connect lab dev` to create or join
+the `dev` session. Press
 **Ctrl-]** to detach and use `teatime attach lab/dev` to return.
 List destinations with `teatime remote list --json`. To forget the local
 label, use `teatime remote remove lab`.
 
-After an established remote attachment drops, the TTY and desktop clients
-keep the last screen visible and show a reconnecting indicator. They retry
+After a connection drops, the TTY and desktop clients automatically resume
+only the original pane, even if another client activated a different pane.
+This requires [verified recovery](protocol.md#remote-attachment-recovery-and-response-validation)
+on both the client and daemon. During recovery the clients keep the last
+screen visible and show a reconnecting indicator. They retry
 with exponential backoff and jitter for up to 60 seconds. A new snapshot
 restores the screen, with input resuming on the new attachment. Input entered
 while reconnecting is discarded. Ctrl-] still detaches a TTY, and closing a
@@ -63,13 +71,13 @@ desktop view cancels its reconnect. A shell exit ends the attachment.
 During recovery, clients retry attachment conflicts and capacity errors.
 Other protocol refusals end recovery.
 
-**Check the active shell before typing sensitive input.** Reconnecting
-by name selects the current active pane. The session may have been
-recreated, and a restarted daemon can reuse pane IDs. In another terminal,
-run `teatime -S lab session layout dev` to inspect the panes and shell PIDs.
-If the target is unclear, detach and select it again. Input sent just
-before the drop may already have reached the shell. Check the result
-before repeating a command.
+**If Teatime cannot verify the pane**, automatic recovery stops. This
+happens after a daemon restart or when the original pane is gone.
+Inspect the current panes and shell PIDs with
+`teatime -S lab session layout dev`. Use `teatime -S lab pane attach ID`
+to select a particular pane. Attaching by name or clicking **Reconnect**
+in the desktop opens the session's current active pane. Check whether a
+command sent just before the drop already ran before repeating it.
 
 ## Tailscale SSH
 

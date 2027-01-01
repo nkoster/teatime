@@ -9,8 +9,9 @@ of a desktop view already attached to one of its panes.
 
 ## Decision
 
-Negotiate `WORKING_DIRECTORY` to identify the pane at attachment time and to
-create a named session by referencing that pane. The daemon resolves the
+Negotiate `WORKING_DIRECTORY` to create a named session by referencing a
+source pane. [ADR 0038](0038-verified-pane-resume.md) supersedes the
+original use of this capability to identify the attached pane. The daemon resolves the
 directory at creation time. Its server-owned splits use their target pane,
 and server-owned windows use the session's active pane.
 

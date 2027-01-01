@@ -25,7 +25,7 @@ are complete. Executable protocol examples and latency measurements remain open.
 | [P12](#p12-maintenance-and-performance) | In progress | GUI refactoring, idle repaints and FreeType batching complete. Protocol examples and latency open |
 | [P13](#p13-additional-platforms) | Proposed | Native macOS and FreeBSD validation |
 | [P14](#p14-terminal-font-rendering) | X11 matrix verified | Physical display transitions, readability and rendering performance still to test |
-| [P15](#p15-protocol-security) | In progress | SSH agent forwarding disabled. Reconnect identity, Unix account isolation tests and restricted access remain open |
+| [P15](#p15-protocol-security) | In progress | SSH agent forwarding disabled and automatic recovery bound to the original pane. Unix account isolation tests and restricted access remain open |
 
 [PROJECT.md](PROJECT.md) describes the design goals and the
 [development phases](docs/roadmap.md) give the high-level sequence.
@@ -355,8 +355,8 @@ daemon has no Lua dependency. A restricted Lua 5.4 VM provides
 
 [ADR 0011](docs/adr/0011-remote-transport-and-tailscale.md) keeps the daemon
 on a private Unix socket. Both OpenSSH and Tailscale SSH run the same proxy.
-An established TTY or desktop attachment retries transient transport loss
-with exponential backoff and jitter for up to 60 seconds.
+An established TTY or desktop attachment with [verified pane identity](docs/adr/0038-verified-pane-resume.md)
+retries transient transport loss with exponential backoff and jitter for up to 60 seconds.
 
 **Acceptance criteria**
 
@@ -691,9 +691,8 @@ process with the same UID and access to the daemon socket can control all
 sessions. [Protocol capabilities](docs/protocol.md#capability-negotiation)
 describe supported features. Clients can request any supported capability.
 
-Next, verify pane identity on reconnect. Run the two-account
-tests before adding agent permissions, then use the same permission
-checks for read-only viewers.
+Next, run the two-account tests before adding agent permissions, then
+use the same permission checks for read-only viewers.
 
 ### High priority
 
@@ -702,14 +701,13 @@ checks for read-only viewers.
   verifies agent login with `ForwardAgent yes` and checks that the remote
   proxy receives no forwarded socket. The Tailscale adapter uses a simulated
   CLI in the [transport tests](crates/teatime/tests/commands.rs).
-- [ ] **Resume only the original pane.** Bind the attachment to the daemon
-  instance, session and pane. Have the daemon verify all three before
-  reattaching or resizing the PTY. Switch the active pane during a disconnect
-  and verify that both TTY and GUI clients return to the original pane.
-  Test daemon restarts, reused pane IDs, recreated sessions with the same
-  name and older peers. If identity cannot be verified, require explicit
-  target selection before attaching or sending input.
-  See [ADR 0011](docs/adr/0011-remote-transport-and-tailscale.md).
+- [x] **Resume only the original pane.** All attachments require
+  `RESUME_PANE` on both peers. The server checks its instance ID, session
+  generation and pane ID before resuming or resizing. Local
+  [TTY](crates/teatime/tests/restore.rs) and [GUI](crates/teatime/src/gui/terminal/attachment_tests.rs)
+  tests switch the active pane during a disconnect. Tests cover daemon
+  restarts, reused IDs, recreated sessions and refusal of older peers.
+  Replacing a pane requires explicit selection. See [ADR 0038](docs/adr/0038-verified-pane-resume.md).
 - [ ] **Restrict AI agents and other limited clients.** Identify restricted
   clients independently of the capabilities they request. Enforce permissions
   per session and operation in the daemon. Test that requesting `AGENT_IO`

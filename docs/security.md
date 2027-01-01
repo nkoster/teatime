@@ -25,12 +25,13 @@ tracks proposed changes and additional tests.
   blocks concurrent attachments and one-shot input while attached. It
   still allows capture and session termination. Use separate Unix accounts
   for [agents](agents.md#session-access) or users who should be isolated.
-- **Reconnects can reach a different shell.** Clients discard pending input
-  and restart display sequencing on a fresh attachment. A session can
-  change its active pane or be recreated under the same name. Pane IDs
-  can repeat after a daemon restart. [Check the target](remote.md#test-and-attach)
+- **Attachment identity has a limited scope.** Every attachment requires
+  `RESUME_PANE` on both peers. Automatic recovery checks the original
+  daemon, session and pane. Manual attachments and saved desktop layouts can
+  select a different shell. [Check the target](remote.md#test-and-attach)
   before sending sensitive input. A command sent before the disconnect
-  may already have run.
+  may already have run. The identity cannot authenticate the server or
+  detect a program change inside a running shell.
 - **Network protection depends on SSH.** Protocol frames have no built-in
   authentication, encryption or integrity protection. Never expose the
   raw stream over TCP.

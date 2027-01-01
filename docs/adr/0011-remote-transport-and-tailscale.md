@@ -61,10 +61,9 @@ uses the installed Tailscale and SSH clients and delegates identity and
 account selection to tailnet policy. The daemon continues to accept Unix
 socket connections only.
 
-Reattach addresses the configured session name or pane ID. Protocol v1
-does not include a daemon-incarnation token, so a target deliberately
-recreated under the same name or ID can refer to a replacement. Recovery is
-limited to the active server lifetime and any retained sessions.
+[ADR 0038](0038-verified-pane-resume.md) supersedes the original retry
+by session name or numeric pane ID. Automatic recovery now requires
+verified pane identity on both connections.
 
 The frame encoding and version stay at v1. Receivers now reject display
 bytes outside the projected ANSI subset and inconsistent layout trees.

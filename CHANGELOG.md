@@ -9,6 +9,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
+- **Breaking change.** Local and remote attachments require `RESUME_PANE`
+  on both the client and running daemon. Automatic SSH recovery verifies
+  the original daemon, session and pane before attaching or resizing.
+  If the pane is gone, select a target again. See the
+  [upgrade guide](docs/packaging.md#upgrade-and-rollback) to protect
+  running sessions.
 - Teatime disables SSH agent forwarding even when `ForwardAgent yes` is
   configured. You can still use your local SSH agent to log in.
 
