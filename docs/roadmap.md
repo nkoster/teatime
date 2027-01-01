@@ -1,10 +1,19 @@
 # Development phases
 
-See the [project roadmap](../ROADMAP.md) for milestone status and open work.
-The next release milestone is [Linux candidate validation](../ROADMAP.md#p10-linux-release-validation)
-on x86_64 and aarch64.
+## Current priority
 
-The phases below describe the original development sequence.
+Build the [headless soak test for `teatimed`](../ROADMAP.md#headless-soak-test).
+Run eight sessions for one hour with continuous output, scrollback
+searches, resizes, reconnects and session turnover. Automatically report
+resource use, input latency and any failures in session recovery or cleanup.
+
+Repeat the test with the same candidate packages used for
+[Linux release validation](../ROADMAP.md#p10-linux-release-validation) on
+x86_64 and aarch64. Keep live OpenSSH recovery in the release checklist.
+Use the headless baseline to guide [performance work](../ROADMAP.md#p12-maintenance-and-performance)
+and measure latency to visible desktop output separately.
+
+## Original development phases
 
 1. Headless foundation. Validate a persistent named shell, attach and detach,
    screen reconnect, resize and cleanup on Linux.

@@ -1,11 +1,13 @@
 # Teatime roadmap
 
-**Latest pre-release · v0.1.13 · Roadmap updated 2026-12-29**
+**Latest pre-release · v0.1.13 · Roadmap updated 2027-01-01**
 
-The next milestone is to validate one Linux release candidate on **x86_64
-and aarch64**. The desktop, headless CLI and daemon are available for
-testing. The [support matrix](docs/packaging.md#support-matrix) describes
-what has been verified for each platform and transport.
+**Next, build the [headless soak test](#headless-soak-test)** for `teatimed`
+to establish a baseline for resource use and input latency.
+
+The next release milestone is to validate one Linux candidate on **x86_64
+and aarch64**. The [support matrix](docs/packaging.md#support-matrix)
+describes what has been verified for each platform and transport.
 
 In v0.1.11, you can [drag desktop panes within a tab](#p6-native-desktop).
 The daemon [rewraps completed output on resize](#p3-terminal-and-scrollback)
@@ -17,7 +19,7 @@ are complete. Executable protocol examples and latency measurements remain open.
 | --- | --- | --- |
 | [P0–P8](#product-milestones) | Core features implemented, follow-ups open | Core features, native desktop, remote access and automation |
 | [P9](#p9-reliability-and-release-preparation) | Implemented in v0.1.6 | Correctness fixes, installer, documentation and candidate workflow |
-| [P10](#p10-linux-release-validation) | Open | Validate the candidate packages and record the joint release decision |
+| [P10](#p10-linux-release-validation) | Open | Establish the headless baseline, validate the candidate packages and record the joint release decision |
 | [P11](#p11-history-and-unicode-search) | Implemented in v0.1.9 | Stable History results during output and equivalent Unicode spellings |
 | [P12](#p12-maintenance-and-performance) | In progress | GUI refactoring, idle repaints and FreeType batching complete. Protocol examples and latency open |
 | [P13](#p13-additional-platforms) | Proposed | Native macOS and FreeBSD validation |
@@ -36,6 +38,29 @@ criteria. Its feature counts describe the starting point.
 The proposed first stable release covers local sessions and OpenSSH on
 Linux. Tailscale SSH remains experimental pending a live tailnet test.
 macOS and FreeBSD have packaging scripts and remain unsupported.
+
+### Headless soak test
+
+- [ ] **Automate the workload.** Start a foreground `teatimed` release build
+  with a private temporary directory and Unix socket. Run eight concurrent
+  sessions for one hour. Keep some shells producing continuous output while
+  clients page through and search scrollback, resize terminals, disconnect
+  and reattach. Repeatedly close and replace other sessions.
+- [ ] **Check session continuity and cleanup.** Verify that reattaching
+  restores the same shell PID and current screen. Check that closed sessions
+  release their children and names. After closing all sessions, compare
+  process and descriptor counts with the idle baseline, then verify clean
+  daemon shutdown.
+- [ ] **Measure the daemon.** Sample CPU use, resident memory, open file
+  descriptors and child process counts at idle, during warm-up, throughout
+  sustained load and after cleanup. Measure p50 and p95 latency from sending
+  input over the socket to receiving the corresponding screen update. Use a
+  unique response from the child so terminal echo cannot satisfy the probe.
+- [ ] **Generate a report automatically.** Record the commit, host, workload
+  settings and command needed to repeat the run. Include the time series,
+  latency percentiles, timeouts and failed checks. Flag sustained growth
+  after scrollback fills, stalls and resources left behind. Investigate
+  anomalies before using the run as a baseline for [P12](#p12-maintenance-and-performance).
 
 ### Candidate checklist
 
@@ -71,10 +96,9 @@ macOS and FreeBSD have packaging scripts and remain unsupported.
   verify that reconnect restores the same shell and a fresh snapshot without
   replaying input. Check shell exit and explicit refusal separately. See
   [remote recovery](docs/remote.md#test-and-attach).
-- [ ] **Measure sustained use.** The proposed first run mixes output, search,
-  scrolling and reconnects for one hour. Record memory, open descriptors,
-  process counts and input latency at startup, after warm-up and at the end.
-  Investigate persistent growth or stalls.
+- [ ] **Repeat the [headless soak test](#headless-soak-test)** with the
+  candidate packages on both architectures. Compare runs on the same host
+  with the same workload and keep the reports with the candidate manifest.
 - [ ] **Review and decide.** Record the support scope, test results, accepted
   limitations and release notes. The maintainer and reviewer must both
   approve the same commit, version and manifest SHA-256 before publication.
@@ -520,11 +544,14 @@ the protocol decision, compatibility limits and search benchmarks.
   selection and attachment handling](crates/teatime/src/gui/terminal.rs).
 - [ ] Add executable [protocol](docs/protocol.md) examples and run them in
   CI alongside the existing documentation checks.
-- [ ] Measure median and 95th-percentile latency from input to visible
-  output with multiple clients and concurrent searches. Compare builds on
-  the same host before changing scheduling or copying. The existing
-  [terminal benchmark](crates/teatimed/benches/terminal.rs) excludes
-  socket and GUI costs.
+- [ ] Use the [headless soak test](#headless-soak-test) to compare daemon
+  resource use and socket round-trip latency across builds on the same host
+  before changing scheduling or copying. The existing
+  [terminal benchmark](crates/teatimed/benches/terminal.rs) excludes socket
+  and GUI costs.
+- [ ] Separately measure p50 and p95 latency from input to visible desktop
+  output with multiple clients and concurrent searches. The headless
+  measurement ends before rendering.
 
 ### CPU reduction paths (maximized terminal workloads)
 
