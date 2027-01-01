@@ -22,7 +22,7 @@ No Electron. No tmux wrapper. Just one persistent workspace.
 
 *OpenCode, Antigravity CLI, and Neovim side by side in a single persistent Teatime workspace.*
 
-- **Persistent by design:** Named sessions, windows, and split panes live in `teatimed` with their own PTYs and scrollback. Detach, close the window, or reconnect later right where you left off.
+- **Persistent by design:** Named sessions, windows, and split panes live in `teatimed` with their own PTYs and scrollback. Your shells keep running when you detach or close the window.
 - **Native desktop + headless CLI:** Native Wayland/X11 GUI with tabs, split panes, and a collapsible host sidebar, paired with a zero-graphics static musl binary for servers.
 - **Built for agents & automation:** Machine-readable JSON CLI, bounded pane capture and input, and built-in skill installers for Codex, Claude Code, Copilot, Gemini CLI, Antigravity, Cursor, and OpenCode.
 - **Your setup, your rules:** Hot-reloaded Lua config (`init.lua`), themes, and dry-run migration from tmux, Ghostty, or Herd.
@@ -35,6 +35,16 @@ implements a subset of xterm behavior. See the [support matrix](docs/packaging.m
 For v0.1.5 and earlier, use the [direct Linux downloads](https://github.com/nkoster/teatime/releases).
 The [installer](docs/packaging.md#linux-installer) requires newer release assets.
 Before updating, review [how to preserve running sessions and roll back](docs/packaging.md#upgrade-and-rollback).
+
+## Security
+
+**Your Unix account is the trust boundary.** Any process running as you
+with access to the daemon socket can read scrollback, send input and end
+sessions across that daemon. Use a separate Unix account for
+[agents](docs/agents.md#session-access) that should have limited access.
+After a [remote reconnect](docs/remote.md#test-and-attach), check which
+shell is active before entering sensitive data. See the
+[known risks and precautions](docs/security.md#known-risks-and-limitations).
 
 ## Run locally
 

@@ -57,6 +57,15 @@ capacity, retention and frame sizes.
 
 ## Capability negotiation
 
+Protocol v1 relies on the [transport](security.md#known-risks-and-limitations)
+for peer authentication and on SSH for encryption and integrity over the
+network. The frames themselves provide none of these protections.
+
+Capabilities select features for one connection. Any client admitted to
+the daemon socket can request any supported bit, including `AGENT_IO` and
+`SERVER_CONTROL`. Omitting bits from Hello cannot restrict future connections.
+The daemon has no per-session access list or read-only client role.
+
 Hello and Welcome are required on every connection. The client must advertise
 bit 0, the ANSI display format. The following bits are optional.
 
@@ -366,7 +375,10 @@ account's Unix socket. Reconnection performs a new Hello/Welcome and Attach
 or AttachPane exchange. Its initial Snapshot starts at sequence zero. The
 client discards pending input and previous projection sequence state when
 the transport drops. The snapshot shows the selected pane's current screen.
-Pane IDs can be reused after a daemon restart.
+Sequence numbers order frames within one attachment. They cannot establish
+that a new attachment reaches the original shell. A named session can
+change its active pane or be recreated, and a restarted daemon can reuse
+pane IDs. Protocol v1 has no persistent identity check across connections.
 
 Snapshot and Update contain complete ANSI projection operations. Valid
 sequences cover cursor position, cursor visibility and shape, erase display or
