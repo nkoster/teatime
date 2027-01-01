@@ -1,9 +1,5 @@
 <h1>
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/teatime-logo-dark.svg">
-    <source media="(prefers-color-scheme: light)" srcset="docs/assets/teatime-logo-light.svg">
-    <img alt="" src="docs/assets/teatime-logo-light.svg" height="34" align="absmiddle">
-  </picture>
+  <img alt="" src="docs/assets/teatime-logo.webp" height="34" align="absmiddle">
   Teatime
 </h1>
 
