@@ -1,4 +1,11 @@
-# Teatime
+<h1>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/teatime-logo-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="docs/assets/teatime-logo-light.svg">
+    <img alt="" src="docs/assets/teatime-logo-light.svg" height="34" align="absmiddle">
+  </picture>
+  Teatime
+</h1>
 
 [![Platform validation](https://github.com/nkoster/teatime/actions/workflows/platforms.yml/badge.svg)](https://github.com/nkoster/teatime/actions/workflows/platforms.yml)
 [![Fuzz smoke](https://github.com/nkoster/teatime/actions/workflows/fuzz-smoke.yml/badge.svg)](https://github.com/nkoster/teatime/actions/workflows/fuzz-smoke.yml)
