@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.14] - 2027-01-01
+
+### Changed
+
+- **Returning to live output.** A down arrow replaces the **Live** label
+  in scrollback. Click the arrow or the row counter to follow new output.
+  The “Scroll to bottom” tooltip appears on hover once per pane.
+
 ### Fixed
 
 - **Midnight Commander colors.** The built-in `Teatime` theme now uses
@@ -380,7 +388,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   multi-client attach with backpressure, and Linux release packaging (tarballs
   and `.deb`).
 
-[Unreleased]: https://github.com/nkoster/teatime/compare/v0.1.13...HEAD
+[Unreleased]: https://github.com/nkoster/teatime/compare/v0.1.14...HEAD
+[0.1.14]: https://github.com/nkoster/teatime/compare/v0.1.13...v0.1.14
 [0.1.13]: https://github.com/nkoster/teatime/compare/v0.1.12...v0.1.13
 [0.1.12]: https://github.com/nkoster/teatime/compare/v0.1.11...v0.1.12
 [0.1.11]: https://github.com/nkoster/teatime/compare/v0.1.10...v0.1.11
