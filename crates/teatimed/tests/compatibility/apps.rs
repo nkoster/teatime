@@ -49,13 +49,7 @@ printf '\nAPP_EXIT_%s\n' "$status"
         )
         .unwrap();
         let size = Size::new(24, 96).unwrap();
-        let mut peer =
-            Peer::connect(&daemon.socket, ANSI_DISPLAY | EXTENDED_SGR | KEYBOARD_MODES).await;
-        peer.send(Message::Attach {
-            name: name.clone(),
-            size,
-        })
-        .await;
+        let peer = Peer::attach(&daemon, &name, size, EXTENDED_SGR | KEYBOARD_MODES).await;
         let parser = vt100::Parser::new(size.rows(), size.cols(), 0);
         let mut app = Self {
             daemon,

@@ -1,8 +1,7 @@
 use std::{path::PathBuf, time::Duration};
 
 use teatime_protocol::{
-    ANSI_DISPLAY, ErrorCode, HISTORY, MULTIPLEX, SCROLLBACK, SERVER_CONTROL, SplitAxis,
-    WORKING_DIRECTORY,
+    ANSI_DISPLAY, ErrorCode, MULTIPLEX, Name, RESUME_PANE, SERVER_CONTROL, SplitAxis,
 };
 use tokio::{
     runtime::Handle,
@@ -11,7 +10,7 @@ use tokio::{
 
 use super::{rows::RenderedRow, *};
 use crate::{
-    client::{self, AttachTarget, Client, IO_TIMEOUT, Target},
+    client::{self, Client, IO_TIMEOUT, Target},
     gui::layout::Session,
     storage::tests::Temp,
 };
@@ -72,9 +71,9 @@ async fn fill(terminal: &mut Terminal, marker: &str) {
     .unwrap();
 }
 
-async fn check_reads(connection: &Connection, terminal: &mut Terminal, name: &Name, marker: &str) {
+async fn check_reads(connection: &Connection, terminal: &mut Terminal, marker: &str) {
     let attachment = terminal.attachment().unwrap();
-    let target = attachment.target(name.clone());
+    let target = attachment.target();
     let history = connection.history(target.clone(), 20).await.unwrap();
     let hits = connection
         .search(target, marker.into(), true, false, 100)
@@ -161,7 +160,7 @@ async fn reads_follow_the_attached_pane_across_external_layout_changes() {
     let name: Name = session.name.parse().unwrap();
     let mut first = attach(&connection, &session).await;
     let original = first.attachment().unwrap();
-    let a = original.pane_id.unwrap();
+    let a = original.pane_id;
     let Message::PaneCreated {
         window_id,
         pane_id: b,
@@ -179,10 +178,10 @@ async fn reads_follow_the_attached_pane_across_external_layout_changes() {
         panic!("split failed")
     };
     let mut second = attach(&connection, &session).await;
-    assert_eq!(second.attachment().unwrap().pane_id, Some(b));
+    assert_eq!(second.attachment().unwrap().pane_id, b);
     fill(&mut first, "ALPHA").await;
     fill(&mut second, "BRAVO").await;
-    check_reads(&connection, &mut first, &name, "ALPHA").await;
+    check_reads(&connection, &mut first, "ALPHA").await;
     assert_eq!(
         control(
             &connection,
@@ -195,7 +194,7 @@ async fn reads_follow_the_attached_pane_across_external_layout_changes() {
         .await,
         Message::Ok
     );
-    check_reads(&connection, &mut second, &name, "BRAVO").await;
+    check_reads(&connection, &mut second, "BRAVO").await;
     assert_eq!(
         control(
             &connection,
@@ -207,7 +206,7 @@ async fn reads_follow_the_attached_pane_across_external_layout_changes() {
         .await,
         Message::Ok
     );
-    check_reads(&connection, &mut second, &name, "BRAVO").await;
+    check_reads(&connection, &mut second, "BRAVO").await;
     timeout(
         IO_TIMEOUT,
         first.display.wait_for(|d| d.attachment().is_none()),
@@ -215,7 +214,7 @@ async fn reads_follow_the_attached_pane_across_external_layout_changes() {
     .await
     .unwrap()
     .unwrap();
-    let closed = original.target(name.clone());
+    let closed = original.target();
     let err = connection.history(closed.clone(), 20).await.unwrap_err();
     assert_eq!(client::daemon_error_code(&err), Some(ErrorCode::Missing));
     let err = connection
@@ -225,18 +224,104 @@ async fn reads_follow_the_attached_pane_across_external_layout_changes() {
     assert_eq!(client::daemon_error_code(&err), Some(ErrorCode::Missing));
     first.scroll.move_lines(10);
     let req = first.scroll.request(24, 80).unwrap();
-    let err = connection
-        .scrollback_page(name.clone(), req)
-        .await
-        .unwrap_err();
+    let err = connection.scrollback_page(req).await.unwrap_err();
     assert_eq!(client::daemon_error_code(&err), Some(ErrorCode::Missing));
 
     // Reattaching by name now selects B, even though the old view was on A.
     let mut reopened = attach(&connection, &session).await;
     assert_eq!(reopened.pane_id(), Some(b));
     assert_ne!(reopened.attachment(), second.attachment());
-    check_reads(&connection, &mut reopened, &name, "BRAVO").await;
+    check_reads(&connection, &mut reopened, "BRAVO").await;
     assert_eq!(control(&connection, Message::Shutdown).await, Message::Ok);
+    assert!(
+        timeout(IO_TIMEOUT, daemon.wait())
+            .await
+            .unwrap()
+            .unwrap()
+            .success()
+    );
+}
+
+#[tokio::test]
+async fn gui_resumes_original_pane_after_active_pane_changed_offline() {
+    use tokio::net::{UnixListener, UnixStream};
+
+    let (temp, mut daemon, server, session) = start_session().await;
+    let name: Name = session.name.parse().unwrap();
+    let path = temp.0.join("relay.sock");
+    let listener = UnixListener::bind(&path).unwrap();
+    let target = Target::Local(path);
+    let relay = || async {
+        let (mut client, _) = listener.accept().await.unwrap();
+        let mut upstream = UnixStream::connect(server.target.local_path().unwrap())
+            .await
+            .unwrap();
+        tokio::io::copy_bidirectional(&mut client, &mut upstream)
+            .await
+            .unwrap();
+    };
+    let (display, mut view) = watch::channel(Display {
+        status: Status::Connecting,
+        generation: 0,
+        screen: None,
+        pane_id: None,
+        title: String::new(),
+        hyperlinks: vec![],
+    });
+    let updates = Updates {
+        display: &display,
+        ctx: &egui::Context::default(),
+        viewport: egui::ViewportId::ROOT,
+    };
+    let (_size, sizes) = watch::channel(Size::DEFAULT);
+    let (input, inbox) = mpsc::channel(INPUT_QUEUE);
+    let worker = connection::drive_session(&target, name.clone(), true, sizes, inbox, &updates);
+    let outage = async {
+        // Dropping the relay interrupts the stream without ending the shell.
+        let original = tokio::select! {
+            () = relay() => panic!("relay closed before attach"),
+            d = view.wait_for(|d| d.attachment().is_some()) => d.unwrap().attachment().unwrap(),
+        };
+        view.wait_for(|d| matches!(d.status, Status::Reconnecting))
+            .await
+            .unwrap();
+        let Message::PaneCreated { pane_id: other, .. } = control(
+            &server,
+            Message::SplitPane {
+                session: name.clone(),
+                pane_id: original.pane_id,
+                axis: SplitAxis::Horizontal,
+            },
+        )
+        .await
+        else {
+            panic!("split failed")
+        };
+        let resumed = async {
+            let current = view
+                .wait_for(|d| d.attachment().is_some())
+                .await
+                .unwrap()
+                .attachment()
+                .unwrap();
+            assert_ne!(current.generation, original.generation);
+            assert_eq!(current.pane_id, original.pane_id);
+            input
+                .send((current.generation, b"exit 17\r".to_vec()))
+                .await
+                .unwrap();
+        };
+        tokio::join!(relay(), resumed);
+        let Message::Layout(layout) = control(&server, Message::LayoutQuery(name)).await else {
+            panic!("missing layout");
+        };
+        assert_eq!(layout.windows[0].active_pane, other);
+    };
+    let (result, ()) = timeout(IO_TIMEOUT, async { tokio::join!(worker, outage) })
+        .await
+        .unwrap();
+    assert_eq!(result.unwrap(), 17);
+    assert_eq!(control(&server, Message::Shutdown).await, Message::Ok);
     assert!(
         timeout(IO_TIMEOUT, daemon.wait())
             .await
@@ -276,7 +361,7 @@ async fn reconnect_discards_old_reads_even_when_the_pane_id_is_reused() {
         viewport,
     };
     let projection = Projection::new();
-    updates.publish_initial(&projection, Some(7));
+    updates.publish_initial(&projection, 7);
     terminal.sync_attachment(&tx.borrow());
     let original = terminal.attachment().unwrap();
     let job = ReadJob {
@@ -323,7 +408,7 @@ async fn reconnect_discards_old_reads_even_when_the_pane_id_is_reused() {
     assert!(job.is_current(terminal.attachment()));
     updates.reconnecting();
     assert!(!job.is_current(terminal.attachment()));
-    updates.publish_initial(&projection, Some(7));
+    updates.publish_initial(&projection, 7);
     terminal.sync_attachment(&tx.borrow());
     assert!(!job.is_current(terminal.attachment()));
     assert!(find.next_search(terminal.attachment()).is_some());
@@ -345,7 +430,7 @@ async fn reconnect_discards_old_reads_even_when_the_pane_id_is_reused() {
 }
 
 #[tokio::test]
-async fn older_daemons_use_the_session_only_without_an_attached_id() {
+async fn gui_rejects_old_daemon_before_attaching_or_creating_a_shell() {
     use teatime_protocol::{FrameReader, Incoming, VERSION, write_frame};
     use tokio::net::UnixListener;
 
@@ -358,146 +443,50 @@ async fn older_daemons_use_the_session_only_without_an_attached_id() {
         auto_start: false,
         scrollback_lines: 100,
     };
-    let name: Name = "old".parse().unwrap();
-    let session = PaneTarget::Session(name.clone());
-    let size = Size::DEFAULT;
-    let slice = || Message::ScrollbackSlice {
-        total_lines: 1,
-        offset: 0,
-        rows: vec!["old".into()],
+    let session = Session {
+        name: "test".into(),
+        host: None,
     };
-    let server = async {
-        for (optional, request, response) in [
-            (
-                0,
-                Message::Attach {
-                    name: name.clone(),
-                    size,
-                },
-                Message::Snapshot {
-                    seq: 0,
-                    size,
-                    ansi: String::new(),
-                },
-            ),
-            (
-                HISTORY,
-                Message::History {
-                    name: name.clone(),
-                    lines: 20,
-                },
-                Message::HistoryText("old".into()),
-            ),
-            (
-                SCROLLBACK,
-                Message::ScrollbackQuery {
-                    target: session.clone(),
-                    offset: 0,
-                    limit: 20,
-                },
-                slice(),
-            ),
-            (
-                SCROLLBACK,
-                Message::SearchQuery {
-                    target: session.clone(),
-                    query: "old".into(),
-                    flags: 0,
-                    max_matches: 10,
-                },
-                Message::SearchResults {
-                    total_scrollback: 1,
-                    screen_rows: 24,
-                    truncated: false,
-                    hits: vec![],
-                },
-            ),
-            (
-                SCROLLBACK,
-                Message::ScrollbackQuery {
-                    target: session.clone(),
-                    offset: 0,
-                    limit: 128,
-                },
-                slice(),
-            ),
-            (
-                SCROLLBACK,
-                Message::ScrollbackQuery {
-                    target: PaneTarget::Pane(7),
-                    offset: 0,
-                    limit: 128,
-                },
-                slice(),
-            ),
-        ] {
+    for launch in [Launch::Attach, Launch::New { source: None }] {
+        let mut terminal = Terminal::spawn(
+            &Handle::current(),
+            &egui::Context::default(),
+            egui::ViewportId::ROOT,
+            &session,
+            connection.clone(),
+            launch,
+        );
+        timeout(IO_TIMEOUT, async {
+            // The local availability probe precedes the protocol connection.
+            drop(listener.accept().await.unwrap());
             let (socket, _) = listener.accept().await.unwrap();
             let (reader, mut writer) = socket.into_split();
             let mut reader = FrameReader::new(reader, Incoming::Requests);
             let Some(Message::Hello { capabilities, .. }) = reader.read().await.unwrap() else {
                 panic!("missing hello")
             };
+            assert_ne!(capabilities & RESUME_PANE, 0);
             write_frame(
                 &mut writer,
                 &Message::Welcome {
                     version: VERSION,
-                    capabilities: capabilities & (ANSI_DISPLAY | optional),
+                    capabilities: capabilities & !RESUME_PANE,
                 },
             )
             .await
             .unwrap();
-            assert_eq!(reader.read().await.unwrap(), Some(request));
-            write_frame(&mut writer, &response).await.unwrap();
-        }
-    };
-    let client = async {
-        let mut client = Client::connect_negotiated(
-            &connection.target,
-            ANSI_DISPLAY,
-            WORKING_DIRECTORY,
-            IO_TIMEOUT,
-        )
-        .await
-        .unwrap();
-        let initial = client
-            .attach(&AttachTarget::Session(name.clone()), size)
-            .await
-            .unwrap();
-        let attachment = Attachment {
-            generation: 1,
-            pane_id: initial.pane_id,
-        };
-        let target = attachment.target(name.clone());
-        assert_eq!(target, session);
-        assert_eq!(connection.history(target.clone(), 20).await.unwrap(), "old");
-        assert_eq!(
-            connection.history(target.clone(), 20).await.unwrap(),
-            "old\n"
-        );
-        assert!(
-            connection
-                .search(target, "old".into(), false, false, 10)
-                .await
-                .unwrap()
-                .hits
-                .is_empty()
-        );
-        let mut view = ScrollViewport {
-            attachment,
-            ..Default::default()
-        };
-        view.move_lines(1);
-        for id in [None, Some(7)] {
-            view.attachment.pane_id = id;
-            let (page, anchored) = connection
-                .scrollback_page(name.clone(), view.request(24, 80).unwrap())
+            assert_eq!(reader.read().await.unwrap(), None);
+            terminal
+                .display
+                .wait_for(|d| {
+                    matches!(&d.status,
+                Status::Failed {message, ..} if message.contains("RESUME_PANE"))
+                })
                 .await
                 .unwrap();
-            assert!(!anchored);
-            assert_eq!(page.rows, ["old"]);
-        }
-    };
-    timeout(IO_TIMEOUT, async { tokio::join!(server, client) })
+            assert!(terminal.attachment().is_none());
+        })
         .await
         .unwrap();
+    }
 }

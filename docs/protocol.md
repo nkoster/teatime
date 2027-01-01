@@ -52,8 +52,10 @@ capacity, retention and frame sizes.
 | 38 | C → S | ScrollbackPageQuery: position kind u8 (0 lines above live, 1 absolute line), position u64 (fits u32 for kind 0), prefetch rows before the requested line u16, limit u16 (1–512, greater than prefetch), PaneTarget |
 | 39 | S → C | ScrollbackPage: oldest retained line u64, first live line u64, first returned line u64, row_count u16 (0–512), then rows (len u16, UTF-8 ANSI display stream to render on an independent single-row grid) |
 | 40 | C → S | NewFrom: name_len u8, name, source PaneTarget |
-| 41 | S → C | AttachedPane: nonzero pane_id u32 |
+| 41 | — | Retired. Receivers reject the former numeric-only AttachedPane frame. |
 | 42 | S → C | ScrollbackPage with wrap widths. Same fields as tag 39 followed by row_count u16 values in row order (0 for no continuation, 1–1000 for the original wrap width in cells) |
+| 43 | S → C | AttachedIdentity: daemon instance (16 opaque bytes), session generation u32, pane_id u32 |
+| 44 | C → S | ResumePane: the 24 bytes of AttachedIdentity followed by size |
 
 ## Capability negotiation
 
@@ -67,7 +69,8 @@ the daemon socket can request any supported bit, including `AGENT_IO` and
 The daemon has no per-session access list or read-only client role.
 
 Hello and Welcome are required on every connection. The client must advertise
-bit 0, the ANSI display format. The following bits are optional.
+bit 0, the ANSI display format. Additional bits select features. **Bit 15
+is mandatory for all attachments**, including the initial attachment.
 
 - bit 1 (`HISTORY`) for legacy plain scrollback retrieval (tags 16–17, 1–128 lines),
 - bit 2 (`SERVER_CONTROL`) for `Status` and `Shutdown`,
@@ -77,12 +80,13 @@ bit 0, the ANSI display format. The following bits are optional.
 - bit 6 (`TERMINAL_META`) for out-of-band sanitized OSC 2 titles and OSC 8 hyperlinks (tag 35),
 - bit 7 (`AGENT_IO`) for attached or detached pane capture and one-shot input (tags 36–37),
 - bit 8 (`SCROLLBACK_PAGE`) for anchored scrollback pages (tags 38–39),
-- bit 9 (`WORKING_DIRECTORY`) for session creation from a source pane and attachment pane IDs (tags 40–41),
+- bit 9 (`WORKING_DIRECTORY`) for session creation from a source pane (tag 40),
 - bit 10 (`HISTORY_STREAM`) with bit 5 for one anchored history range across multiple responses (tags 31–32),
 - bit 11 (`SCROLLBACK_WRAPS`) with bit 8 for scrollback pages with wrap widths (tags 38 and 42),
 - bit 12 (`EXTENDED_SGR`) for underline styles and colors (tags 13, 14, 32, 39 and 42),
 - bit 13 (`KEYBOARD_MODES`) for clients encoding key events (tags 13 and 14),
-- bit 14 (`ALTERNATE_SCREEN`) for clients that rebuild a fresh display on every snapshot (tag 13).
+- bit 14 (`ALTERNATE_SCREEN`) for clients that rebuild a fresh display on every snapshot (tag 13),
+- bit 15 (`RESUME_PANE`) for attachment identity and verified recovery (tags 5, 27, 43–44).
 
 Welcome advertises supported requested bits. Unknown bits are
 ignored. Error codes are 1 invalid request, 2 incompatible version or
@@ -114,17 +118,20 @@ shell leaders, and removing the listening socket before exit.
 ## Attachments and shared sizing
 
 `Attach` selects the named session's currently active pane. `AttachPane`
-selects a specific pane ID. Both stay on that pane even if a different
-pane becomes active. A successful attachment begins with the following
-frames in order.
+selects a specific pane ID and also requires `MULTIPLEX`. `ResumePane`
+selects a previously attached pane by its full identity. All three stay
+on that pane even if a different pane becomes active.
 
-1. `AttachedPane` (tag 41) with the selected pane ID if and only if bit 9
-   (`WORKING_DIRECTORY`) was negotiated.
-2. `Snapshot` (tag 13) with sequence zero.
+Local and remote clients must negotiate `RESUME_PANE` before sending any
+of these requests. A daemon rejects an attachment lacking this capability
+with `Incompatible` before resolving the target or resizing the PTY.
+Every successful attachment begins with `AttachedIdentity` (tag 43)
+followed by a sequence-zero `Snapshot` (tag 13). Clients reject a missing
+identity. Other requests retain their own capability requirements.
 
 Updates and replacement snapshots advance the attachment's sequence by one.
-On a gap or disconnect, negotiate a fresh connection and attach again.
-Attaching by name can now select a different shell.
+Sequence gaps end the attachment. See [remote recovery](#remote-attachment-recovery-and-response-validation)
+for transport loss.
 
 The client continues with `Input`, `Resize` or `Detach`. A successful `Detach`
 receives `Ok` and ends the connection. Neither detach nor connection loss
@@ -175,10 +182,11 @@ survive cleanup. See [ADR 0004](adr/0004-bounded-lifecycle.md).
 
 For `ScrollbackQuery`, `ScrollbackPageQuery` and `SearchQuery`, a session
 target resolves to the currently active pane at request time. A client reading
-on behalf of an attachment should use its `AttachedPane` ID as the pane
-target. A closed pane returns `Missing`. Retrying by name could read another
-shell. Pane IDs are local to the running daemon. After reattaching, use the
-newly negotiated identity and discard outstanding replies from the old view.
+on behalf of an attachment should use the pane ID from `AttachedIdentity`
+as the pane target. A closed pane returns `Missing`. Retrying by name could
+read another shell. Pane IDs are local to the running daemon. After
+reattaching, use the newly negotiated identity and discard outstanding
+replies from the old view.
 
 Legacy `History` (tag 16) uses a single-request connection, requires bit 1
 (`HISTORY`) and targets the active pane by session name only. It returns up
@@ -371,14 +379,26 @@ streams are generated from the server-owned terminal state.
 ## Remote attachment recovery and response validation
 
 OpenSSH and Tailscale SSH carry the same framed stream through the remote
-account's Unix socket. Reconnection performs a new Hello/Welcome and Attach
-or AttachPane exchange. Its initial Snapshot starts at sequence zero. The
-client discards pending input and previous projection sequence state when
-the transport drops. The snapshot shows the selected pane's current screen.
-Sequence numbers order frames within one attachment. They cannot establish
-that a new attachment reaches the original shell. A named session can
-change its active pane or be recreated, and a restarted daemon can reuse
-pane IDs. Protocol v1 has no persistent identity check across connections.
+account's Unix socket. The daemon generates a random 16-byte instance ID
+at startup. The session generation is its first window ID, retained even
+after that window closes. Window and pane IDs never repeat in one daemon.
+Each of the three identity fields must be nonzero. The identity is public
+and grants no permissions.
+
+After transport loss, discard pending input and negotiate a new connection.
+Automatic recovery requires `RESUME_PANE` on both connections. Send
+`ResumePane` with the original identity and current size. The daemon
+checks the instance, live session generation and pane membership in one
+registry lookup before attaching or resizing. A mismatch or missing pane
+returns `Missing`. Shared sizing and exclusive attachment rules still
+apply. Recovery leaves the session's
+active pane unchanged.
+
+Verify the returned identity against the original and wait for a fresh
+sequence-zero snapshot before resuming input. If the pane is gone, stop
+and require explicit selection. If negotiation fails, upgrade the
+incompatible peer. Never retry by name or numeric ID alone.
+See [ADR 0038](adr/0038-verified-pane-resume.md).
 
 Snapshot and Update contain complete ANSI projection operations. Valid
 sequences cover cursor position, cursor visibility and shape, erase display or

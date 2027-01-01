@@ -2,7 +2,7 @@ use std::{
     collections::BTreeMap,
     fs::File,
     future::{pending, poll_fn},
-    io,
+    io::{self, Read},
     path::Path,
     process::ExitStatus,
     sync::{
@@ -17,9 +17,9 @@ use teatime_protocol::{
     AGENT_IO, ALTERNATE_SCREEN, ALTERNATE_SCREEN_PREFIX, ANSI_DISPLAY, DEFAULT_SCROLLBACK_LINES,
     EXTENDED_SGR, ErrorCode, FrameReader, HISTORY, HISTORY_STREAM, Incoming, KEYBOARD_MODES,
     MAX_PANES, MAX_SCROLLBACK_LINES, MAX_SESSIONS, MULTI_ATTACH, MULTIPLEX, Message, Name,
-    PaneInput, PaneTarget, SCROLLBACK, SCROLLBACK_PAGE, SCROLLBACK_WRAPS, SERVER_CONTROL,
-    ScrollbackPosition, ServerStatus, SessionInfo, SessionLayout, Size, SplitAxis, TERMINAL_META,
-    VERSION, WORKING_DIRECTORY, invalid, write_frame,
+    PaneIdentity, PaneInput, PaneTarget, RESUME_PANE, SCROLLBACK, SCROLLBACK_PAGE,
+    SCROLLBACK_WRAPS, SERVER_CONTROL, ScrollbackPosition, ServerStatus, SessionInfo, SessionLayout,
+    Size, SplitAxis, TERMINAL_META, VERSION, WORKING_DIRECTORY, invalid, write_frame,
 };
 use teatime_unix::verify_peer;
 use tokio::{
@@ -186,6 +186,7 @@ struct SpawnPause {
 }
 
 struct Registry {
+    instance: [u8; 16],
     #[cfg(test)]
     pause: Mutex<Option<SpawnPause>>,
     state: Mutex<Sessions>,
@@ -198,8 +199,14 @@ struct Registry {
 }
 
 impl Registry {
-    fn new(stop: watch::Sender<bool>, scrollback_lines: usize) -> Self {
-        Self {
+    fn new(stop: watch::Sender<bool>, scrollback_lines: usize) -> io::Result<Self> {
+        let mut instance = [0; 16];
+        File::open("/dev/urandom")?.read_exact(&mut instance)?;
+        if instance == [0; 16] {
+            return Err(io::Error::other("invalid daemon instance ID"));
+        }
+        Ok(Self {
+            instance,
             #[cfg(test)]
             pause: Mutex::default(),
             state: Mutex::default(),
@@ -209,7 +216,34 @@ impl Registry {
             connections: AtomicU16::new(0),
             stop,
             scrollback_lines: scrollback_lines.min(MAX_SCROLLBACK_LINES as usize),
+        })
+    }
+
+    fn attachment(
+        &self,
+        target: &PaneTarget,
+        expected: Option<PaneIdentity>,
+    ) -> Result<(PaneEntry, PaneIdentity), Fault> {
+        // Pin the actor's sender under the same lock as the identity check.
+        let state = self.lock();
+        let entry = state.target(target)?;
+        let session = state
+            .sessions
+            .get(&entry.session)
+            .filter(|s| !s.closing && s.layout.contains_pane(entry.pane_id))
+            .ok_or_else(Fault::gone)?;
+        let identity = PaneIdentity {
+            daemon: self.instance,
+            session: session.generation,
+            pane_id: entry.pane_id,
+        };
+        if expected.is_some_and(|original| original != identity) {
+            return Err(Fault::new(
+                ErrorCode::Missing,
+                "original pane no longer exists",
+            ));
         }
+        Ok((entry, identity))
     }
 
     fn status(&self) -> ServerStatus {
@@ -305,7 +339,7 @@ pub async fn serve_with_config(path: &Path, config: ServerConfig) -> io::Result<
     let mut hangup = signal(SignalKind::hangup())?;
     let socket = Socket::bind(path).await?;
     let (stop_tx, mut stop_rx) = watch::channel(false);
-    let registry = Arc::new(Registry::new(stop_tx, config.scrollback_lines as usize));
+    let registry = Arc::new(Registry::new(stop_tx, config.scrollback_lines as usize)?);
     let (shutdown, _) = watch::channel(false);
     let mut connections = JoinSet::new();
     let mut connection_id = 0u64;
@@ -732,7 +766,8 @@ async fn connection(
         | WORKING_DIRECTORY
         | EXTENDED_SGR
         | KEYBOARD_MODES
-        | ALTERNATE_SCREEN;
+        | ALTERNATE_SCREEN
+        | RESUME_PANE;
     let capabilities = match hello {
         Message::Hello {
             min,
@@ -769,6 +804,34 @@ async fn connection(
     };
     let multiplex = capabilities & MULTIPLEX != 0;
     let scrollback_cap = capabilities & SCROLLBACK != 0;
+    let attachment = match &request {
+        Message::Attach { name, size } => Some((PaneTarget::Session(name.clone()), *size, None)),
+        Message::AttachPane { pane_id, size } if multiplex => {
+            Some((PaneTarget::Pane(*pane_id), *size, None))
+        }
+        Message::ResumePane { identity, size } => {
+            Some((PaneTarget::Pane(identity.pane_id), *size, Some(*identity)))
+        }
+        _ => None,
+    };
+    if let Some((target, size, expected)) = attachment {
+        if capabilities & RESUME_PANE == 0 {
+            let fault = Fault::new(
+                ErrorCode::Incompatible,
+                "attachments require RESUME_PANE. Upgrade the Teatime client",
+            );
+            return send(&mut writer, fault.message()).await;
+        }
+        let (entry, identity) = match registry.attachment(&target, expected) {
+            Ok(binding) => binding,
+            Err(fault) => return send(&mut writer, fault.message()).await,
+        };
+        return tokio::select! {
+            biased;
+            _ = shutdown.changed() => Ok(()),
+            result = attach(id, size, capabilities, entry, identity, &mut reader, &mut writer) => result,
+        };
+    }
     let response = match request {
         Message::New(name) => create(name, None, registry, shutdown)
             .await
@@ -932,27 +995,6 @@ async fn connection(
             .open_session(&session)
             .and_then(|s| s.layout.resize_split(pane_id, share_milli))
             .map(|()| Message::Ok),
-        Message::Attach { name, size } => match lookup_session_pane(&registry, &name) {
-            Ok(entry) => {
-                return tokio::select! {
-                    biased;
-                    _ = shutdown.changed() => Ok(()),
-                    result = attach(id, size, capabilities, entry, &mut reader, &mut writer) => result,
-                };
-            }
-            Err(fault) => Err(fault),
-        },
-        Message::AttachPane { pane_id, size } if multiplex => match lookup_pane(&registry, pane_id)
-        {
-            Ok(entry) => {
-                return tokio::select! {
-                    biased;
-                    _ = shutdown.changed() => Ok(()),
-                    result = attach(id, size, capabilities, entry, &mut reader, &mut writer) => result,
-                };
-            }
-            Err(fault) => Err(fault),
-        },
         _ => Err(Fault::new(
             ErrorCode::Invalid,
             "unexpected request for negotiated protocol capabilities",
@@ -1186,6 +1228,7 @@ async fn attach(
     size: Size,
     capabilities: u32,
     entry: PaneEntry,
+    identity: PaneIdentity,
     reader: &mut FrameReader<tokio::net::unix::OwnedReadHalf>,
     writer: &mut tokio::net::unix::OwnedWriteHalf,
 ) -> io::Result<()> {
@@ -1213,9 +1256,7 @@ async fn attach(
             .recv()
             .await
             .ok_or_else(|| invalid("missing snapshot"))?;
-        if capabilities & WORKING_DIRECTORY != 0 {
-            send(writer, Message::AttachedPane(entry.pane_id)).await?;
-        }
+        send(writer, Message::AttachedIdentity(identity)).await?;
         send_display(writer, first, capabilities).await?;
         let mut deadline = None;
         loop {
@@ -1304,7 +1345,7 @@ mod tests {
     #[tokio::test]
     async fn history_continues_on_the_original_mailbox_or_fails_when_it_closes() {
         for closed in [false, true] {
-            let registry = Registry::new(watch::channel(false).0, 512);
+            let registry = Registry::new(watch::channel(false).0, 512).unwrap();
             let name = "history".parse::<Name>().unwrap();
             let (commands, mut mailbox) = mpsc::channel(1);
             {
@@ -1402,7 +1443,7 @@ mod tests {
 
     async fn kill_during_spawn(window: bool, reap_first: bool) {
         let (stop, shutdown) = watch::channel(false);
-        let registry = Arc::new(Registry::new(stop, 0));
+        let registry = Arc::new(Registry::new(stop, 0).unwrap());
         let name = "overlap".parse::<Name>().unwrap();
         create(name.clone(), None, registry.clone(), shutdown.clone())
             .await
@@ -1476,7 +1517,7 @@ mod tests {
     #[tokio::test]
     async fn delayed_new_window_and_kill_cannot_follow_a_reused_name() {
         let (stop, shutdown) = watch::channel(false);
-        let registry = Arc::new(Registry::new(stop, 0));
+        let registry = Arc::new(Registry::new(stop, 0).unwrap());
         let name = "reused".parse::<Name>().unwrap();
         create(name.clone(), None, registry.clone(), shutdown.clone())
             .await
@@ -1532,7 +1573,7 @@ mod tests {
     #[tokio::test]
     async fn session_task_failure_releases_registry_entry_and_notifies_waiters() {
         let (stop, _) = watch::channel(false);
-        let registry = Registry::new(stop, DEFAULT_SCROLLBACK_LINES as usize);
+        let registry = Registry::new(stop, DEFAULT_SCROLLBACK_LINES as usize).unwrap();
         let name = "failed".parse::<Name>().unwrap();
         let (finished, mut result) = watch::channel(None);
         {

@@ -4,9 +4,9 @@ use std::{io, path::PathBuf, sync::Arc};
 
 use eframe::egui;
 use teatime_protocol::{
-    ALTERNATE_SCREEN, ANSI_DISPLAY, EXTENDED_SGR, ErrorCode, HISTORY, HISTORY_STREAM,
-    KEYBOARD_MODES, MAX_HISTORY, MAX_INPUT, MAX_SCROLLBACK_SLICE, MULTI_ATTACH, Message, Name,
-    PaneTarget, SCROLLBACK, SCROLLBACK_PAGE, SCROLLBACK_WRAPS, SEARCH_CASE_SENSITIVE, SEARCH_REGEX,
+    ALTERNATE_SCREEN, ANSI_DISPLAY, ATTACH_CAPABILITIES, EXTENDED_SGR, ErrorCode, HISTORY_STREAM,
+    KEYBOARD_MODES, MAX_INPUT, MAX_SCROLLBACK_SLICE, MULTI_ATTACH, Message, Name, PaneTarget,
+    SCROLLBACK, SCROLLBACK_PAGE, SCROLLBACK_WRAPS, SEARCH_CASE_SENSITIVE, SEARCH_REGEX,
     ScrollbackPage, Size, TERMINAL_META, WORKING_DIRECTORY, invalid,
 };
 use tokio::{
@@ -55,10 +55,10 @@ impl Connection {
     }
 
     pub async fn history(&self, target: PaneTarget, lines: u32) -> io::Result<String> {
-        let mut client = Client::connect_negotiated(
+        let client = Client::connect_negotiated(
             &self.target,
             ANSI_DISPLAY,
-            SCROLLBACK | HISTORY | HISTORY_STREAM | EXTENDED_SGR,
+            SCROLLBACK | HISTORY_STREAM | EXTENDED_SGR,
             IO_TIMEOUT,
         )
         .await?;
@@ -73,17 +73,6 @@ impl Connection {
                 out.push('\n');
             }
             Ok(out)
-        } else if client.supports(HISTORY)
-            && let PaneTarget::Session(name) = target
-        {
-            let limit = u16::try_from(lines.min(u32::from(MAX_HISTORY)))
-                .unwrap_or(MAX_HISTORY)
-                .max(1);
-            client.send(Message::History { name, lines: limit }).await?;
-            match client.receive().await? {
-                Message::HistoryText(text) => Ok(text),
-                _ => Err(invalid("unexpected scrollback response")),
-            }
         } else {
             Err(invalid("daemon does not support scrollback retrieval"))
         }
@@ -91,7 +80,6 @@ impl Connection {
 
     pub(super) async fn scrollback_page(
         &self,
-        name: Name,
         req: ScrollRequest,
     ) -> io::Result<(ScrollbackPage, bool)> {
         let mut client = Client::connect_negotiated(
@@ -101,7 +89,7 @@ impl Connection {
             IO_TIMEOUT,
         )
         .await?;
-        let target = req.attachment.target(name);
+        let target = req.attachment.target();
         if client.supports(SCROLLBACK_PAGE) {
             client
                 .send(Message::ScrollbackPageQuery {
@@ -239,18 +227,9 @@ impl Terminal {
             }
         });
 
-        let session_scroll = session.clone();
         let ctx_scroll = ctx.clone();
         let scroll_worker = runtime.spawn(async move {
-            drive_scrollback(
-                connection,
-                session_scroll,
-                scroll_rx,
-                scroll_tx,
-                ctx_scroll,
-                viewport,
-            )
-            .await;
+            drive_scrollback(connection, scroll_rx, scroll_tx, ctx_scroll, viewport).await;
         });
 
         Self {
@@ -280,15 +259,11 @@ impl Terminal {
 
 async fn drive_scrollback(
     connection: Connection,
-    session: Session,
     mut requests: watch::Receiver<Option<ScrollRequest>>,
     cache_tx: watch::Sender<Arc<ScrollbackCache>>,
     ctx: egui::Context,
     viewport: egui::ViewportId,
 ) {
-    let Ok(name) = session.name.parse::<Name>() else {
-        return;
-    };
     let mut parser = vt100::Parser::new(
         std::num::NonZeroU16::new(1).unwrap(),
         Size::DEFAULT.cols(),
@@ -298,7 +273,7 @@ async fn drive_scrollback(
         let Some(req) = *requests.borrow_and_update() else {
             continue;
         };
-        let mut result = connection.scrollback_page(name.clone(), req).await;
+        let mut result = connection.scrollback_page(req).await;
         if let Ok((page, false)) = &result
             && requests
                 .borrow()
@@ -310,7 +285,7 @@ async fn drive_scrollback(
                 legacy_offset: page.live as u32,
                 ..req
             };
-            result = connection.scrollback_page(name.clone(), retry).await;
+            result = connection.scrollback_page(retry).await;
         }
         if requests
             .borrow()
@@ -345,8 +320,8 @@ async fn drive(
     connection: Connection,
     session: &Session,
     launch: Launch,
-    mut sizes: watch::Receiver<Size>,
-    mut input: mpsc::Receiver<(u64, Vec<u8>)>,
+    sizes: watch::Receiver<Size>,
+    input: mpsc::Receiver<(u64, Vec<u8>)>,
     updates: &Updates<'_>,
 ) -> io::Result<i32> {
     let name = session.name.parse::<Name>()?;
@@ -354,7 +329,7 @@ async fn drive(
     if let Launch::New { source } = launch {
         let mut client = Client::connect_negotiated(
             &connection.target,
-            ANSI_DISPLAY,
+            ATTACH_CAPABILITIES,
             WORKING_DIRECTORY,
             IO_TIMEOUT,
         )
@@ -381,33 +356,46 @@ async fn drive(
             }
         }
     }
+    drive_session(
+        &connection.target,
+        name,
+        connection.target.local_path().is_none(),
+        sizes,
+        input,
+        updates,
+    )
+    .await
+}
+
+pub(super) async fn drive_session(
+    target: &Target,
+    name: Name,
+    resume_on_loss: bool,
+    mut sizes: watch::Receiver<Size>,
+    mut input: mpsc::Receiver<(u64, Vec<u8>)>,
+    updates: &Updates<'_>,
+) -> io::Result<i32> {
     let attachment = AttachTarget::Session(name);
-    let optional = MULTI_ATTACH
-        | TERMINAL_META
-        | WORKING_DIRECTORY
-        | EXTENDED_SGR
-        | KEYBOARD_MODES
-        | ALTERNATE_SCREEN;
+    let optional = MULTI_ATTACH | TERMINAL_META | EXTENDED_SGR | KEYBOARD_MODES | ALTERNATE_SCREEN;
     let mut client =
-        Client::connect_negotiated(&connection.target, ANSI_DISPLAY, optional, IO_TIMEOUT).await?;
+        Client::connect_negotiated(target, ATTACH_CAPABILITIES, optional, IO_TIMEOUT).await?;
     let size = *sizes.borrow_and_update();
     let mut initial = client.attach(&attachment, size).await?;
+    let identity = initial.identity;
     loop {
         let result = drive_attached(&mut client, &mut sizes, &mut input, updates, initial).await;
-        if !result.as_ref().is_err_and(Reconnect::transport_lost)
-            || connection.target.local_path().is_some()
-        {
+        if !resume_on_loss || !result.as_ref().is_err_and(Reconnect::transport_lost) {
             return result;
         }
         drop(client);
+        let mut reconnect = Reconnect::new(identity);
         updates.reconnecting();
         while input.try_recv().is_ok() {}
-        (client, initial) = Reconnect::new()
+        (client, initial) = reconnect
             .attach(
-                &connection.target,
-                &attachment,
+                target,
                 || Ok(*sizes.borrow()),
-                ANSI_DISPLAY,
+                ATTACH_CAPABILITIES,
                 optional,
                 IO_TIMEOUT,
             )
@@ -429,7 +417,7 @@ async fn drive_attached(
         size: initial.size,
         ansi: initial.ansi,
     })?;
-    let generation = updates.publish_initial(&projection, initial.pane_id);
+    let generation = updates.publish_initial(&projection, initial.identity.pane_id);
     let latest = *sizes.borrow_and_update();
     if latest != initial.requested {
         client.send(Message::Resize(latest)).await?;

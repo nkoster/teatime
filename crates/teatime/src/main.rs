@@ -22,9 +22,9 @@ use std::{
 
 use serde_json::json;
 use teatime_protocol::{
-    AGENT_IO, ANSI_DISPLAY, EXTENDED_SGR, ErrorCode, HISTORY, HISTORY_STREAM, LayoutNode,
-    MAX_HISTORY, MAX_INPUT, MULTI_ATTACH, MULTIPLEX, Message, Name, PaneTarget, SCROLLBACK,
-    SEARCH_CASE_SENSITIVE, SEARCH_REGEX, SessionLayout, SplitAxis, VERSION, invalid,
+    AGENT_IO, ANSI_DISPLAY, ATTACH_CAPABILITIES, EXTENDED_SGR, ErrorCode, HISTORY, HISTORY_STREAM,
+    LayoutNode, MAX_HISTORY, MAX_INPUT, MULTI_ATTACH, MULTIPLEX, Message, Name, PaneTarget,
+    SCROLLBACK, SEARCH_CASE_SENSITIVE, SEARCH_REGEX, SessionLayout, SplitAxis, VERSION, invalid,
 };
 use teatime_unix::default_socket;
 use tokio::{
@@ -719,7 +719,7 @@ async fn run_session_command(
                 None => {
                     let mut list_client = Client::connect_auto(
                         &target,
-                        ANSI_DISPLAY,
+                        ATTACH_CAPABILITIES,
                         options.timeout,
                         state_dir,
                         auto_start,
@@ -738,10 +738,10 @@ async fn run_session_command(
                     }
                 }
             };
-            let optional = EXTENDED_SGR | if options.exclusive { 0 } else { MULTI_ATTACH };
+            let optional = tty_capabilities(options.exclusive);
             let client = Client::connect_auto_negotiated(
                 &target,
-                ANSI_DISPLAY,
+                ATTACH_CAPABILITIES,
                 optional,
                 options.timeout,
                 state_dir,
@@ -752,7 +752,7 @@ async fn run_session_command(
                 client,
                 &target,
                 AttachTarget::Session(name),
-                ANSI_DISPLAY,
+                ATTACH_CAPABILITIES,
                 optional,
             )
             .await
@@ -772,7 +772,7 @@ async fn run_session_command(
                 None => {
                     let mut list_client = Client::connect_auto(
                         &target,
-                        ANSI_DISPLAY,
+                        ATTACH_CAPABILITIES,
                         options.timeout,
                         state_dir,
                         auto_start,
@@ -809,10 +809,10 @@ async fn run_session_command(
                     }
                 }
             };
-            let optional = EXTENDED_SGR | if options.exclusive { 0 } else { MULTI_ATTACH };
+            let optional = tty_capabilities(options.exclusive);
             let client = Client::connect_auto_negotiated(
                 &target,
-                ANSI_DISPLAY,
+                ATTACH_CAPABILITIES,
                 optional,
                 options.timeout,
                 state_dir,
@@ -823,7 +823,7 @@ async fn run_session_command(
                 client,
                 &target,
                 AttachTarget::Session(name),
-                ANSI_DISPLAY,
+                ATTACH_CAPABILITIES,
                 optional,
             )
             .await
@@ -1021,10 +1021,10 @@ async fn run_session_command(
                     }
                 }
                 PaneCommand::Attach { pane_id } => {
-                    let optional = EXTENDED_SGR | if options.exclusive { 0 } else { MULTI_ATTACH };
+                    let optional = tty_capabilities(options.exclusive);
                     let client = Client::connect_auto_negotiated(
                         &target,
-                        ANSI_DISPLAY | MULTIPLEX,
+                        ATTACH_CAPABILITIES | MULTIPLEX,
                         optional,
                         options.timeout,
                         state_dir,
@@ -1035,7 +1035,7 @@ async fn run_session_command(
                         client,
                         &target,
                         AttachTarget::Pane(pane_id),
-                        ANSI_DISPLAY | MULTIPLEX,
+                        ATTACH_CAPABILITIES | MULTIPLEX,
                         optional,
                     )
                     .await
@@ -1106,8 +1106,14 @@ async fn ensure_session(
     state_dir: Option<&Path>,
     auto_start: bool,
 ) -> io::Result<()> {
-    let mut client =
-        Client::connect_auto(target, ANSI_DISPLAY, io_timeout, state_dir, auto_start).await?;
+    let mut client = Client::connect_auto(
+        target,
+        ATTACH_CAPABILITIES,
+        io_timeout,
+        state_dir,
+        auto_start,
+    )
+    .await?;
     client.send(Message::New(name.clone())).await?;
     match client.reply().await? {
         Some(
@@ -1440,6 +1446,10 @@ fn print_layout_node(out: &mut impl Write, node: &LayoutNode, indent: usize) -> 
     }
 }
 
+fn tty_capabilities(exclusive: bool) -> u32 {
+    EXTENDED_SGR | if exclusive { 0 } else { MULTI_ATTACH }
+}
+
 async fn attach(
     mut client: Client,
     target: &Target,
@@ -1456,6 +1466,7 @@ async fn attach(
     let io_timeout = client.timeout();
     let session = async {
         let mut initial = client.attach(&attachment, tty.size()?).await?;
+        let identity = initial.identity;
         timeout(io_timeout, tty.enter()).await??;
         loop {
             let last_size = initial.size;
@@ -1467,20 +1478,13 @@ async fn attach(
             }
             // Retire the broken channel before retrying. Unacknowledged input is discarded.
             drop(client);
+            let mut reconnect = Reconnect::new(identity);
             let banner = format!(
                 "\x1b7\x1b[{};1H\x1b[0m\x1b[2KReconnecting to Teatime... (Ctrl-] to detach)\x1b8",
                 last_size.rows()
             );
             timeout(io_timeout, tty.file.write_all(banner.as_bytes())).await??;
-            let mut reconnect = Reconnect::new();
-            let reattach = reconnect.attach(
-                target,
-                &attachment,
-                || tty.size(),
-                required,
-                optional,
-                io_timeout,
-            );
+            let reattach = reconnect.attach(target, || tty.size(), required, optional, io_timeout);
             let mut discarded = [0; MAX_INPUT];
             let detach = async {
                 loop {

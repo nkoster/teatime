@@ -201,14 +201,10 @@ impl App {
                 find.job = job.id;
             }
             let connection = self.connection(session.host.as_deref());
-            let name = session.name.parse();
             self.spawn(&ctx, async move {
-                let result = async {
-                    connection
-                        .search(source.target(name?), query, case_sensitive, regex, 1000)
-                        .await
-                }
-                .await;
+                let result = connection
+                    .search(source.target(), query, case_sensitive, regex, 1000)
+                    .await;
                 ResultEvent::Search(job, result)
             });
         }

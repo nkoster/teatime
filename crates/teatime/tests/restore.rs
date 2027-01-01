@@ -12,7 +12,10 @@ use std::{
     time::Duration,
 };
 
-use teatime_protocol::{ANSI_DISPLAY, FrameReader, Incoming, Message, Size, VERSION, write_frame};
+use teatime_protocol::{
+    ANSI_DISPLAY, ATTACH_CAPABILITIES, FrameReader, Incoming, Message, PaneIdentity, Size, VERSION,
+    write_frame,
+};
 use teatime_unix::{PollFile, cvt};
 use tokio::{
     io::AsyncWriteExt,
@@ -96,13 +99,13 @@ impl Client {
                 min: VERSION,
                 max: VERSION,
                 capabilities,
-            }) if capabilities & ANSI_DISPLAY != 0 && capabilities & teatime_protocol::ALTERNATE_SCREEN == 0
+            }) if capabilities & ATTACH_CAPABILITIES == ATTACH_CAPABILITIES && capabilities & teatime_protocol::ALTERNATE_SCREEN == 0
         ));
         write_frame(
             &mut writer,
             &Message::Welcome {
                 version: VERSION,
-                capabilities: ANSI_DISPLAY,
+                capabilities: ATTACH_CAPABILITIES,
             },
         )
         .await
@@ -114,6 +117,16 @@ impl Client {
                 ..
             })
         ));
+        write_frame(
+            &mut writer,
+            &Message::AttachedIdentity(PaneIdentity {
+                daemon: [1; 16],
+                session: 1,
+                pane_id: 1,
+            }),
+        )
+        .await
+        .unwrap();
         timeout(
             WAIT,
             write_frame(
@@ -227,6 +240,30 @@ fn attributes(tty: &File) -> libc::termios {
         cvt(libc::tcgetattr(tty.as_raw_fd(), out.as_mut_ptr())).unwrap();
         out.assume_init()
     }
+}
+
+#[tokio::test]
+async fn tty_rejects_an_old_daemon_before_sending_attach() {
+    let mut client = Client::start();
+    let (stream, _) = timeout(WAIT, client.host.accept()).await.unwrap().unwrap();
+    let (reader, mut writer) = stream.into_split();
+    let mut reader = FrameReader::new(reader, Incoming::Requests);
+    assert!(
+        matches!(timeout(WAIT, reader.read()).await.unwrap().unwrap(),
+        Some(Message::Hello { capabilities, .. }) if capabilities & ATTACH_CAPABILITIES == ATTACH_CAPABILITIES)
+    );
+    write_frame(
+        &mut writer,
+        &Message::Welcome {
+            version: VERSION,
+            capabilities: ANSI_DISPLAY,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(timeout(WAIT, reader.read()).await.unwrap().unwrap(), None);
+    assert!(!client.exit().await.success());
+    client.assert_restored();
 }
 
 #[tokio::test]
@@ -389,6 +426,16 @@ exec "$RECONNECT_TEATIME" --socket "$RECONNECT_FIXTURE/server.sock" proxy
     // SAFETY: the PID file identifies the fixture's live SSH proxy.
     assert_eq!(unsafe { libc::kill(pid, libc::SIGTERM) }, 0);
     client.read_through(b"Reconnecting to Teatime").await;
+    // The split activates a different shell while the SSH proxy is offline.
+    let split = Command::new(executable)
+        .arg("--socket")
+        .arg(client.directory.join("server.sock"))
+        .args(["pane", "split", "fixture", "1", "right"])
+        .output()
+        .unwrap();
+    assert!(split.status.success(), "{split:?}");
+    let changed = list_sessions();
+    assert_ne!(changed, sessions);
     client
         .master
         .write_all(b"RECONNECT_VALUE=wrong\r")
@@ -397,7 +444,8 @@ exec "$RECONNECT_TEATIME" --socket "$RECONNECT_FIXTURE/server.sock" proxy
     sleep(Duration::from_millis(500)).await;
     fs::remove_file(client.directory.join("offline")).unwrap();
     client.read_through(b"old-surface").await;
-    assert_eq!(list_sessions(), sessions);
+    // Resuming must neither follow nor change the session's active pane.
+    assert_eq!(list_sessions(), changed);
     client
         .master
         .write_all(b"printf 'state=%s\\n' \"$RECONNECT_VALUE\"\r")

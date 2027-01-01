@@ -9,8 +9,8 @@ use std::{
 
 use teatime_protocol::{
     ANSI_DISPLAY, ErrorCode, FrameReader, HISTORY_STREAM, Incoming, MAX_HISTORY_ROW_BYTES,
-    MAX_SCROLLBACK_LINES, MULTI_ATTACH, Message, Name, PaneTarget, SCROLLBACK, SERVER_CONTROL,
-    ServerStatus, Size, VERSION, WORKING_DIRECTORY, invalid, write_frame,
+    MAX_SCROLLBACK_LINES, MULTI_ATTACH, Message, Name, PaneIdentity, PaneTarget, RESUME_PANE,
+    SCROLLBACK, SERVER_CONTROL, ServerStatus, Size, VERSION, invalid, write_frame,
 };
 use teatime_unix::{default_socket, verify_peer};
 use tokio::{
@@ -199,6 +199,12 @@ impl Client {
                     client.reader.set_capabilities(client.negotiated);
                     Ok(())
                 }
+                Message::Welcome {
+                    version: VERSION,
+                    capabilities,
+                } if required & RESUME_PANE != 0 && capabilities & RESUME_PANE == 0 => {
+                    Err(incompatible_daemon())
+                }
                 _ => Err(invalid(
                     "daemon did not negotiate the requested protocol capabilities",
                 )),
@@ -325,6 +331,9 @@ impl Client {
     }
 
     pub async fn attach(&mut self, target: &AttachTarget, requested: Size) -> io::Result<Snapshot> {
+        if !self.supports(RESUME_PANE) {
+            return Err(incompatible_daemon());
+        }
         let request = match target {
             AttachTarget::Session(name) => Message::Attach {
                 name: name.clone(),
@@ -334,18 +343,24 @@ impl Client {
                 pane_id: *pane_id,
                 size: requested,
             },
+            AttachTarget::Resume(identity) => Message::ResumePane {
+                identity: *identity,
+                size: requested,
+            },
         };
         self.send(request).await?;
-        let pane_id = if self.supports(WORKING_DIRECTORY) {
-            match self.receive().await? {
-                Message::AttachedPane(pane_id) if !matches!(target, AttachTarget::Pane(expected) if *expected != pane_id) => {
-                    Some(pane_id)
-                }
-                _ => return Err(invalid("expected attached pane ID")),
-            }
-        } else {
-            None
+        let Message::AttachedIdentity(identity) = self.receive().await? else {
+            return Err(invalid("expected attached pane identity"));
         };
+        match target {
+            AttachTarget::Resume(original) if *original != identity => {
+                return Err(unverified_pane());
+            }
+            AttachTarget::Pane(expected) if *expected != identity.pane_id => {
+                return Err(invalid("unexpected attached pane ID"));
+            }
+            _ => {}
+        }
         match self.receive().await? {
             Message::Snapshot { seq: 0, size, ansi }
                 if size == requested
@@ -357,7 +372,7 @@ impl Client {
                     requested,
                     size,
                     ansi,
-                    pane_id,
+                    identity,
                 })
             }
             _ => Err(invalid(
@@ -463,17 +478,29 @@ pub(crate) fn daemon_error_code(error: &io::Error) -> Option<ErrorCode> {
 pub enum AttachTarget {
     Session(Name),
     Pane(u32),
+    Resume(PaneIdentity),
 }
 
 pub struct Snapshot {
+    pub identity: PaneIdentity,
     pub requested: Size,
     pub size: Size,
     pub ansi: String,
-    #[cfg_attr(not(feature = "gui"), allow(dead_code))]
-    pub pane_id: Option<u32>,
+}
+
+fn incompatible_daemon() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::Unsupported,
+        "daemon lacks RESUME_PANE. Upgrade the running Teatime daemon to attach",
+    )
+}
+
+fn unverified_pane() -> io::Error {
+    invalid("cannot verify the original pane. Please select a session or pane again")
 }
 
 pub struct Reconnect {
+    identity: PaneIdentity,
     deadline: Instant,
     delay: Duration,
     jitter: RandomState,
@@ -481,8 +508,9 @@ pub struct Reconnect {
 }
 
 impl Reconnect {
-    pub fn new() -> Self {
+    pub fn new(identity: PaneIdentity) -> Self {
         Self {
+            identity,
             deadline: Instant::now() + Duration::from_secs(60),
             delay: Duration::from_millis(250),
             jitter: RandomState::new(),
@@ -510,7 +538,6 @@ impl Reconnect {
     pub async fn attach(
         &mut self,
         target: &Target,
-        attachment: &AttachTarget,
         size: impl Fn() -> io::Result<Size>,
         required: u32,
         optional: u32,
@@ -525,7 +552,9 @@ impl Reconnect {
                 let attempt = async {
                     let mut client =
                         Client::connect_negotiated(target, required, optional, io_timeout).await?;
-                    let snapshot = client.attach(attachment, size()?).await?;
+                    let snapshot = client
+                        .attach(&AttachTarget::Resume(self.identity), size()?)
+                        .await?;
                     Ok((client, snapshot))
                 }
                 .await;
@@ -536,6 +565,9 @@ impl Reconnect {
                                 daemon_error_code(error),
                                 Some(ErrorCode::Attached | ErrorCode::Capacity)
                             ) => {}
+                    Err(error) if daemon_error_code(&error) == Some(ErrorCode::Missing) => {
+                        return Err(unverified_pane());
+                    }
                     result => return result,
                 }
             }
@@ -772,6 +804,78 @@ pub async fn proxy(path: &Path, io_timeout: Duration) -> io::Result<()> {
 mod tests {
     use super::*;
     use crate::config::Remote;
+
+    #[tokio::test]
+    async fn resume_never_falls_back_on_downgrade_or_changed_identity() {
+        let temp = crate::storage::tests::Temp::new();
+        let path = temp.0.join("peer.sock");
+        let listener = tokio::net::UnixListener::bind(&path).unwrap();
+        let target = Target::Local(path);
+        let original = PaneIdentity {
+            daemon: [1; 16],
+            session: 2,
+            pane_id: 3,
+        };
+        for supported in [false, true] {
+            let server = async {
+                let (stream, _) = listener.accept().await.unwrap();
+                let (reader, mut writer) = stream.into_split();
+                let mut requests = FrameReader::new(reader, Incoming::Requests);
+                assert!(matches!(requests.read().await.unwrap(),
+                    Some(Message::Hello { capabilities, .. }) if capabilities & RESUME_PANE != 0));
+                write_frame(
+                    &mut writer,
+                    &Message::Welcome {
+                        version: VERSION,
+                        capabilities: ANSI_DISPLAY | if supported { RESUME_PANE } else { 0 },
+                    },
+                )
+                .await
+                .unwrap();
+                if supported {
+                    assert_eq!(
+                        requests.read().await.unwrap(),
+                        Some(Message::ResumePane {
+                            identity: original,
+                            size: Size::DEFAULT,
+                        })
+                    );
+                    let replacement = PaneIdentity {
+                        daemon: [2; 16],
+                        ..original
+                    };
+                    write_frame(&mut writer, &Message::AttachedIdentity(replacement))
+                        .await
+                        .unwrap();
+                }
+                // A downgrade closes after Welcome. A mismatch closes before any input.
+                assert_eq!(requests.read().await.unwrap(), None);
+            };
+            let client = async {
+                let result = Reconnect::new(original)
+                    .attach(
+                        &target,
+                        || Ok(Size::DEFAULT),
+                        teatime_protocol::ATTACH_CAPABILITIES,
+                        0,
+                        IO_TIMEOUT,
+                    )
+                    .await;
+                let Err(error) = result else {
+                    panic!("resumed unverified pane")
+                };
+                if supported {
+                    assert!(error.to_string().contains("select a session or pane"));
+                } else {
+                    assert_eq!(error.kind(), io::ErrorKind::Unsupported);
+                    assert!(error.to_string().contains("RESUME_PANE"));
+                }
+            };
+            timeout(IO_TIMEOUT, async { tokio::join!(server, client) })
+                .await
+                .unwrap();
+        }
+    }
 
     #[test]
     fn resolves_local_uris_labels_and_ssh_destinations() {

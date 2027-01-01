@@ -8,7 +8,8 @@ use std::{
 };
 
 use teatime_protocol::{
-    ANSI_DISPLAY, FrameReader, Incoming, Message, SERVER_CONTROL, Size, VERSION, write_frame,
+    ANSI_DISPLAY, ATTACH_CAPABILITIES, FrameReader, Incoming, Message, SERVER_CONTROL, Size,
+    VERSION, write_frame,
 };
 use tokio::{
     net::UnixStream,
@@ -828,12 +829,15 @@ async fn cli_history_and_search_query_deep_scrollback_and_json() {
         &Message::Hello {
             min: VERSION,
             max: VERSION,
-            capabilities: ANSI_DISPLAY,
+            capabilities: ATTACH_CAPABILITIES,
         },
     )
     .await
     .unwrap();
-    let _ = reader.read().await.unwrap();
+    assert!(matches!(
+        reader.read().await.unwrap(),
+        Some(Message::Welcome { .. })
+    ));
     write_frame(
         &mut write_half,
         &Message::Attach {
@@ -843,7 +847,14 @@ async fn cli_history_and_search_query_deep_scrollback_and_json() {
     )
     .await
     .unwrap();
-    let _ = reader.read().await.unwrap();
+    assert!(matches!(
+        reader.read().await.unwrap(),
+        Some(Message::AttachedIdentity(_))
+    ));
+    assert!(matches!(
+        reader.read().await.unwrap(),
+        Some(Message::Snapshot { seq: 0, .. })
+    ));
     let script_path = fixture.0.join("gen_hist.sh");
     fs::write(
         &script_path,
@@ -925,7 +936,16 @@ async fn agent_capture_and_input_keep_the_pane_running_without_an_attachment() {
 
     let (read, mut write) = UnixStream::connect(&socket).await.unwrap().into_split();
     let mut reader = FrameReader::new(read, Incoming::Responses);
-    write_frame(&mut write, &Message::hello()).await.unwrap();
+    write_frame(
+        &mut write,
+        &Message::Hello {
+            min: VERSION,
+            max: VERSION,
+            capabilities: ATTACH_CAPABILITIES,
+        },
+    )
+    .await
+    .unwrap();
     assert!(matches!(
         reader.read().await.unwrap(),
         Some(Message::Welcome { .. })
@@ -940,6 +960,10 @@ async fn agent_capture_and_input_keep_the_pane_running_without_an_attachment() {
     )
     .await
     .unwrap();
+    assert!(matches!(
+        reader.read().await.unwrap(),
+        Some(Message::AttachedIdentity(_))
+    ));
     assert!(
         matches!(reader.read().await.unwrap(), Some(Message::Snapshot { size: actual, .. }) if size == actual)
     );

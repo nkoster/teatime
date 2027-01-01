@@ -9,9 +9,9 @@ use std::{
 };
 
 use teatime_protocol::{
-    ALTERNATE_SCREEN, ANSI_DISPLAY, ErrorCode, FrameReader, HyperlinkSpan, Incoming, MULTI_ATTACH,
-    Message, Name, PaneTarget, SCROLLBACK, SEARCH_CASE_SENSITIVE, SEARCH_REGEX, Size,
-    TERMINAL_META, VERSION, write_frame,
+    ALTERNATE_SCREEN, ANSI_DISPLAY, ATTACH_CAPABILITIES, ErrorCode, FrameReader, HyperlinkSpan,
+    Incoming, MULTI_ATTACH, Message, Name, PaneTarget, SCROLLBACK, SEARCH_CASE_SENSITIVE,
+    SEARCH_REGEX, Size, TERMINAL_META, VERSION, write_frame,
 };
 use tokio::{
     net::{
@@ -122,6 +122,17 @@ struct Peer {
 }
 
 impl Peer {
+    async fn attach(daemon: &Daemon, name: &Name, size: Size, features: u32) -> Self {
+        let mut peer = Self::connect(&daemon.socket, ATTACH_CAPABILITIES | features).await;
+        peer.send(Message::Attach {
+            name: name.clone(),
+            size,
+        })
+        .await;
+        assert!(matches!(peer.receive().await, Message::AttachedIdentity(_)));
+        peer
+    }
+
     async fn connect(socket: &Path, capabilities: u32) -> Self {
         let stream = timeout(WAIT, UnixStream::connect(socket))
             .await
@@ -220,13 +231,7 @@ async fn deep_scrollback_pagination_search_and_configurable_limit() {
     daemon.create(&name).await;
 
     let size = Size::new(10, 80).unwrap();
-    let mut attached = Peer::connect(&daemon.socket, ANSI_DISPLAY | MULTI_ATTACH).await;
-    attached
-        .send(Message::Attach {
-            name: name.clone(),
-            size,
-        })
-        .await;
+    let mut attached = Peer::attach(&daemon, &name, size, MULTI_ATTACH).await;
     let mut parser = vt100::Parser::new(size.rows(), size.cols(), 0);
     if let Message::Snapshot { ansi, .. } = attached.receive().await {
         parser.process(ansi.as_bytes());
@@ -388,23 +393,8 @@ async fn osc2_titles_and_osc8_hyperlinks_flow_via_terminal_meta_without_raw_osc_
     daemon.create(&name).await;
 
     let size = Size::new(12, 80).unwrap();
-    let mut with_meta =
-        Peer::connect(&daemon.socket, ANSI_DISPLAY | MULTI_ATTACH | TERMINAL_META).await;
-    let mut without_meta = Peer::connect(&daemon.socket, ANSI_DISPLAY | MULTI_ATTACH).await;
-
-    with_meta
-        .send(Message::Attach {
-            name: name.clone(),
-            size,
-        })
-        .await;
-    without_meta
-        .send(Message::Attach {
-            name: name.clone(),
-            size,
-        })
-        .await;
-
+    let mut with_meta = Peer::attach(&daemon, &name, size, MULTI_ATTACH | TERMINAL_META).await;
+    let mut without_meta = Peer::attach(&daemon, &name, size, MULTI_ATTACH).await;
     let mut parser = vt100::Parser::new(size.rows(), size.cols(), 0);
     if let Message::Snapshot { ansi, .. } = with_meta.receive().await {
         parser.process(ansi.as_bytes());
@@ -515,8 +505,7 @@ IFS= read -r line
     .unwrap();
 
     let size = Size::new(12, 80).unwrap();
-    let mut peer = Peer::connect(&daemon.socket, ANSI_DISPLAY).await;
-    peer.send(Message::Attach { name, size }).await;
+    let mut peer = Peer::attach(&daemon, &name, size, 0).await;
     let mut parser = vt100::Parser::new(size.rows(), size.cols(), 0);
     peer.send(Message::Input(b"sh sync.sh\n".to_vec())).await;
     wait_for_screen(&mut peer, &mut parser, "SYNC_READY").await;
@@ -575,13 +564,7 @@ print("PROBE_DONE")
     .unwrap();
 
     let size = Size::new(24, 80).unwrap();
-    let mut attached = Peer::connect(&daemon.socket, ANSI_DISPLAY).await;
-    attached
-        .send(Message::Attach {
-            name: name.clone(),
-            size,
-        })
-        .await;
+    let mut attached = Peer::attach(&daemon, &name, size, 0).await;
     let mut parser = vt100::Parser::new(size.rows(), size.cols(), 0);
     if let Message::Snapshot { ansi, .. } = attached.receive().await {
         parser.process(ansi.as_bytes());
@@ -634,13 +617,8 @@ async fn interactive_bash_and_less_alternate_screen_restore_scrollback() {
     fs::write(&sample, body).unwrap();
 
     let size = Size::new(12, 80).unwrap();
-    let shared = ANSI_DISPLAY | MULTI_ATTACH;
-    let attach = |size| Message::Attach {
-        name: name.clone(),
-        size,
-    };
-    let mut attached = Peer::connect(&daemon.socket, shared | ALTERNATE_SCREEN).await;
-    attached.send(attach(size)).await;
+    let shared = MULTI_ATTACH | ALTERNATE_SCREEN;
+    let mut attached = Peer::attach(&daemon, &name, size, shared).await;
     let mut parser = vt100::Parser::new(size.rows(), size.cols(), 0);
     if let Message::Snapshot { ansi, .. } = attached.receive().await {
         parser.process(ansi.as_bytes());
@@ -667,8 +645,7 @@ async fn interactive_bash_and_less_alternate_screen_restore_scrollback() {
 
         // A TTY peer shares the display and causes a resize, but never sees a buffer switch.
         let small = Size::new(10, 78).unwrap();
-        let mut legacy = Peer::connect(&daemon.socket, shared).await;
-        legacy.send(attach(small)).await;
+        let mut legacy = Peer::attach(&daemon, &name, small, MULTI_ATTACH).await;
         let mut tty = vt100::Parser::new(small.rows(), small.cols(), 0);
         wait_for_screen(&mut legacy, &mut tty, "LESS_LINE_007").await;
         assert!(!tty.screen().alternate_screen());
@@ -679,8 +656,7 @@ async fn interactive_bash_and_less_alternate_screen_restore_scrollback() {
         assert!(parser.screen().alternate_screen());
 
         drop(attached);
-        attached = Peer::connect(&daemon.socket, shared | ALTERNATE_SCREEN).await;
-        attached.send(attach(small)).await;
+        attached = Peer::attach(&daemon, &name, small, shared).await;
         let Message::Snapshot { seq: 0, ansi, .. } = attached.receive().await else {
             panic!("missing initial pager snapshot");
         };
@@ -740,12 +716,7 @@ stty echo
     )
     .unwrap();
     let size = Size::new(4, 80).unwrap();
-    let attach = || Message::Attach {
-        name: name.clone(),
-        size,
-    };
-    let mut old = Peer::connect(&daemon.socket, ANSI_DISPLAY | MULTI_ATTACH).await;
-    old.send(attach()).await;
+    let mut old = Peer::attach(&daemon, &name, size, MULTI_ATTACH).await;
     let mut legacy = vt100::Parser::new(size.rows(), size.cols(), 0);
     old.send(Message::Input(b"sh modes.sh\r".to_vec())).await;
     wait_for_screen(&mut old, &mut legacy, "STYLED").await;
@@ -756,12 +727,13 @@ stty echo
     assert!(!legacy.screen().disambiguate_keys());
     assert_eq!(legacy.screen().modify_other_keys(), 0);
 
-    let mut gui = Peer::connect(
-        &daemon.socket,
-        ANSI_DISPLAY | MULTI_ATTACH | EXTENDED_SGR | KEYBOARD_MODES,
+    let mut gui = Peer::attach(
+        &daemon,
+        &name,
+        size,
+        MULTI_ATTACH | EXTENDED_SGR | KEYBOARD_MODES,
     )
     .await;
-    gui.send(attach()).await;
     let mut parser = vt100::Parser::new(size.rows(), size.cols(), 0);
     wait_for_screen(&mut gui, &mut parser, "STYLED").await;
     assert!(parser.screen().disambiguate_keys());

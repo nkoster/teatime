@@ -8,13 +8,11 @@ use std::{
     time::{Duration, Instant},
 };
 
-#[cfg(target_os = "linux")]
-use teatime_protocol::WORKING_DIRECTORY;
 use teatime_protocol::{
-    ANSI_DISPLAY, ErrorCode, FrameReader, HISTORY, Incoming, LayoutNode, MAX_INPUT, MAX_REQUEST,
-    MAX_SESSIONS, MULTI_ATTACH, MULTIPLEX, Message, Name, PaneTarget, SCROLLBACK_PAGE,
-    SCROLLBACK_WRAPS, SERVER_CONTROL, ScrollbackPosition, SessionInfo, Size, SplitAxis, VERSION,
-    write_frame,
+    ANSI_DISPLAY, ATTACH_CAPABILITIES, ErrorCode, FrameReader, HISTORY, Incoming, LayoutNode,
+    MAX_INPUT, MAX_REQUEST, MAX_SESSIONS, MULTI_ATTACH, MULTIPLEX, Message, Name, PaneIdentity,
+    PaneTarget, RESUME_PANE, SCROLLBACK_PAGE, SCROLLBACK_WRAPS, SERVER_CONTROL, ScrollbackPosition,
+    SessionInfo, Size, SplitAxis, VERSION, WORKING_DIRECTORY, write_frame,
 };
 use tokio::{
     io::AsyncWriteExt,
@@ -240,7 +238,7 @@ impl Peer {
     }
 
     async fn connect(path: &Path) -> Self {
-        Self::connect_with(path, ANSI_DISPLAY).await
+        Self::connect_with(path, ATTACH_CAPABILITIES).await
     }
 
     async fn connect_with(path: &Path, capabilities: u32) -> Self {
@@ -303,7 +301,7 @@ struct Display {
 
 impl Display {
     async fn attach(daemon: &Daemon, name: &Name, size: Size) -> (Self, Peer) {
-        Self::attach_with(daemon, name, size, size, ANSI_DISPLAY).await
+        Self::attach_with(daemon, name, size, size, ATTACH_CAPABILITIES).await
     }
 
     async fn attach_shared(
@@ -312,7 +310,14 @@ impl Display {
         size: Size,
         expected: Size,
     ) -> (Self, Peer) {
-        Self::attach_with(daemon, name, size, expected, ANSI_DISPLAY | MULTI_ATTACH).await
+        Self::attach_with(
+            daemon,
+            name,
+            size,
+            expected,
+            ATTACH_CAPABILITIES | MULTI_ATTACH,
+        )
+        .await
     }
 
     async fn attach_with(
@@ -332,6 +337,7 @@ impl Display {
             terminal: vt100::Parser::new(size.rows(), size.cols(), 0),
             seq: None,
         };
+        assert!(matches!(peer.receive().await, Message::AttachedIdentity(_)));
         let first = peer.receive().await;
         assert!(
             matches!(first, Message::Snapshot { seq: 0, size: actual, .. } if actual == expected),
@@ -385,6 +391,116 @@ fn assert_error(message: Message, expected: ErrorCode) {
         matches!(message, Message::Error { code, .. } if code == expected),
         "{message:?}"
     );
+}
+
+#[tokio::test]
+async fn resume_rejects_replaced_sessions_and_reused_ids_before_resizing() {
+    let name: Name = "reused".parse().unwrap();
+    let size = Size::new(30, 100).unwrap();
+    let caps = ANSI_DISPLAY | RESUME_PANE | MULTI_ATTACH;
+    async fn identity(daemon: &Daemon, caps: u32, request: Message) -> PaneIdentity {
+        let mut peer = Peer::connect_with(&daemon.socket, caps).await;
+        peer.send(request).await;
+        let Message::AttachedIdentity(identity) = peer.receive().await else {
+            panic!("missing pane identity");
+        };
+        assert!(matches!(
+            peer.receive().await,
+            Message::Snapshot { seq: 0, .. }
+        ));
+        peer.detach().await;
+        identity
+    }
+    let attach = || Message::Attach {
+        name: name.clone(),
+        size,
+    };
+    let resume = |identity| Message::ResumePane {
+        identity,
+        size: Size::new(5, 15).unwrap(),
+    };
+    let mut daemon = Daemon::start().await;
+    daemon.create(&name).await;
+    let old = identity(&daemon, caps | WORKING_DIRECTORY, attach()).await;
+    let by_id = Message::AttachPane {
+        pane_id: old.pane_id,
+        size,
+    };
+    assert_eq!(identity(&daemon, caps | MULTIPLEX, by_id).await, old);
+    for request in [
+        attach(),
+        Message::AttachPane {
+            pane_id: old.pane_id,
+            size,
+        },
+        resume(old),
+    ] {
+        let mut legacy = Peer::connect_with(
+            &daemon.socket,
+            ANSI_DISPLAY | WORKING_DIRECTORY | MULTIPLEX | MULTI_ATTACH,
+        )
+        .await;
+        legacy.send(request).await;
+        assert_error(legacy.receive().await, ErrorCode::Incompatible);
+        assert!(
+            timeout(WAIT, legacy.reader.read())
+                .await
+                .unwrap()
+                .unwrap()
+                .is_none()
+        );
+    }
+    assert_eq!(identity(&daemon, caps, resume(old)).await, old);
+    assert_eq!(
+        daemon.request(Message::Kill(name.clone())).await,
+        Message::Ok
+    );
+    daemon.create(&name).await;
+    let recreated = identity(&daemon, caps, attach()).await;
+    assert_eq!(recreated.daemon, old.daemon);
+    assert_ne!(recreated.session, old.session);
+    for stale in [
+        old,
+        PaneIdentity {
+            session: old.session,
+            ..recreated
+        },
+    ] {
+        let mut peer = Peer::connect_with(&daemon.socket, caps).await;
+        peer.send(resume(stale)).await;
+        assert_error(peer.receive().await, ErrorCode::Missing);
+    }
+    daemon.shutdown().await;
+
+    let mut replacement = Daemon::start().await;
+    replacement.create(&name).await;
+    let fresh = identity(&replacement, caps, attach()).await;
+    assert_ne!(fresh.daemon, old.daemon);
+    assert_eq!(
+        fresh,
+        PaneIdentity {
+            daemon: fresh.daemon,
+            ..old
+        }
+    );
+    let (mut display, mut observer) = Display::attach_shared(&replacement, &name, size, size).await;
+    let mut retry = Peer::connect_with(&replacement.socket, caps).await;
+    retry.send(resume(old)).await;
+    assert_error(retry.receive().await, ErrorCode::Missing);
+    // Even a transient resize would queue a smaller snapshot for the observer.
+    observer
+        .input(b"printf 'verified-%s\\n' \"$(stty size)\"\r")
+        .await;
+    timeout(WAIT, async {
+        while !display.contents().contains("verified-30 100") {
+            display.apply(observer.receive().await);
+            assert_eq!(display.terminal.screen().size(), (size.rows(), size.cols()));
+        }
+    })
+    .await
+    .unwrap();
+    observer.detach().await;
+    replacement.shutdown().await;
 }
 
 #[tokio::test]
@@ -467,7 +583,7 @@ async fn new_terminals_inherit_the_source_shell_working_directory() {
     daemon.create(&name).await;
     fs::create_dir(daemon.directory.join("work dir")).unwrap();
     fs::create_dir(daemon.directory.join("other")).unwrap();
-    let capabilities = ANSI_DISPLAY | MULTIPLEX | WORKING_DIRECTORY;
+    let capabilities = ATTACH_CAPABILITIES | MULTIPLEX | WORKING_DIRECTORY;
 
     let mut origin = Peer::connect_with(&daemon.socket, capabilities).await;
     origin
@@ -476,7 +592,10 @@ async fn new_terminals_inherit_the_source_shell_working_directory() {
             size: Size::DEFAULT,
         })
         .await;
-    let Message::AttachedPane(source_id) = origin.receive().await else {
+    let Message::AttachedIdentity(PaneIdentity {
+        pane_id: source_id, ..
+    }) = origin.receive().await
+    else {
         panic!("expected attached pane ID");
     };
     assert!(matches!(
@@ -1046,9 +1165,15 @@ async fn concurrent_lifecycle_and_attachment_churn() {
         });
         let mut attached = None;
         while let Some(result) = contenders.join_next().await {
-            let (response, peer) = result.unwrap();
+            let (response, mut peer) = result.unwrap();
             match response {
-                Message::Snapshot { seq: 0, .. } => assert!(attached.replace(peer).is_none()),
+                Message::AttachedIdentity(_) => {
+                    assert!(matches!(
+                        peer.receive().await,
+                        Message::Snapshot { seq: 0, .. }
+                    ));
+                    assert!(attached.replace(peer).is_none());
+                }
                 other => assert_error(other, ErrorCode::Attached),
             }
         }
@@ -1242,7 +1367,7 @@ async fn multi_client_detach_and_disconnect_restore_the_remaining_viewport() {
     let (mut d2, mut p2) = Display::attach_shared(&daemon, &name, small, small).await;
     d1.until_size(&mut p1, small).await;
 
-    // Legacy exclusive client (without MULTI_ATTACH) is still rejected.
+    // An exclusive client (without MULTI_ATTACH) is still rejected.
     assert_error(
         daemon
             .request(Message::Attach {
@@ -1518,7 +1643,7 @@ async fn server_owned_multiplexing_windows_panes_split_close_and_kill_reap() {
         .send(Message::Hello {
             min: VERSION,
             max: VERSION,
-            capabilities: ANSI_DISPLAY | MULTI_ATTACH | MULTIPLEX,
+            capabilities: ATTACH_CAPABILITIES | MULTI_ATTACH | MULTIPLEX,
         })
         .await;
     let _ = pane2_peer.receive().await;
@@ -1532,6 +1657,9 @@ async fn server_owned_multiplexing_windows_panes_split_close_and_kill_reap() {
         terminal: vt100::Parser::new(Size::DEFAULT.rows(), Size::DEFAULT.cols(), 0),
         seq: None,
     };
+    assert!(
+        matches!(pane2_peer.receive().await, Message::AttachedIdentity(id) if id.pane_id == pane2)
+    );
     pane2_display.apply(pane2_peer.receive().await);
     pane2_peer.input(b"printf '\\npane-two-%s\\n' live\r").await;
     pane2_display.until(&mut pane2_peer, "pane-two-live").await;

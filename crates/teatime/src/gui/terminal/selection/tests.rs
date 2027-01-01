@@ -105,12 +105,13 @@ fn double_click_copies_a_wrapped_word_without_newlines() {
     parser.process(b"performance");
     let (_tx, display) = watch::channel(Display {
         status: Status::Attached,
-        generation: 0,
+        generation: 1,
         screen: Some(Arc::new(parser.screen().clone())),
-        pane_id: None,
+        pane_id: Some(1),
         title: String::new(),
         hyperlinks: Vec::new(),
     });
+    terminal.sync_attachment(&display.borrow());
     terminal.display = display;
     let ctx = egui::Context::default();
     let mut config = Config::default();
@@ -321,12 +322,13 @@ fn resize_clears_stale_selection_before_copy_and_allows_reselecting_reflowed_tex
     let screen = snapshot(&server, size);
     let (tx, display) = watch::channel(Display {
         status: Status::Attached,
-        generation: 0,
+        generation: 1,
         screen: Some(Arc::clone(&screen)),
-        pane_id: None,
+        pane_id: Some(1),
         title: String::new(),
         hyperlinks: Vec::new(),
     });
+    terminal.sync_attachment(&display.borrow());
     terminal.display = display;
     selection_frame(&ctx, &mut terminal, &config, vec![]);
     terminal.select_word(&screen, 0, 0);
@@ -385,13 +387,14 @@ fn middle_click_pastes_scrollback_selection_without_highlighting_live_text() {
     let screen = Arc::new(parser.screen().clone());
     let (_display_tx, display) = watch::channel(Display {
         status: Status::Attached,
-        generation: 0,
+        generation: 1,
         screen: Some(Arc::clone(&screen)),
-        pane_id: None,
+        pane_id: Some(1),
         title: String::new(),
         hyperlinks: Vec::new(),
     });
     let (input, mut inbox) = mpsc::channel(INPUT_QUEUE);
+    terminal.sync_attachment(&display.borrow());
     terminal.display = display;
     terminal.input = input;
 
@@ -502,12 +505,13 @@ fn drag_selection_auto_scrolls_and_extends_until_mouse_release() {
     let screen = Arc::new(parser.screen().clone());
     let (_display_tx, display) = watch::channel(Display {
         status: Status::Attached,
-        generation: 0,
+        generation: 1,
         screen: Some(Arc::clone(&screen)),
-        pane_id: None,
+        pane_id: Some(1),
         title: String::new(),
         hyperlinks: Vec::new(),
     });
+    terminal.sync_attachment(&display.borrow());
     terminal.display = display;
 
     let live_line: u64 = 12;
@@ -700,12 +704,13 @@ fn drag_selection_persists_across_mouse_wheel_scrolling_and_pages() {
     let screen = Arc::new(parser.screen().clone());
     let (_display_tx, display) = watch::channel(Display {
         status: Status::Attached,
-        generation: 0,
+        generation: 1,
         screen: Some(Arc::clone(&screen)),
-        pane_id: None,
+        pane_id: Some(1),
         title: String::new(),
         hyperlinks: Vec::new(),
     });
+    terminal.sync_attachment(&display.borrow());
     terminal.display = display;
 
     let live_line: u64 = 180;

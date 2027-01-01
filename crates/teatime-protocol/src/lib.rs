@@ -28,6 +28,10 @@ pub const EXTENDED_SGR: u32 = 4096;
 pub const KEYBOARD_MODES: u32 = 8192;
 /// Preserve the displayed buffer on clients that rebuild their parser for each snapshot.
 pub const ALTERNATE_SCREEN: u32 = 1 << 14;
+/// Bind an attachment to a daemon instance, session generation and pane.
+pub const RESUME_PANE: u32 = 1 << 15;
+/// Required for every attachment, including the first one.
+pub const ATTACH_CAPABILITIES: u32 = ANSI_DISPLAY | RESUME_PANE;
 pub const ALTERNATE_SCREEN_PREFIX: &str = "\x1b[?1049h";
 pub const SCROLLBACK_PAGE_HEADER_BYTES: usize = 1 + 3 * size_of::<u64>() + size_of::<u16>();
 pub const MAX_ROWS: u16 = 500;
@@ -608,6 +612,43 @@ fn validate_hyperlink(link: &HyperlinkSpan) -> io::Result<()> {
     Ok(())
 }
 
+/// Public lifetime identifiers, never credentials.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PaneIdentity {
+    pub daemon: [u8; 16],
+    pub session: u32,
+    pub pane_id: u32,
+}
+
+impl PaneIdentity {
+    const BYTES: usize = 16 + 4 + 4;
+
+    fn validate(self) -> io::Result<()> {
+        if self.daemon == [0; 16] || self.session == 0 || self.pane_id == 0 {
+            return Err(invalid("invalid pane identity"));
+        }
+        Ok(())
+    }
+
+    fn encode(self, out: &mut Vec<u8>) -> io::Result<()> {
+        self.validate()?;
+        out.extend(self.daemon);
+        out.extend(self.session.to_be_bytes());
+        out.extend(self.pane_id.to_be_bytes());
+        Ok(())
+    }
+
+    fn decode(fields: &mut &[u8]) -> io::Result<Self> {
+        let identity = Self {
+            daemon: take(fields)?,
+            session: u32::from_be_bytes(take(fields)?),
+            pane_id: u32::from_be_bytes(take(fields)?),
+        };
+        identity.validate()?;
+        Ok(identity)
+    }
+}
+
 #[derive(Debug, Eq, PartialEq)]
 pub enum Message {
     Hello {
@@ -739,7 +780,11 @@ pub enum Message {
         name: Name,
         source: PaneTarget,
     },
-    AttachedPane(u32),
+    AttachedIdentity(PaneIdentity),
+    ResumePane {
+        identity: PaneIdentity,
+        size: Size,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -800,8 +845,8 @@ impl Message {
                 }
                 (40, 1 + name.0.len() + source.encoded_len())
             }
-            Self::AttachedPane(0) => return Err(invalid("pane_id must be non-zero")),
-            Self::AttachedPane(_) => (41, 4),
+            Self::AttachedIdentity(_) => (43, PaneIdentity::BYTES),
+            Self::ResumePane { .. } => (44, PaneIdentity::BYTES + 4),
             Self::List => (4, 0),
             Self::Attach { name, .. } => (5, 4 + name.0.len()),
             Self::Kill(name) => (6, name.0.len()),
@@ -1069,7 +1114,7 @@ impl Message {
                 return frame_from_payload(35, payload, MAX_RESPONSE);
             }
         };
-        let limit = if matches!(tag, 1 | 3..=9 | 16 | 18 | 20 | 21 | 23 | 25..=31 | 33 | 40) {
+        let limit = if matches!(tag, 1 | 3..=9 | 16 | 18 | 20 | 21 | 23 | 25..=31 | 33 | 40 | 44) {
             MAX_REQUEST
         } else {
             MAX_RESPONSE
@@ -1106,7 +1151,11 @@ impl Message {
                 out.extend(name.0.as_bytes());
                 source.encode(&mut out)?;
             }
-            Self::AttachedPane(pane_id) => out.extend(pane_id.to_be_bytes()),
+            Self::AttachedIdentity(identity) => identity.encode(&mut out)?,
+            Self::ResumePane { identity, size } => {
+                identity.encode(&mut out)?;
+                size.encode(&mut out);
+            }
             Self::List | Self::Detach | Self::Ok | Self::Status | Self::Shutdown => {}
             Self::Attach { name, size } => {
                 size.encode(&mut out);
@@ -1704,13 +1753,11 @@ impl Message {
                 let source = PaneTarget::decode(&mut fields)?;
                 Self::NewFrom { name, source }
             }
-            41 => {
-                let pane_id = u32::from_be_bytes(take(&mut fields)?);
-                if pane_id == 0 {
-                    return Err(invalid("pane_id must be non-zero"));
-                }
-                Self::AttachedPane(pane_id)
-            }
+            43 => Self::AttachedIdentity(PaneIdentity::decode(&mut fields)?),
+            44 => Self::ResumePane {
+                identity: PaneIdentity::decode(&mut fields)?,
+                size: size(&mut fields)?,
+            },
             _ => return Err(invalid("unknown message tag or invalid payload")),
         };
         if !fields.is_empty() {
@@ -1845,7 +1892,9 @@ impl Incoming {
             (Self::Requests, 38) => 17..=16 + MAX_NAME,
             (Self::Responses, 39 | 42) => SCROLLBACK_PAGE_HEADER_BYTES..=MAX_RESPONSE,
             (Self::Requests, 40) => 6..=4 + 2 * MAX_NAME,
-            (Self::Responses, 41) => 5..=5,
+            // Tag 41 (numeric pane ID only) is retired.
+            (Self::Responses, 43) => return size == 1 + PaneIdentity::BYTES,
+            (Self::Requests, 44) => return size == 5 + PaneIdentity::BYTES,
             _ => return false,
         };
         sizes.contains(&size)
@@ -2052,6 +2101,58 @@ mod tests {
     }
 
     #[test]
+    fn resume_frames_have_fixed_direction_sizes_and_nonzero_identities() {
+        let identity = PaneIdentity {
+            daemon: [7; 16],
+            session: 8,
+            pane_id: 9,
+        };
+        for (message, direction, wrong, length) in [
+            (
+                Message::AttachedIdentity(identity),
+                Incoming::Responses,
+                Incoming::Requests,
+                25,
+            ),
+            (
+                Message::ResumePane {
+                    identity,
+                    size: Size::DEFAULT,
+                },
+                Incoming::Requests,
+                Incoming::Responses,
+                29,
+            ),
+        ] {
+            let frame = message.encode().unwrap();
+            let body = &frame[4..];
+            assert_eq!(body.len(), length);
+            assert_eq!(Message::decode(body, direction).unwrap(), message);
+            assert!(Message::decode(body, wrong).is_err());
+            assert!(Message::decode(&body[..length - 1], direction).is_err());
+            assert!(Message::decode(&[body, &[0]].concat(), direction).is_err());
+            for range in [1..17, 17..21, 21..25] {
+                let mut invalid = body.to_vec();
+                invalid[range].fill(0);
+                assert!(Message::decode(&invalid, direction).is_err());
+            }
+        }
+        let zero = PaneIdentity {
+            session: 0,
+            ..identity
+        };
+        assert!(Message::AttachedIdentity(zero).encode().is_err());
+        assert!(
+            Message::ResumePane {
+                identity: zero,
+                size: Size::DEFAULT
+            }
+            .encode()
+            .is_err()
+        );
+    }
+
+    #[test]
     fn wire_vectors_and_round_trips() {
         let name: Name = "dev".parse().unwrap();
         let size = Size::new(31, 94).unwrap();
@@ -2255,7 +2356,6 @@ mod tests {
                     uri: "https://example.com/docs".into(),
                 }],
             },
-            Message::AttachedPane(3),
         ];
         assert_eq!(
             Message::hello().encode().unwrap(),
@@ -2360,7 +2460,7 @@ mod tests {
         ] {
             assert!(Message::decode(body, Incoming::Requests).is_err());
         }
-        assert!(Message::decode(&[41, 0, 0, 0, 0], Incoming::Responses).is_err());
+        assert!(Message::decode(&[41, 0, 0, 0, 1], Incoming::Responses).is_err());
     }
 
     #[test]

@@ -10,7 +10,7 @@ use std::{
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use teatime_config::{lua::Layer, storage::Paths};
-use teatime_protocol::{ANSI_DISPLAY, Message, VERSION, invalid};
+use teatime_protocol::{ATTACH_CAPABILITIES, Message, VERSION, invalid};
 use tokio::{io::AsyncReadExt as _, process::Command};
 
 use crate::{
@@ -147,7 +147,7 @@ pub async fn run(options: &GlobalOptions, command: RemoteCommand) -> io::Result<
         RemoteCommand::Test(address) => {
             let target = destination(&address, &effective)?;
             let mut client =
-                Client::connect_with_timeout(&target, ANSI_DISPLAY, options.timeout).await?;
+                Client::connect_with_timeout(&target, ATTACH_CAPABILITIES, options.timeout).await?;
             client.send(Message::List).await?;
             let Message::Sessions(sessions) = client.receive().await? else {
                 return Err(invalid("expected a remote session list"));

@@ -278,12 +278,7 @@ impl App {
                         headline: session.name.clone(),
                     });
                     self.spawn(ctx, async move {
-                        let result = async {
-                            connection
-                                .history(attachment.target(session.name.parse()?), lines)
-                                .await
-                        }
-                        .await;
+                        let result = connection.history(attachment.target(), lines).await;
                         ResultEvent::History(job, result)
                     });
                 }

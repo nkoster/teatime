@@ -18,7 +18,7 @@ use std::{
 
 use eframe::egui::{self, Color32};
 use teatime_protocol::{
-    HyperlinkSpan, Message, Name, PaneTarget, SearchHit, Size, invalid, validate_hyperlink_uri,
+    HyperlinkSpan, Message, PaneTarget, SearchHit, Size, invalid, validate_hyperlink_uri,
 };
 use tokio::{
     sync::{mpsc, watch},
@@ -100,15 +100,12 @@ static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct Attachment {
     generation: u64,
-    pane_id: Option<u32>,
+    pane_id: u32,
 }
 
 impl Attachment {
-    pub fn target(self, name: Name) -> PaneTarget {
-        match self.pane_id {
-            Some(id) => PaneTarget::Pane(id),
-            None => PaneTarget::Session(name),
-        }
+    pub fn target(self) -> PaneTarget {
+        PaneTarget::Pane(self.pane_id)
     }
 }
 
@@ -126,7 +123,7 @@ impl Display {
     fn attachment(&self) -> Option<Attachment> {
         matches!(self.status, Status::Attached).then_some(Attachment {
             generation: self.generation,
-            pane_id: self.pane_id,
+            pane_id: self.pane_id?,
         })
     }
 }
@@ -180,12 +177,12 @@ impl Updates<'_> {
         self.ctx.request_repaint_of(self.viewport);
     }
 
-    fn publish_initial(&self, projection: &Projection, pane_id: Option<u32>) -> u64 {
+    fn publish_initial(&self, projection: &Projection, pane_id: u32) -> u64 {
         self.display.send_modify(|display| {
             display.status = Status::Attached;
             display.generation = NEXT_GENERATION.fetch_add(1, Ordering::Relaxed);
             display.screen = Some(Arc::new(projection.parser.screen().clone()));
-            display.pane_id = pane_id;
+            display.pane_id = Some(pane_id);
             display.title.clear();
             display.hyperlinks.clear();
         });
