@@ -1814,3 +1814,81 @@ async fn wait_for_descriptor_count(pid: u32, baseline: usize) {
         )
     });
 }
+
+#[tokio::test]
+async fn viewers_follow_the_owner_without_changing_the_pty_or_writing_input() {
+    let daemon = Daemon::start().await;
+    let name: Name = "view".parse().unwrap();
+    daemon.create(&name).await;
+    let size = Size::new(33, 99).unwrap();
+    let (mut owner, mut writer) = Display::attach_shared(&daemon, &name, size, size).await;
+    let caps = ATTACH_CAPABILITIES | teatime_protocol::READ_ONLY | SCROLLBACK_PAGE;
+    let view = || Message::View(PaneTarget::Session(name.clone()));
+    assert_error(daemon.request(view()).await, ErrorCode::Invalid);
+    let mut viewer = Peer::connect_with(&daemon.socket, caps).await;
+    viewer.send(view()).await;
+    let Message::AttachedIdentity(identity) = viewer.receive().await else {
+        panic!("no viewer identity")
+    };
+    let mut screen = Display {
+        terminal: vt100::Parser::new(size.rows(), size.cols(), 0),
+        seq: None,
+    };
+    screen.apply(viewer.receive().await);
+    writer
+        .input(b"printf 'watched-%s\\n' \"$(stty size)\"\r")
+        .await;
+    screen.until(&mut viewer, "watched-33 99").await;
+    let next = Size::new(21, 86).unwrap();
+    writer.send(Message::Resize(next)).await;
+    screen.until_size(&mut viewer, next).await;
+    viewer.detach().await;
+    writer
+        .input(b"printf 'detached-%s\\n' \"$(stty size)\"\r")
+        .await;
+    owner.until(&mut writer, "detached-21 86").await;
+
+    for forbidden in [
+        Message::Resize(Size::new(2, 4).unwrap()),
+        Message::Input(b"touch forbidden\r".to_vec()),
+    ] {
+        let mut peer = Peer::connect_with(&daemon.socket, caps).await;
+        peer.send(Message::ResumeView(identity)).await;
+        assert_eq!(peer.receive().await, Message::AttachedIdentity(identity));
+        assert!(matches!(peer.receive().await, Message::Snapshot { size, .. } if size == next));
+        peer.send(forbidden).await;
+        loop {
+            match peer.receive().await {
+                Message::Update { .. } => continue,
+                other => {
+                    assert_error(other, ErrorCode::Invalid);
+                    break;
+                }
+            }
+        }
+    }
+    writer
+        .input(b"printf 'protected-%s\\n' \"$(stty size)\"\r")
+        .await;
+    owner.until(&mut writer, "protected-21 86").await;
+    assert!(!daemon.directory.join("forbidden").exists());
+    writer.detach().await;
+    let mut peer = Peer::connect_with(&daemon.socket, caps).await;
+    peer.send(Message::ResumeView(identity)).await;
+    assert_eq!(peer.receive().await, Message::AttachedIdentity(identity));
+    assert!(matches!(peer.receive().await, Message::Snapshot { size, .. } if size == next));
+    let (_, mut exclusive) = Display::attach(&daemon, &name, next).await;
+    assert_error(peer.receive().await, ErrorCode::Attached);
+    let mut refused = Peer::connect_with(&daemon.socket, caps).await;
+    refused.send(view()).await;
+    assert_error(refused.receive().await, ErrorCode::Attached);
+    exclusive.detach().await;
+    assert_eq!(
+        daemon.request(Message::Kill(name.clone())).await,
+        Message::Ok
+    );
+    daemon.create(&name).await;
+    let mut stale = Peer::connect_with(&daemon.socket, caps).await;
+    stale.send(Message::ResumeView(identity)).await;
+    assert_error(stale.receive().await, ErrorCode::Missing);
+}

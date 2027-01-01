@@ -30,6 +30,8 @@ pub const KEYBOARD_MODES: u32 = 8192;
 pub const ALTERNATE_SCREEN: u32 = 1 << 14;
 /// Bind an attachment to a daemon instance, session generation and pane.
 pub const RESUME_PANE: u32 = 1 << 15;
+/// View and ResumeView subscribe without contributing a PTY size or accepting input.
+pub const READ_ONLY: u32 = 1 << 16;
 /// Required for every attachment, including the first one.
 pub const ATTACH_CAPABILITIES: u32 = ANSI_DISPLAY | RESUME_PANE;
 pub const ALTERNATE_SCREEN_PREFIX: &str = "\x1b[?1049h";
@@ -780,6 +782,8 @@ pub enum Message {
         name: Name,
         source: PaneTarget,
     },
+    View(PaneTarget),
+    ResumeView(PaneIdentity),
     AttachedIdentity(PaneIdentity),
     ResumePane {
         identity: PaneIdentity,
@@ -847,6 +851,8 @@ impl Message {
             }
             Self::AttachedIdentity(_) => (43, PaneIdentity::BYTES),
             Self::ResumePane { .. } => (44, PaneIdentity::BYTES + 4),
+            Self::View(target) => (45, target.encoded_len()),
+            Self::ResumeView(_) => (46, PaneIdentity::BYTES),
             Self::List => (4, 0),
             Self::Attach { name, .. } => (5, 4 + name.0.len()),
             Self::Kill(name) => (6, name.0.len()),
@@ -1114,7 +1120,8 @@ impl Message {
                 return frame_from_payload(35, payload, MAX_RESPONSE);
             }
         };
-        let limit = if matches!(tag, 1 | 3..=9 | 16 | 18 | 20 | 21 | 23 | 25..=31 | 33 | 40 | 44) {
+        let limit = if matches!(tag, 1 | 3..=9 | 16 | 18 | 20 | 21 | 23 | 25..=31 | 33 | 40 | 44..=46)
+        {
             MAX_REQUEST
         } else {
             MAX_RESPONSE
@@ -1151,7 +1158,10 @@ impl Message {
                 out.extend(name.0.as_bytes());
                 source.encode(&mut out)?;
             }
-            Self::AttachedIdentity(identity) => identity.encode(&mut out)?,
+            Self::View(target) => target.encode(&mut out)?,
+            Self::AttachedIdentity(identity) | Self::ResumeView(identity) => {
+                identity.encode(&mut out)?
+            }
             Self::ResumePane { identity, size } => {
                 identity.encode(&mut out)?;
                 size.encode(&mut out);
@@ -1753,6 +1763,8 @@ impl Message {
                 let source = PaneTarget::decode(&mut fields)?;
                 Self::NewFrom { name, source }
             }
+            45 => Self::View(PaneTarget::decode(&mut fields)?),
+            46 => Self::ResumeView(PaneIdentity::decode(&mut fields)?),
             43 => Self::AttachedIdentity(PaneIdentity::decode(&mut fields)?),
             44 => Self::ResumePane {
                 identity: PaneIdentity::decode(&mut fields)?,
@@ -1893,7 +1905,8 @@ impl Incoming {
             (Self::Responses, 39 | 42) => SCROLLBACK_PAGE_HEADER_BYTES..=MAX_RESPONSE,
             (Self::Requests, 40) => 6..=4 + 2 * MAX_NAME,
             // Tag 41 (numeric pane ID only) is retired.
-            (Self::Responses, 43) => return size == 1 + PaneIdentity::BYTES,
+            (Self::Requests, 45) => 4..=3 + MAX_NAME,
+            (Self::Responses, 43) | (Self::Requests, 46) => return size == 1 + PaneIdentity::BYTES,
             (Self::Requests, 44) => return size == 5 + PaneIdentity::BYTES,
             _ => return false,
         };
@@ -2101,6 +2114,27 @@ mod tests {
     }
 
     #[test]
+    fn view_targets_have_no_size_or_trailing_fields() {
+        for target in [
+            PaneTarget::Pane(7),
+            PaneTarget::Session("dev".parse().unwrap()),
+        ] {
+            let request = Message::View(target);
+            let frame = request.encode().unwrap();
+            assert_eq!(frame[4], 45);
+            assert_eq!(
+                Message::decode(&frame[4..], Incoming::Requests).unwrap(),
+                request
+            );
+            assert!(Message::decode(&frame[4..], Incoming::Responses).is_err());
+            assert!(Message::decode(&frame[4..frame.len() - 1], Incoming::Requests).is_err());
+            assert!(Message::decode(&[&frame[4..], &[0]].concat(), Incoming::Requests).is_err());
+        }
+        assert!(Message::View(PaneTarget::Pane(0)).encode().is_err());
+        assert!(Message::decode(&[45, 1, 0, 0, 0, 0], Incoming::Requests).is_err());
+    }
+
+    #[test]
     fn resume_frames_have_fixed_direction_sizes_and_nonzero_identities() {
         let identity = PaneIdentity {
             daemon: [7; 16],
@@ -2108,6 +2142,12 @@ mod tests {
             pane_id: 9,
         };
         for (message, direction, wrong, length) in [
+            (
+                Message::ResumeView(identity),
+                Incoming::Requests,
+                Incoming::Responses,
+                25,
+            ),
             (
                 Message::AttachedIdentity(identity),
                 Incoming::Responses,

@@ -4,12 +4,14 @@ use teatime_protocol::{DEFAULT_SCROLLBACK_LINES, MAX_SCROLLBACK_LINES, VERSION};
 use teatime_unix::{default_socket, is_terminal};
 
 const USAGE: &str =
-    "Usage: teatimed [--foreground] [--socket PATH] [--scrollback LINES] [--color auto|always|never] [-v|--verbose]
+    "Usage: teatimed [--foreground] [--socket PATH] [--scrollback LINES] [--agent-capture SPEC] [--viewer SPEC] [--color auto|always|never] [-v|--verbose]
 
 Options:
   --foreground              Run the daemon in the foreground (default)
   --socket PATH             Unix socket path
   --scrollback LINES        Retained scrollback lines per pane (0–50000, default: 10000)
+  --agent-capture SPEC      Allow capture only for UID:SESSION[,SESSION...]:/absolute/socket
+  --viewer SPEC             Allow live viewing for UID:SESSION[,SESSION...]:/absolute/socket
   --color WHEN              Colorize logs: auto, always, never (default: auto)
   -v, --verbose             Increase diagnostic verbosity (repeatable)
   --version                 Print the Teatime and wire protocol versions
@@ -46,6 +48,7 @@ impl Color {
 
 struct Options {
     socket: PathBuf,
+    grants: teatimed::Grants,
     scrollback_lines: u32,
     color: Color,
     verbose: u8,
@@ -72,11 +75,12 @@ async fn main() -> ExitCode {
         .with_ansi(false)
         .with_max_level(level)
         .init();
-    match teatimed::serve_with_config(
+    match teatimed::serve_with_grants(
         &options.socket,
         teatimed::ServerConfig {
             scrollback_lines: options.scrollback_lines,
         },
+        options.grants,
     )
     .await
     {
@@ -110,12 +114,23 @@ fn parse_scrollback(value: &str) -> io::Result<u32> {
 fn arguments() -> io::Result<Option<Options>> {
     let mut args = env::args_os().skip(1);
     let mut socket = default_socket();
+    let mut grants = teatimed::Grants::default();
     let mut scrollback_lines = None;
     let mut color = Color::Auto;
     let mut verbose = 0u8;
     while let Some(arg) = args.next() {
         match arg.to_str() {
             Some("--foreground") => {}
+            Some(flag @ ("--agent-capture" | "--viewer")) => {
+                let spec = args
+                    .next()
+                    .ok_or_else(|| teatime_protocol::invalid("missing grant"))?;
+                grants.add(
+                    flag,
+                    spec.to_str()
+                        .ok_or_else(|| teatime_protocol::invalid("expected UTF-8 grant"))?,
+                )?;
+            }
             Some("--scrollback") => {
                 let value = args
                     .next()
@@ -190,6 +205,7 @@ fn arguments() -> io::Result<Option<Options>> {
     };
     Ok(Some(Options {
         socket,
+        grants,
         scrollback_lines,
         color,
         verbose,

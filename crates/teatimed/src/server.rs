@@ -1,5 +1,5 @@
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs::File,
     future::{pending, poll_fn},
     io::{self, Read},
@@ -17,30 +17,30 @@ use teatime_protocol::{
     AGENT_IO, ALTERNATE_SCREEN, ALTERNATE_SCREEN_PREFIX, ANSI_DISPLAY, DEFAULT_SCROLLBACK_LINES,
     EXTENDED_SGR, ErrorCode, FrameReader, HISTORY, HISTORY_STREAM, Incoming, KEYBOARD_MODES,
     MAX_PANES, MAX_SCROLLBACK_LINES, MAX_SESSIONS, MULTI_ATTACH, MULTIPLEX, Message, Name,
-    PaneIdentity, PaneInput, PaneTarget, RESUME_PANE, SCROLLBACK, SCROLLBACK_PAGE,
+    PaneIdentity, PaneInput, PaneTarget, READ_ONLY, RESUME_PANE, SCROLLBACK, SCROLLBACK_PAGE,
     SCROLLBACK_WRAPS, SERVER_CONTROL, ScrollbackPosition, ServerStatus, SessionInfo, SessionLayout,
     Size, SplitAxis, TERMINAL_META, VERSION, WORKING_DIRECTORY, invalid, write_frame,
 };
-use teatime_unix::verify_peer;
 use tokio::{
     io::AsyncWrite,
     net::UnixStream,
     signal::unix::{SignalKind, signal},
-    sync::{Notify, mpsc, oneshot, watch},
+    sync::{Notify, Semaphore, mpsc, oneshot, watch},
     task::{Id, JoinSet},
     time::{Instant, sleep, timeout, timeout_at},
 };
 
 use crate::{
-    Fault,
+    Fault, Grants,
     layout::ServerSession,
     pty::Pty,
     session::{self, Command},
-    socket::Socket,
+    socket::{Access, Socket},
     terminal::{HistoryChunk, HistoryRequest, SearchOutcome},
 };
 
 const MAX_CONNECTIONS: usize = 64;
+const MAX_RESTRICTED_CONNECTIONS: usize = 8;
 const COMMAND_QUEUE: usize = 16;
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
 const DIRECTORY_TIMEOUT: Duration = Duration::from_millis(250);
@@ -61,6 +61,8 @@ struct SessionEntry {
     layout: ServerSession,
     // Window IDs never repeat, even if the first window has since closed.
     generation: u32,
+    agent_capture: bool,
+    viewer: bool,
     closing: bool,
     // The spawn lock admits at most one addition at a time.
     pending: Option<watch::Receiver<Option<bool>>>,
@@ -71,6 +73,8 @@ impl SessionEntry {
         Self {
             layout: ServerSession::new(window_id, pane_id),
             generation: window_id,
+            agent_capture: false,
+            viewer: false,
             closing: false,
             pending: None,
         }
@@ -78,6 +82,9 @@ impl SessionEntry {
 }
 
 struct Sessions {
+    // Consume on publication, never on first read or on a failed spawn.
+    pending_captures: BTreeSet<Name>,
+    pending_views: BTreeSet<Name>,
     sessions: BTreeMap<Name, SessionEntry>,
     panes: BTreeMap<u32, PaneEntry>,
     tasks: JoinSet<io::Result<ExitStatus>>,
@@ -88,6 +95,8 @@ struct Sessions {
 impl Default for Sessions {
     fn default() -> Self {
         Self {
+            pending_captures: BTreeSet::new(),
+            pending_views: BTreeSet::new(),
             sessions: BTreeMap::new(),
             panes: BTreeMap::new(),
             tasks: JoinSet::new(),
@@ -148,6 +157,25 @@ impl Sessions {
                 .cloned()
                 .ok_or_else(|| Fault::new(ErrorCode::Missing, "pane no longer exists")),
         }
+    }
+
+    // Resolve the target and retain its actor under the authorization lock.
+    // Unknown and inaccessible targets must have identical errors.
+    fn authorized_target(&self, access: Access, target: &PaneTarget) -> Result<PaneEntry, Fault> {
+        if access == Access::Owner {
+            return self.target(target);
+        }
+        let entry = self.target(target).map_err(|_| Fault::gone())?;
+        let session = self.sessions.get(&entry.session).ok_or_else(Fault::gone)?;
+        let allowed = match access {
+            Access::Owner => true,
+            Access::Capture(_) => session.agent_capture,
+            Access::Viewer(_) => session.viewer,
+        };
+        if !allowed || session.closing || !session.layout.contains_pane(entry.pane_id) {
+            return Err(Fault::gone());
+        }
+        Ok(entry)
     }
 
     fn session_layout(&self, name: &Name) -> Result<SessionLayout, Fault> {
@@ -221,12 +249,13 @@ impl Registry {
 
     fn attachment(
         &self,
+        access: Access,
         target: &PaneTarget,
         expected: Option<PaneIdentity>,
     ) -> Result<(PaneEntry, PaneIdentity), Fault> {
         // Pin the actor's sender under the same lock as the identity check.
         let state = self.lock();
-        let entry = state.target(target)?;
+        let entry = state.authorized_target(access, target)?;
         let session = state
             .sessions
             .get(&entry.session)
@@ -334,12 +363,37 @@ pub async fn serve(path: &Path) -> io::Result<()> {
 }
 
 pub async fn serve_with_config(path: &Path, config: ServerConfig) -> io::Result<()> {
+    serve_with_grants(path, config, Grants::default()).await
+}
+
+pub async fn serve_with_grants(
+    path: &Path,
+    config: ServerConfig,
+    grants: Grants,
+) -> io::Result<()> {
     let mut interrupt = signal(SignalKind::interrupt())?;
     let mut terminate = signal(SignalKind::terminate())?;
     let mut hangup = signal(SignalKind::hangup())?;
-    let socket = Socket::bind(path).await?;
+    let socket = Socket::bind(path, Access::Owner).await?;
     let (stop_tx, mut stop_rx) = watch::channel(false);
     let registry = Arc::new(Registry::new(stop_tx, config.scrollback_lines as usize)?);
+    let agent = match grants.agent {
+        Some(grant) => {
+            let listener = Socket::bind(&grant.socket, Access::Capture(grant.uid)).await?;
+            registry.lock().pending_captures = grant.sessions;
+            Some(listener)
+        }
+        None => None,
+    };
+    let viewer = match grants.viewer {
+        Some(grant) => {
+            let listener = Socket::bind(&grant.socket, Access::Viewer(grant.uid)).await?;
+            registry.lock().pending_views = grant.sessions;
+            Some(listener)
+        }
+        None => None,
+    };
+    let restricted_slots = Arc::new(Semaphore::new(MAX_RESTRICTED_CONNECTIONS));
     let (shutdown, _) = watch::channel(false);
     let mut connections = JoinSet::new();
     let mut connection_id = 0u64;
@@ -361,19 +415,32 @@ pub async fn serve_with_config(path: &Path, config: ServerConfig) -> io::Result<
             }
             result = async {
                 retry_accept.as_mut().await;
-                socket.listener.accept().await
+                tokio::select! {
+                    result = socket.accept() => result,
+                    result = Socket::accept_optional(agent.as_ref()) => result,
+                    result = Socket::accept_optional(viewer.as_ref()) => result,
+                }
             } => match result {
-                Ok((stream, _)) => {
+                Ok(None) => continue,
+                Ok(Some((stream, access))) => {
                     if connections.len() >= MAX_CONNECTIONS {
                         continue;
                     }
+                    let permit = match access {
+                        Access::Owner => None,
+                        Access::Capture(_) | Access::Viewer(_) => {
+                            let Ok(permit) = restricted_slots.clone().try_acquire_owned() else { continue; };
+                            Some(permit)
+                        }
+                    };
                     connection_id = connection_id.wrapping_add(1);
                     let id = connection_id;
                     let registry = registry.clone();
                     let stopping = shutdown.subscribe();
                     connections.spawn(async move {
+                        let _permit = permit;
                         let _guard = ConnectionGuard::enter(registry.clone());
-                        if let Err(error) = connection(id, stream, registry, stopping).await {
+                        if let Err(error) = connection(id, stream, access, registry, stopping).await {
                             tracing::debug!(connection = id, %error, "connection closed");
                         }
                     });
@@ -535,9 +602,10 @@ async fn create(
             shutdown,
             registry.scrollback_lines,
         );
-        state
-            .sessions
-            .insert(name.clone(), SessionEntry::new(window_id, pane_id));
+        let mut session = SessionEntry::new(window_id, pane_id);
+        session.agent_capture = state.pending_captures.remove(&name);
+        session.viewer = state.pending_views.remove(&name);
+        state.sessions.insert(name.clone(), session);
         (window_id, pane_id, pid)
     };
     registry.spawned.notify_one();
@@ -740,10 +808,10 @@ async fn send(writer: &mut (impl AsyncWrite + Unpin), message: Message) -> io::R
 async fn connection(
     id: u64,
     stream: UnixStream,
+    access: Access,
     registry: Shared,
     mut shutdown: watch::Receiver<bool>,
 ) -> io::Result<()> {
-    verify_peer(&stream)?;
     let (receive, mut writer) = stream.into_split();
     let mut reader = FrameReader::new(receive, Incoming::Requests);
 
@@ -767,7 +835,15 @@ async fn connection(
         | EXTENDED_SGR
         | KEYBOARD_MODES
         | ALTERNATE_SCREEN
-        | RESUME_PANE;
+        | RESUME_PANE
+        | READ_ONLY;
+    let supported = match access {
+        Access::Owner => supported,
+        Access::Capture(_) => ANSI_DISPLAY | AGENT_IO,
+        Access::Viewer(_) => {
+            ANSI_DISPLAY | RESUME_PANE | READ_ONLY | SCROLLBACK_PAGE | EXTENDED_SGR
+        }
+    };
     let capabilities = match hello {
         Message::Hello {
             min,
@@ -802,15 +878,39 @@ async fn connection(
     let Some(request) = request else {
         return Ok(());
     };
+    // Default deny before attachment, management or input dispatch. AGENT_IO
+    // describes the wire format of both Capture and SendPaneInput.
+    let allowed = match access {
+        Access::Owner => true,
+        Access::Capture(_) => matches!(request, Message::Capture { .. }),
+        Access::Viewer(_) => matches!(request, Message::View(_) | Message::ResumeView(_)),
+    };
+    if !allowed {
+        return send(
+            &mut writer,
+            Fault::new(ErrorCode::Invalid, "operation not permitted on this socket").message(),
+        )
+        .await;
+    }
     let multiplex = capabilities & MULTIPLEX != 0;
     let scrollback_cap = capabilities & SCROLLBACK != 0;
     let attachment = match &request {
-        Message::Attach { name, size } => Some((PaneTarget::Session(name.clone()), *size, None)),
-        Message::AttachPane { pane_id, size } if multiplex => {
-            Some((PaneTarget::Pane(*pane_id), *size, None))
+        Message::Attach { name, size } => {
+            Some((PaneTarget::Session(name.clone()), Some(*size), None))
         }
-        Message::ResumePane { identity, size } => {
-            Some((PaneTarget::Pane(identity.pane_id), *size, Some(*identity)))
+        Message::AttachPane { pane_id, size } if multiplex => {
+            Some((PaneTarget::Pane(*pane_id), Some(*size), None))
+        }
+        Message::ResumePane { identity, size } => Some((
+            PaneTarget::Pane(identity.pane_id),
+            Some(*size),
+            Some(*identity),
+        )),
+        Message::View(target) if capabilities & READ_ONLY != 0 => {
+            Some((target.clone(), None, None))
+        }
+        Message::ResumeView(identity) if capabilities & READ_ONLY != 0 => {
+            Some((PaneTarget::Pane(identity.pane_id), None, Some(*identity)))
         }
         _ => None,
     };
@@ -822,7 +922,7 @@ async fn connection(
             );
             return send(&mut writer, fault.message()).await;
         }
-        let (entry, identity) = match registry.attachment(&target, expected) {
+        let (entry, identity) = match registry.attachment(access, &target, expected) {
             Ok(binding) => binding,
             Err(fault) => return send(&mut writer, fault.message()).await,
         };
@@ -904,7 +1004,7 @@ async fn connection(
         } if capabilities & AGENT_IO != 0 => tokio::select! {
             biased;
             _ = shutdown.changed() => return Ok(()),
-            result = capture(&registry, &target, history, offset, limit) => result,
+            result = capture(&registry, access, &target, history, offset, limit) => result,
         },
         Message::SendPaneInput { pane_id, input } if capabilities & AGENT_IO != 0 => {
             tokio::select! {
@@ -1071,12 +1171,13 @@ async fn send_history(
 
 async fn capture(
     registry: &Registry,
+    access: Access,
     target: &PaneTarget,
     history: bool,
     offset: u32,
     limit: u16,
 ) -> Result<Message, Fault> {
-    let entry = lookup_target(registry, target)?;
+    let entry = registry.lock().authorized_target(access, target)?;
     let (reply, rx) = oneshot::channel();
     send_command(
         &entry,
@@ -1107,9 +1208,18 @@ async fn read_scrollback_page(
     limit: u16,
 ) -> Result<teatime_protocol::ScrollbackPage, Fault> {
     let entry = lookup_target(registry, target)?;
+    pane_page(&entry, position, before, limit).await
+}
+
+async fn pane_page(
+    entry: &PaneEntry,
+    position: ScrollbackPosition,
+    before: u16,
+    limit: u16,
+) -> Result<teatime_protocol::ScrollbackPage, Fault> {
     let (reply, rx) = oneshot::channel();
     send_command(
-        &entry,
+        entry,
         Command::ReadScrollbackPage {
             position,
             before,
@@ -1225,7 +1335,7 @@ async fn send_display(
 
 async fn attach(
     id: u64,
-    size: Size,
+    size: Option<Size>,
     capabilities: u32,
     entry: PaneEntry,
     identity: PaneIdentity,
@@ -1278,8 +1388,21 @@ async fn attach(
                 } => {
                     deadline = None;
                     let result = match request? {
-                        Some(Message::Input(bytes)) => send_command(&entry, Command::Input(id, bytes)).await,
-                        Some(Message::Resize(size)) => send_command(&entry, Command::Resize(id, size)).await,
+                        Some(Message::Input(bytes)) if size.is_some() => send_command(&entry, Command::Input(id, bytes)).await,
+                        Some(Message::Resize(next)) if size.is_some() => send_command(&entry, Command::Resize(id, next)).await,
+                        Some(Message::ScrollbackPageQuery { target: PaneTarget::Pane(id), position, before, limit })
+                            if size.is_none() && id == identity.pane_id && capabilities & SCROLLBACK_PAGE != 0 => {
+                                // Keep the connection's pinned mailbox, never follow a name or new ID.
+                                match pane_page(&entry, position, before, limit).await {
+                                    Ok(mut page) => {
+                                        page.wrap_cols = None;
+                                        project_rows(&mut page.rows, capabilities);
+                                        send(writer, Message::ScrollbackPage(page)).await?;
+                                        Ok(())
+                                    }
+                                    Err(fault) => Err(fault),
+                                }
+                            }
                         Some(Message::Detach) => {
                             let (done, detached) = oneshot::channel();
                             match send_command(&entry, Command::Detach(id, done)).await {
@@ -1291,6 +1414,7 @@ async fn attach(
                             }
                         }
                         None => return Ok(()),
+                        _ if size.is_none() => return send(writer, Fault::new(ErrorCode::Invalid, "read-only view permits only its own history and detach").message()).await,
                         _ => return send(writer, Fault::new(ErrorCode::Invalid, "expected Input, Resize or Detach").message()).await,
                     };
                     if let Err(fault) = result {

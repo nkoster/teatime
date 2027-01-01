@@ -74,7 +74,8 @@ pub enum Command {
 pub(super) struct Attachment {
     id: u64,
     seq: u64,
-    size: Size,
+    // Viewers have no PTY geometry.
+    size: Option<Size>,
     shared: bool,
     meta: bool,
     events: mpsc::Sender<Message>,
@@ -85,7 +86,7 @@ pub(super) struct Attachment {
 impl Attachment {
     pub(super) fn channel(
         id: u64,
-        size: Size,
+        size: Option<Size>,
         shared: bool,
         meta: bool,
         lagging: oneshot::Sender<()>,
@@ -102,7 +103,7 @@ impl Attachment {
             id,
             seq: 0,
             size,
-            shared,
+            shared: size.is_none() || shared,
             meta,
             events,
             exit,
@@ -152,19 +153,21 @@ impl Session {
     }
 
     fn effective_size(&self) -> Option<Size> {
-        let mut iter = self.attachments.iter();
+        let mut iter = self.attachments.iter().filter_map(|client| client.size);
         let first = iter.next()?;
-        let mut rows = first.size.rows().get();
-        let mut cols = first.size.cols().get();
+        let mut rows = first.rows().get();
+        let mut cols = first.cols().get();
         for client in iter {
-            rows = rows.min(client.size.rows().get());
-            cols = cols.min(client.size.cols().get());
+            rows = rows.min(client.rows().get());
+            cols = cols.min(client.cols().get());
         }
         Size::new(rows, cols).ok()
     }
 
     fn owns(&self, id: u64) -> bool {
-        self.attachments.iter().any(|client| client.id == id)
+        self.attachments
+            .iter()
+            .any(|client| client.id == id && client.size.is_some())
     }
 
     fn send_pane_input(&mut self, input: PaneInput) -> Result<(), Fault> {
@@ -199,31 +202,42 @@ impl Session {
 
     fn attach(&mut self, client: Attachment, pty: &Pty) -> Result<(), Fault> {
         self.prune_closed();
-        if !self.attachments.is_empty() {
-            if !client.shared || self.attachments.iter().any(|existing| !existing.shared) {
-                return Err(Fault::new(
-                    ErrorCode::Attached,
-                    "session already has an attachment",
-                ));
-            }
-            if self.attachments.len() >= MAX_ATTACHMENTS {
-                return Err(Fault::new(
-                    ErrorCode::Capacity,
-                    "session attachment limit reached",
-                ));
-            }
+        let writers = self.attachments.iter().filter(|c| c.size.is_some()).count();
+        let viewers = self.attachments.len() - writers;
+        if (!client.shared && writers != 0) || self.attachments.iter().any(|c| !c.shared) {
+            return Err(Fault::new(
+                ErrorCode::Attached,
+                "session already has an attachment",
+            ));
         }
-        let size = client.size;
-        let target_size = if let Some(current_min) = self.effective_size() {
-            Size::new(
-                current_min.rows().get().min(size.rows().get()),
-                current_min.cols().get().min(size.cols().get()),
-            )
-            .unwrap_or(size)
+        let count = if client.size.is_some() {
+            writers
         } else {
-            size
+            viewers
+        };
+        if count >= MAX_ATTACHMENTS {
+            return Err(Fault::new(
+                ErrorCode::Capacity,
+                "session attachment limit reached",
+            ));
+        }
+        let target_size = match (client.size, self.effective_size()) {
+            (None, _) => self.size,
+            (Some(size), None) => size,
+            (Some(size), Some(current)) => Size::new(
+                current.rows().get().min(size.rows().get()),
+                current.cols().get().min(size.cols().get()),
+            )
+            .unwrap_or(size),
         };
         let resized = self.resize(target_size, |size| resize_pty(pty, size))?;
+        // An observer cannot prevent the owner from acquiring exclusive access.
+        if !client.shared && viewers > 0 {
+            self.disconnect_all(Fault::new(
+                ErrorCode::Attached,
+                "owner attached exclusively",
+            ));
+        }
         let snapshot = self.terminal.snapshot();
         if resized && !self.attachments.is_empty() {
             self.display(true, snapshot.clone());
@@ -465,8 +479,8 @@ pub async fn run(
                     }
                 }
                 Some(Command::Resize(id, size)) if closing.is_none() => {
-                    if let Some(client) = session.attachments.iter_mut().find(|c| c.id == id) {
-                        client.size = size;
+                    if let Some(client) = session.attachments.iter_mut().find(|c| c.id == id && c.size.is_some()) {
+                        client.size = Some(size);
                     }
                 }
                 Some(Command::Detach(id, done)) => {
@@ -577,7 +591,7 @@ mod tests {
 
     fn subscriber(id: u64, size: Size, capacity: usize) -> (Attachment, mpsc::Receiver<Message>) {
         let (lagging, _) = oneshot::channel();
-        Attachment::channel(id, size, true, true, lagging, capacity).unwrap()
+        Attachment::channel(id, Some(size), true, true, lagging, capacity).unwrap()
     }
 
     #[test]
@@ -585,7 +599,7 @@ mod tests {
         let size = Size::DEFAULT;
         let (lagging, mut lagged) = oneshot::channel();
         let (client, mut reader) =
-            Attachment::channel(1, size, true, true, lagging, DISPLAY_QUEUE).unwrap();
+            Attachment::channel(1, Some(size), true, true, lagging, DISPLAY_QUEUE).unwrap();
         let mut session = Session {
             terminal: Terminal::with_scrollback(size, 0),
             size,
