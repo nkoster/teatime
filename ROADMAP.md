@@ -1,6 +1,6 @@
 # Teatime roadmap
 
-**Latest pre-release · v0.1.14 · Roadmap updated 2027-01-01**
+**Latest pre-release · v0.1.15 · Roadmap updated 2027-01-01**
 
 **Next, build the [headless soak test](#headless-soak-test)** for `teatimed`
 to establish a baseline for resource use and input latency. The built-in

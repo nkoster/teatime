@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.15] - 2027-01-01
+
+### Added
+
+- **Live read-only viewing.** Use `teatime attach --read-only` or
+  `teatime pane attach ID --read-only` (locally or over SSH) to watch a
+  pane without sending input or changing its PTY size. Viewers navigate
+  scrollback locally with **Page Up**, **Page Down**, **Home**, **End**
+  and arrow keys, stay pinned to the original pane, and yield to
+  exclusive writer attachments. Requires both peers to negotiate the
+  `READ_ONLY` protocol capability.
+- **UID-scoped capture and viewer sockets.** Foreground daemons accept
+  `--agent-capture UID:SESSION[,SESSION...]:/path/to.sock` and
+  `--viewer UID:SESSION[,SESSION...]:/path/to.sock` to grant one separate
+  local Unix account capture-only or live read-only access to the first
+  session published under each listed name. Clients connect with
+  `--owner-uid` so both peers verify kernel UIDs before exchanging frames.
+
 ### Security
 
 - **Breaking change.** Local and remote attachments require `RESUME_PANE`
@@ -15,8 +33,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   If the pane is gone, select a target again. See the
   [upgrade guide](docs/packaging.md#upgrade-and-rollback) to protect
   running sessions.
-- Teatime disables SSH agent forwarding even when `ForwardAgent yes` is
-  configured. You can still use your local SSH agent to log in.
+- **SSH agent forwarding disabled.** Teatime disables SSH agent forwarding
+  even when `ForwardAgent yes` is configured. You can still use your local
+  SSH agent to log in.
+- **Two-account Linux isolation tests.** Added CI and test coverage
+  verifying that a second Unix UID cannot access private daemon or desktop
+  control sockets and is restricted to granted sessions and operations on
+  capture and viewer sockets.
+
+### Documentation
+
+- Added ADRs 0038–0040 covering verified pane resume, UID-scoped capture
+  grants, and live read-only viewers, and expanded the security, agents,
+  protocol, remote, and packaging documentation.
 
 ## [0.1.14] - 2027-01-01
 
@@ -399,7 +428,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   multi-client attach with backpressure, and Linux release packaging (tarballs
   and `.deb`).
 
-[Unreleased]: https://github.com/nkoster/teatime/compare/v0.1.14...HEAD
+[Unreleased]: https://github.com/nkoster/teatime/compare/v0.1.15...HEAD
+[0.1.15]: https://github.com/nkoster/teatime/compare/v0.1.14...v0.1.15
 [0.1.14]: https://github.com/nkoster/teatime/compare/v0.1.13...v0.1.14
 [0.1.13]: https://github.com/nkoster/teatime/compare/v0.1.12...v0.1.13
 [0.1.12]: https://github.com/nkoster/teatime/compare/v0.1.11...v0.1.12
