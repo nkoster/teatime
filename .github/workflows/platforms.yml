@@ -40,6 +40,13 @@ jobs:
       - run: sh .github/workflows/verify.sh
         env:
           RUSTUP_TOOLCHAIN: stable
+      - name: Check daemon and GUI socket isolation with two Linux UIDs
+        if: runner.os == 'Linux'
+        run: sh crates/teatime/tests/fixtures/account-isolation.sh
+        env:
+          RUSTUP_TOOLCHAIN: stable
+          CARGO_INCREMENTAL: '0'
+          CARGO_PROFILE_TEST_DEBUG: '0'
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: teatime-${{ matrix.platform }}

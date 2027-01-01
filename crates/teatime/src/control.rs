@@ -458,3 +458,6 @@ mod tests {
         server.await.unwrap();
     }
 }
+
+#[cfg(all(test, feature = "gui", target_os = "linux"))]
+mod account_isolation;
