@@ -25,7 +25,7 @@ are complete. Executable protocol examples and latency measurements remain open.
 | [P12](#p12-maintenance-and-performance) | In progress | GUI refactoring, idle repaints and FreeType batching complete. Protocol examples and latency open |
 | [P13](#p13-additional-platforms) | Proposed | Native macOS and FreeBSD validation |
 | [P14](#p14-terminal-font-rendering) | X11 matrix verified | Physical display transitions, readability and rendering performance still to test |
-| [P15](#p15-protocol-security) | Proposed | Reconnect identity, restricted access for agents and viewers, SSH and Unix account isolation |
+| [P15](#p15-protocol-security) | Proposed | SSH agent forwarding, pane identity on reconnect, Unix account isolation and restricted access for agents and viewers |
 
 [PROJECT.md](PROJECT.md) describes the design goals and the
 [development phases](docs/roadmap.md) give the high-level sequence.
@@ -691,32 +691,43 @@ process with the same UID and access to the daemon socket can control all
 sessions. [Protocol capabilities](docs/protocol.md#capability-negotiation)
 describe supported features. Clients can request any supported capability.
 
+Start with SSH forwarding and reconnect identity. Run the two-account
+tests before adding agent permissions, then use the same permission
+checks for read-only viewers.
+
 ### High priority
 
-- [ ] **Verify the target on reconnect.** Give each daemon instance and
-  session a unique identity. Resume automatically only when the original
-  target can be verified. Test daemon restarts, reused pane IDs, recreated
-  session names and older peers. Require explicit selection before sending
-  input to a replacement. See [ADR 0011](docs/adr/0011-remote-transport-and-tailscale.md).
-- [ ] **Restrict AI agents and other limited clients.** Define how the
-  daemon identifies a restricted client and enforces permissions per
-  session and operation. Test that requesting `AGENT_IO` or `SERVER_CONTROL`
-  cannot expand access. Verify that restricted processes cannot reach
-  unrestricted daemon or GUI control sockets, including under the same UID.
+- [ ] **Prevent unintended SSH agent forwarding.** Disable forwarding by
+  default for all Teatime SSH connections. Pass `-a` to OpenSSH even when
+  the user's configuration sets `ForwardAgent yes`. Test that the local
+  agent can still authenticate and that the remote process receives no
+  forwarded agent socket.
+- [ ] **Resume only the original pane.** Bind the attachment to the daemon
+  instance, session and pane. Have the daemon verify all three before
+  reattaching or resizing the PTY. Switch the active pane during a disconnect
+  and verify that both TTY and GUI clients return to the original pane.
+  Test daemon restarts, reused pane IDs, recreated sessions with the same
+  name and older peers. If identity cannot be verified, require explicit
+  target selection before attaching or sending input.
+  See [ADR 0011](docs/adr/0011-remote-transport-and-tailscale.md).
+- [ ] **Restrict AI agents and other limited clients.** Identify restricted
+  clients independently of the capabilities they request. Enforce permissions
+  per session and operation in the daemon. Test that requesting `AGENT_IO`
+  or `SERVER_CONTROL` cannot expand access. Document and test which OS
+  controls prevent a same-UID agent from opening unrestricted daemon or
+  GUI control sockets, including through a shell it can drive. Require a
+  separate Unix account where those controls are unavailable.
 
 ### Medium priority
 
-- [ ] **Offer read-only access to selected sessions.** Allow viewers to
-  read the screen and history without changing PTY size. Verify that they
-  cannot send input, change layouts, end sessions or read other sessions.
-- [ ] **Prevent unintended SSH agent forwarding.** Disable forwarding by
-  default for Teatime SSH connections. Test with `ForwardAgent yes` in the
-  user's SSH configuration and verify that local agent authentication
-  still works.
 - [ ] **Test isolation across Unix accounts.** Run integration tests with
   two distinct UIDs. Check private socket permissions and peer credentials
   independently. Verify that the daemon and GUI reject the other account
   and that clients reject a server running under the wrong UID.
+- [ ] **Offer read-only access to selected sessions.** Allow viewers to
+  read the screen and history. Verify that attaching, resizing the viewer
+  and detaching leave the PTY size unchanged. Reject input, layout changes,
+  session termination and reads from other sessions, even by pane ID.
 
 ## Engineering checks
 
