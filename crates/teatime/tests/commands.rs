@@ -460,14 +460,17 @@ fn cli_remote_ssh_transport_relays_commands_and_surfaces_stderr() {
             "#!/bin/sh\n\
              set -eu\n\
              host=''\n\
+             no_forward=0\n\
              while [ \"$#\" -gt 0 ]; do\n\
                case \"$1\" in\n\
+                 -a) no_forward=1; shift ;;\n\
                  -T) shift ;;\n\
                  -o) shift 2 ;;\n\
                  --) shift; host=\"$1\"; shift; break ;;\n\
-                 *) shift ;;\n\
+                 *) exit 2 ;;\n\
                esac\n\
              done\n\
+             [ \"$no_forward\" = 1 ]\n\
              if [ \"$host\" = 'broken@host' ]; then\n\
                echo 'Permission denied (publickey).' >&2\n\
                exit 255\n\
@@ -1901,8 +1904,10 @@ shift 2
 host_key=0
 global=0
 public=0
+no_forward=0
 while [ "$#" -gt 0 ]; do
     case "$1" in
+        -a) no_forward=1; shift ;;
         -T) shift ;;
         -o)
             case "$2" in
@@ -1915,7 +1920,7 @@ while [ "$#" -gt 0 ]; do
         *) exit 2 ;;
     esac
 done
-[ "$host_key$global$public" = 111 ] && [ "$#" = 1 ] || exit 2
+[ "$host_key$global$public$no_forward" = 1111 ] && [ "$#" = 1 ] || exit 2
 if [ "$target" != 'tester@allowed.example.ts.net' ]; then
     echo 'Permission denied (tailnet policy).' >&2
     exit 255
@@ -1983,9 +1988,16 @@ fn remote_install_requires_consent_and_checks_the_upload_before_replacing_the_bi
         r#"#!/bin/sh
 set -eu
 echo called >> "$TEST_HOME/ssh.log"
+no_forward=0
 while [ "$1" != -- ]; do
-    case "$1" in -T) shift ;; -o) shift 2 ;; *) exit 2 ;; esac
+    case "$1" in
+        -a) no_forward=1; shift ;;
+        -T) shift ;;
+        -o) shift 2 ;;
+        *) exit 2 ;;
+    esac
 done
+[ "$no_forward" = 1 ]
 shift
 [ "$1" = 'tester@remote.test' ]
 shift

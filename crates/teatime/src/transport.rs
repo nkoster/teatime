@@ -85,6 +85,8 @@ impl Ssh<'_> {
         };
         let connect_timeout = format!("ConnectTimeout={}", io_timeout.as_secs().max(1));
         command.args([
+            // Override ForwardAgent while keeping the local agent available for login.
+            "-a",
             "-T",
             "-o",
             "BatchMode=yes",
