@@ -1,17 +1,17 @@
 //! Attach terminal views, track the focused session and clean up exited panes and windows.
 
-use std::{collections::BTreeMap, time::Instant};
+use std::{collections::BTreeMap, io, time::Instant};
 
 use eframe::egui::{self, ViewportCommand, ViewportId};
-use teatime_protocol::{MAX_SESSIONS, PaneTarget};
+use teatime_protocol::{ANSI_DISPLAY, MAX_SESSIONS, Message, Name, PaneTarget, SESSION_RENAME};
 
 use super::{
-    App, Popup,
-    layout::{self, Desktop, Session, Window, new_session},
+    App, Popup, ResultEvent,
+    layout::{self, Desktop, Session, Window},
     terminal::{Attachment, Connection, Launch, Status, Terminal},
     window_viewport,
 };
-use crate::client::Target;
+use crate::client::{Client, IO_TIMEOUT, Target};
 
 impl App {
     pub(super) fn connection(&self, host: Option<&str>) -> Connection {
@@ -64,7 +64,89 @@ impl App {
                     .map(PaneTarget::Pane)
                     .or_else(|| source.name.parse().ok().map(PaneTarget::Session))
             });
-        self.connect(ctx, session, Launch::New { source });
+        self.connect(ctx, session, Launch::NewAuto { source });
+    }
+
+    pub(super) fn rename_local_session(&mut self, old: &Session, new: Session) {
+        if old == &new {
+            return;
+        }
+        self.desktop.rename_session(old, &new);
+        if let Some(terminal) = self.terminals.remove(old) {
+            self.terminals.insert(new.clone(), terminal);
+        }
+        for focused in self.focused.values_mut() {
+            if focused == old {
+                *focused = new.clone();
+            }
+        }
+        match &mut self.popup {
+            Some(Popup::End { session, .. } | Popup::RenameSession { session, .. })
+                if session == old =>
+            {
+                *session = new;
+            }
+            _ => {}
+        }
+    }
+
+    pub(super) fn sync_resolved_sessions(&mut self) {
+        let resolved: Vec<(Session, String)> = self
+            .terminals
+            .iter()
+            .filter_map(|(session, terminal)| {
+                let actual = terminal.resolved_name()?;
+                (actual != session.name).then(|| (session.clone(), actual))
+            })
+            .collect();
+        for (old, actual) in resolved {
+            if !self.terminals.contains_key(&old) {
+                continue;
+            }
+            let target = Session {
+                name: actual,
+                host: old.host.clone(),
+            };
+            if self.terminals.contains_key(&target) {
+                let scratch = self.desktop.next_shell_session(target.host.clone());
+                self.rename_local_session(&target, scratch);
+            }
+            self.rename_local_session(&old, target);
+        }
+    }
+
+    pub(super) fn request_session_rename(
+        &mut self,
+        ctx: &egui::Context,
+        session: Session,
+        new_name: Name,
+    ) {
+        let connection = self.connection(session.host.as_deref());
+        let job = self.next_job();
+        self.spawn(ctx, async move {
+            let result = async {
+                connection.prepare().await?;
+                let old: Name = session.name.parse()?;
+                let mut client = Client::connect_with_timeout(
+                    &connection.target,
+                    ANSI_DISPLAY | SESSION_RENAME,
+                    IO_TIMEOUT,
+                )
+                .await?;
+                client
+                    .send(Message::RenameSession {
+                        old,
+                        new: new_name.clone(),
+                    })
+                    .await?;
+                match client.receive().await? {
+                    Message::Ok => Ok(()),
+                    _ => Err(io::Error::other("unexpected rename response")),
+                }
+            }
+            .await;
+            ResultEvent::Rename(job, session, new_name, result)
+        });
     }
 
     pub(super) fn active(&self, index: usize) -> Option<Session> {
@@ -216,9 +298,8 @@ impl App {
         if !self.room_for_pane() {
             return Err("the graphical Teatime has reached its terminal view limit");
         }
-        self.serial += 1;
         let mut window = Window::new(id);
-        let session = new_session(None, self.serial);
+        let session = self.desktop.next_shell_session(None);
         window.add(session.clone());
         self.desktop.windows.push(window);
         self.new_terminal(ctx, session, source);

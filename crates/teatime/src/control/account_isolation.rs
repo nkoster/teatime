@@ -357,6 +357,11 @@ async fn check_agent_access() {
         Message::AttachPane { pane_id: 1, size },
         Message::Resize(size),
         Message::New("other".parse().unwrap()),
+        Message::NewAuto { source: None },
+        Message::RenameSession {
+            old: shared.clone(),
+            new: "hijacked".parse().unwrap(),
+        },
         Message::List,
         Message::ListDetails,
         Message::View(PaneTarget::Pane(1)),
@@ -385,13 +390,14 @@ async fn check_agent_access() {
 
 async fn viewer() -> Client {
     use teatime_protocol::{
-        ATTACH_CAPABILITIES, READ_ONLY, SCROLLBACK_PAGE, SERVER_CONTROL, SESSION_INFO,
+        ATTACH_CAPABILITIES, AUTO_SESSION_NAME, READ_ONLY, SCROLLBACK_PAGE, SERVER_CONTROL,
+        SESSION_INFO, SESSION_RENAME,
     };
     let client = Client::connect_pinned(
         Path::new(VIEW),
         10001,
         ATTACH_CAPABILITIES | READ_ONLY | SCROLLBACK_PAGE,
-        AGENT_IO | SERVER_CONTROL | SESSION_INFO,
+        AGENT_IO | SERVER_CONTROL | SESSION_INFO | SESSION_RENAME | AUTO_SESSION_NAME,
         WAIT,
     )
     .await
@@ -399,6 +405,8 @@ async fn viewer() -> Client {
     assert!(!client.supports(AGENT_IO));
     assert!(!client.supports(SERVER_CONTROL));
     assert!(!client.supports(SESSION_INFO));
+    assert!(!client.supports(SESSION_RENAME));
+    assert!(!client.supports(AUTO_SESSION_NAME));
     client
 }
 

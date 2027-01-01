@@ -212,6 +212,7 @@ pub struct Terminal {
     #[cfg(target_os = "linux")]
     glyph_cache: Option<Box<render::cache::Cache>>,
     display: watch::Receiver<Display>,
+    resolved_name: watch::Receiver<Option<String>>,
     size: watch::Sender<Size>,
     input: mpsc::Sender<(u64, Vec<u8>)>,
     generation: u64,
@@ -238,6 +239,10 @@ impl Terminal {
 
     pub fn pane_id(&self) -> Option<u32> {
         self.display.borrow().pane_id
+    }
+
+    pub fn resolved_name(&self) -> Option<String> {
+        self.resolved_name.borrow().clone()
     }
 
     pub fn attachment(&self) -> Option<Attachment> {

@@ -34,6 +34,10 @@ pub const RESUME_PANE: u32 = 1 << 15;
 pub const READ_ONLY: u32 = 1 << 16;
 /// ListDetails returns bounded session metadata alongside legacy List.
 pub const SESSION_INFO: u32 = 1 << 17;
+/// RenameSession atomically renames an existing session on the owner socket.
+pub const SESSION_RENAME: u32 = 1 << 18;
+/// NewAuto creates a session with a server-assigned short name (shell-1, shell-2, ...).
+pub const AUTO_SESSION_NAME: u32 = 1 << 19;
 /// Required for every attachment, including the first one.
 pub const ATTACH_CAPABILITIES: u32 = ANSI_DISPLAY | RESUME_PANE;
 pub const ALTERNATE_SCREEN_PREFIX: &str = "\x1b[?1049h";
@@ -832,6 +836,14 @@ pub enum Message {
     },
     ListDetails,
     SessionDetails(Vec<SessionDetail>),
+    RenameSession {
+        old: Name,
+        new: Name,
+    },
+    NewAuto {
+        source: Option<PaneTarget>,
+    },
+    SessionCreated(Name),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -897,6 +909,18 @@ impl Message {
             Self::View(target) => (45, target.encoded_len()),
             Self::ResumeView(_) => (46, PaneIdentity::BYTES),
             Self::ListDetails => (47, 0),
+            Self::RenameSession { old, new } => (49, 2 + old.0.len() + new.0.len()),
+            Self::NewAuto { source } => {
+                if let Some(target) = source {
+                    if matches!(target, PaneTarget::Pane(0)) {
+                        return Err(invalid("pane_id must be non-zero"));
+                    }
+                    (50, 1 + target.encoded_len())
+                } else {
+                    (50, 1)
+                }
+            }
+            Self::SessionCreated(name) => (51, name.0.len()),
             Self::SessionDetails(entries) => {
                 if entries.len() > MAX_SESSIONS {
                     return Err(invalid("too many listed sessions"));
@@ -1186,8 +1210,10 @@ impl Message {
                 return frame_from_payload(35, payload, MAX_RESPONSE);
             }
         };
-        let limit = if matches!(tag, 1 | 3..=9 | 16 | 18 | 20 | 21 | 23 | 25..=31 | 33 | 40 | 44..=47)
-        {
+        let limit = if matches!(
+            tag,
+            1 | 3..=9 | 16 | 18 | 20 | 21 | 23 | 25..=31 | 33 | 40 | 44..=47 | 49 | 50
+        ) {
             MAX_REQUEST
         } else {
             MAX_RESPONSE
@@ -1216,9 +1242,23 @@ impl Message {
                 out.extend(version.to_be_bytes());
                 out.extend(capabilities.to_be_bytes());
             }
-            Self::New(name) | Self::Kill(name) | Self::LayoutQuery(name) => {
-                out.extend(name.0.as_bytes())
+            Self::New(name)
+            | Self::Kill(name)
+            | Self::LayoutQuery(name)
+            | Self::SessionCreated(name) => out.extend(name.0.as_bytes()),
+            Self::RenameSession { old, new } => {
+                out.push(old.0.len() as u8);
+                out.extend(old.0.as_bytes());
+                out.push(new.0.len() as u8);
+                out.extend(new.0.as_bytes());
             }
+            Self::NewAuto { source } => match source {
+                Some(target) => {
+                    out.push(1);
+                    target.encode(&mut out)?;
+                }
+                None => out.push(0),
+            },
             Self::NewFrom { name, source } => {
                 out.push(name.0.len() as u8);
                 out.extend(name.0.as_bytes());
@@ -1876,6 +1916,22 @@ impl Message {
                 }
                 Self::SessionDetails(entries)
             }
+            49 => {
+                let old_len = usize::from(take::<1>(&mut fields)?[0]);
+                let old: Name = text(take_slice(&mut fields, old_len)?)?.parse()?;
+                let new_len = usize::from(take::<1>(&mut fields)?[0]);
+                let new: Name = text(take_slice(&mut fields, new_len)?)?.parse()?;
+                Self::RenameSession { old, new }
+            }
+            50 => {
+                let source = match take::<1>(&mut fields)?[0] {
+                    0 => None,
+                    1 => Some(PaneTarget::decode(&mut fields)?),
+                    _ => return Err(invalid("invalid auto-session source flag")),
+                };
+                Self::NewAuto { source }
+            }
+            51 => Self::SessionCreated(text(std::mem::take(&mut fields))?.parse()?),
             _ => return Err(invalid("unknown message tag or invalid payload")),
         };
         if !fields.is_empty() {
@@ -2015,6 +2071,9 @@ impl Incoming {
             (Self::Responses, 43) | (Self::Requests, 46) => return size == 1 + PaneIdentity::BYTES,
             (Self::Requests, 44) => return size == 5 + PaneIdentity::BYTES,
             (Self::Responses, 48) => 2..=2 + MAX_SESSIONS * SessionDetail::MAX_ENCODED_BYTES,
+            (Self::Requests, 49) => 5..=3 + 2 * MAX_NAME,
+            (Self::Requests, 50) => 2..=4 + MAX_NAME,
+            (Self::Responses, 51) => 2..=1 + MAX_NAME,
             _ => return false,
         };
         sizes.contains(&size)
@@ -2702,6 +2761,12 @@ mod tests {
             (Incoming::Responses, [0, 0, 0, 1, 47]),
             (Incoming::Requests, [0, 0, 0, 2, 48]),
             (Incoming::Responses, [0, 0, 0, 1, 48]),
+            (Incoming::Requests, [0, 0, 0, 4, 49]),
+            (Incoming::Responses, [0, 0, 0, 5, 49]),
+            (Incoming::Requests, [0, 0, 0, 1, 50]),
+            (Incoming::Responses, [0, 0, 0, 2, 50]),
+            (Incoming::Requests, [0, 0, 0, 2, 51]),
+            (Incoming::Responses, [0, 0, 0, 1, 51]),
         ] {
             let (mut output, input) = tokio::io::duplex(16);
             output.write_all(&prefix).await.unwrap();
@@ -2730,7 +2795,7 @@ mod tests {
             input.push(if iteration % 3 == 0 {
                 next()
             } else {
-                next() % 50
+                next() % 54
             });
             input.extend((0..length).map(|_| next()));
             for incoming in [Incoming::Requests, Incoming::Responses] {
@@ -2822,5 +2887,55 @@ mod tests {
             })
             .collect();
         assert!(Message::SessionDetails(too_many).encode().is_err());
+    }
+
+    #[test]
+    fn rename_and_auto_session_messages_roundtrip_and_reject_bad_payloads() {
+        let rename = Message::RenameSession {
+            old: "shell-1".parse().unwrap(),
+            new: "backend".parse().unwrap(),
+        };
+        let frame = rename.encode().unwrap();
+        assert_eq!(
+            Message::decode(&frame[4..], Incoming::Requests).unwrap(),
+            rename
+        );
+        assert!(Message::decode(&frame[4..], Incoming::Responses).is_err());
+        let mut trailing = frame[4..].to_vec();
+        trailing.push(0);
+        assert!(Message::decode(&trailing, Incoming::Requests).is_err());
+
+        for msg in [
+            Message::NewAuto { source: None },
+            Message::NewAuto {
+                source: Some(PaneTarget::Session("shell-1".parse().unwrap())),
+            },
+            Message::NewAuto {
+                source: Some(PaneTarget::Pane(7)),
+            },
+        ] {
+            let encoded = msg.encode().unwrap();
+            assert_eq!(
+                Message::decode(&encoded[4..], Incoming::Requests).unwrap(),
+                msg
+            );
+            assert!(Message::decode(&encoded[4..], Incoming::Responses).is_err());
+        }
+        assert!(
+            Message::NewAuto {
+                source: Some(PaneTarget::Pane(0)),
+            }
+            .encode()
+            .is_err()
+        );
+        assert!(Message::decode(&[50, 2], Incoming::Requests).is_err());
+
+        let created = Message::SessionCreated("shell-2".parse().unwrap());
+        let frame = created.encode().unwrap();
+        assert_eq!(
+            Message::decode(&frame[4..], Incoming::Responses).unwrap(),
+            created
+        );
+        assert!(Message::decode(&frame[4..], Incoming::Requests).is_err());
     }
 }

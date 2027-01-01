@@ -34,6 +34,7 @@ use std::{
 
 use eframe::egui::{self, Ui, ViewportBuilder, ViewportCommand, ViewportId};
 use teatime_config::lua::Layer;
+use teatime_protocol::Name;
 use tokio::{runtime::Runtime, sync::mpsc};
 
 use crate::{
@@ -188,7 +189,6 @@ pub fn run(
         window_titles: BTreeMap::new(),
         canvas_sizes: BTreeMap::new(),
         pane_drags: BTreeMap::new(),
-        serial: 0,
         chrome: Chrome::new(true),
         styled_appearance: None,
         font_choice: (None, None),
@@ -307,6 +307,12 @@ enum Popup {
         draft: String,
         focus: bool,
     },
+    RenameSession {
+        session: Session,
+        draft: String,
+        error: Option<String>,
+        focus: bool,
+    },
 }
 
 type SearchKey = (Attachment, String, bool, bool);
@@ -347,6 +353,7 @@ enum ResultEvent {
     History(ReadJob, io::Result<String>),
     Search(ReadJob, io::Result<ServerSearchResults>),
     End(u64, io::Result<()>),
+    Rename(u64, Session, Name, io::Result<()>),
 }
 
 struct SettingsView {
@@ -386,7 +393,6 @@ struct App {
     window_titles: BTreeMap<u64, String>,
     canvas_sizes: BTreeMap<u64, [f32; 2]>,
     pane_drags: BTreeMap<u64, panes::PaneDrag>,
-    serial: u64,
     chrome: Chrome,
     styled_appearance: Option<(bool, egui::epaint::FontColorTransferFunction)>,
     font_choice: (Option<PathBuf>, Option<String>),
@@ -591,6 +597,7 @@ impl App {
             }
         }
         self.poll_results();
+        self.sync_resolved_sessions();
         if self.restoring_layout {
             match restore_outcome(self.terminals.values().map(Terminal::status)) {
                 RestoreOutcome::Pending => {}

@@ -94,6 +94,20 @@ impl App {
                 ResultEvent::End(job, Err(error)) if self.job == job => {
                     self.notice = Some((error.to_string(), Instant::now()));
                 }
+                ResultEvent::Rename(job, old, new_name, result) if self.job == job => {
+                    match result {
+                        Ok(()) => {
+                            let next = Session {
+                                name: new_name.to_string(),
+                                host: old.host.clone(),
+                            };
+                            self.rename_local_session(&old, next);
+                        }
+                        Err(error) => {
+                            self.notice = Some((error.to_string(), Instant::now()));
+                        }
+                    }
+                }
                 _ => {}
             }
         }
@@ -109,6 +123,7 @@ impl App {
         let mut chosen = None;
         let mut end = None;
         let mut rename = None;
+        let mut rename_session = None;
         let chrome = self.chrome;
         match &mut self.popup {
             Some(Popup::Sessions {
@@ -445,10 +460,81 @@ impl App {
                 );
                 cancel_popup |= outcome.dismissed;
             }
+            Some(Popup::RenameSession {
+                session,
+                draft,
+                error,
+                focus,
+            }) => {
+                let submitted = ctx.input(|i| i.key_pressed(Key::Enter));
+                let subtitle = format!("Current session: {}", session.name);
+                let mut submit = false;
+                let outcome = modal_shell(
+                    ctx,
+                    "rename-session",
+                    chrome,
+                    "Rename session",
+                    Some(&subtitle),
+                    400.0,
+                    |ui| {
+                        let edit = ui.add(
+                            egui::TextEdit::singleline(draft)
+                                .hint_text("Session name (letters, digits, . _ -)…")
+                                .desired_width(ui.available_width()),
+                        );
+                        if edit.changed() {
+                            *error = None;
+                        }
+                        if *focus {
+                            edit.request_focus();
+                            *focus = false;
+                        }
+                        if let Some(msg) = error.as_deref() {
+                            ui.add_space(6.0);
+                            ui.label(RichText::new(msg).size(12.0).color(chrome.status_danger));
+                        }
+                        ui.add_space(16.0);
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui
+                                .add(primary_button(chrome, "Rename").min_size(vec2(82.0, 30.0)))
+                                .clicked()
+                                || submitted
+                            {
+                                submit = true;
+                            }
+                            if ui
+                                .add(secondary_button(chrome, "Cancel").min_size(vec2(82.0, 30.0)))
+                                .clicked()
+                            {
+                                cancel_popup = true;
+                            }
+                        });
+                    },
+                );
+                if submit {
+                    match draft.trim().parse::<teatime_protocol::Name>() {
+                        Ok(new_name) => {
+                            rename_session = Some((session.clone(), new_name));
+                        }
+                        Err(err) => {
+                            *error = Some(err.to_string());
+                        }
+                    }
+                }
+                cancel_popup |= outcome.dismissed;
+            }
             None => {}
         }
-        if cancel_popup || chosen.is_some() || end.is_some() || rename.is_some() {
+        if cancel_popup
+            || chosen.is_some()
+            || end.is_some()
+            || rename.is_some()
+            || rename_session.is_some()
+        {
             self.popup = None;
+        }
+        if let Some((session, new_name)) = rename_session {
+            self.request_session_rename(ctx, session, new_name);
         }
         if let Some((window_idx, title)) = rename
             && let Some(window) = self.desktop.windows.get_mut(window_idx)

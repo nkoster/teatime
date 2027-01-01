@@ -110,6 +110,30 @@ proptest! {
             );
         }
     }
+
+    #[test]
+    fn rename_and_session_created_roundtrip(
+        old in "[a-zA-Z0-9._-]{1,64}",
+        new in "[a-zA-Z0-9._-]{1,64}",
+    ) {
+        let old_name: teatime_protocol::Name = old.parse().unwrap();
+        let new_name: teatime_protocol::Name = new.parse().unwrap();
+        let rename = Message::RenameSession {
+            old: old_name,
+            new: new_name.clone(),
+        };
+        let frame = rename.encode().unwrap();
+        prop_assert_eq!(
+            Message::decode(&frame[4..], Incoming::Requests).unwrap(),
+            rename
+        );
+        let created = Message::SessionCreated(new_name);
+        let frame = created.encode().unwrap();
+        prop_assert_eq!(
+            Message::decode(&frame[4..], Incoming::Responses).unwrap(),
+            created
+        );
+    }
 }
 
 #[test]

@@ -22,6 +22,7 @@ Commands:
   list                      List sessions and shell PIDs
   attach [TARGET]           Attach to a session (NAME or HOST/NAME)
   connect HOST [SESSION]    Connect to a remote host and attach or create a shell
+  rename OLD NEW            Rename a persistent session (OLD or HOST/OLD)
   kill TARGET               End and reap a session (NAME or HOST/NAME)
   history NAME [OPTIONS]    Read retained scrollback lines from a session or pane
   capture TARGET [OPTIONS] Capture plain live screen rows and optional scrollback
@@ -153,6 +154,11 @@ const CONNECT_USAGE: &str = "Usage: teatime connect HOST [SESSION] [--timeout DU
 Connect to a remote OpenSSH host (or configured remote label) and attach to SESSION.
 If SESSION is omitted: attaches to the sole session, creates `main` when none exist,
 or reports existing session names when multiple sessions are running.";
+
+const RENAME_USAGE: &str =
+    "Usage: teatime rename <OLD | HOST/OLD> <NEW> [-S TARGET] [--timeout DURATION] [--json]
+
+Rename an active persistent session without interrupting attachments.";
 
 const KILL_USAGE: &str =
     "Usage: teatime kill <NAME | HOST/NAME> [-S TARGET] [--timeout DURATION] [--json]
@@ -436,6 +442,10 @@ pub enum Command {
         server: String,
         session: Option<Name>,
     },
+    Rename {
+        target: SessionTarget,
+        new_name: Name,
+    },
     Kill(SessionTarget),
     History {
         target: PaneTarget,
@@ -714,6 +724,20 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> io::Result<ParseOutcom
             [] => return Err(invalid("connect requires a remote host or label")),
             _ => return Err(invalid("unexpected arguments")),
         },
+        "rename" => match rest {
+            [old, new] => {
+                let target = parse_session_target(
+                    old.to_str()
+                        .ok_or_else(|| invalid("expected a UTF-8 session target"))?,
+                )?;
+                let new_name = new
+                    .to_str()
+                    .ok_or_else(|| invalid("expected a UTF-8 session name"))?
+                    .parse()?;
+                Command::Rename { target, new_name }
+            }
+            _ => return Err(invalid("rename requires OLD and NEW session names")),
+        },
         "kill" => {
             let arg = take_one_str(rest, "expected a session name")?;
             Command::Kill(parse_session_target(arg)?)
@@ -812,6 +836,7 @@ fn help_for(positionals: &[OsString]) -> &'static str {
         Some("list") => LIST_USAGE,
         Some("attach") => ATTACH_USAGE,
         Some("connect") => CONNECT_USAGE,
+        Some("rename") => RENAME_USAGE,
         Some("kill") => KILL_USAGE,
         Some("history") => HISTORY_USAGE,
         Some("capture") => CAPTURE_USAGE,

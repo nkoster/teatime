@@ -26,7 +26,7 @@ are complete. Executable protocol examples and latency measurements remain open.
 | [P13](#p13-additional-platforms) | Proposed | Native macOS and FreeBSD validation |
 | [P14](#p14-terminal-font-rendering) | X11 matrix verified | Physical display transitions, readability and rendering performance still to test |
 | [P15](#p15-protocol-security) | Complete on Linux | SSH agent forwarding disabled, verified pane recovery, two-account isolation tests, restricted captures and live read-only attachments |
-| [P16](#p16-session-discoverability-and-naming) | In progress | Human-friendly `teatime list` output and rich session metadata (`SESSION_INFO`) complete; readable default GUI names and session renaming open |
+| [P16](#p16-session-discoverability-and-naming) | Complete | Human-friendly `teatime list`, `SESSION_INFO` metadata, short default GUI names (`AUTO_SESSION_NAME`) and `teatime rename` (`SESSION_RENAME`) |
 
 [PROJECT.md](PROJECT.md) describes the design goals and the
 [development phases](docs/roadmap.md) give the high-level sequence.
@@ -783,31 +783,35 @@ See [ADR 0041](docs/adr/0041-session-metadata-listing.md).
 
 ### 3. Readable default GUI session names
 
-- [ ] **Allocate short names (`shell-1`, `shell-2`, …).** Stop generating
+See [ADR 0042](docs/adr/0042-session-naming-and-rename.md).
+
+- [x] **Allocate short names (`shell-1`, `shell-2`, …).** Stop generating
   `shell-<timestamp>-<pid>-<serial>` names for new desktop sessions. Assign
   the lowest unused `shell-<N>` name (server-assigned under the session lock
   when supported, with a bounded client-side retry fallback on `Exists` for
   older daemons).
-- [ ] **Keep existing layouts compatible.** Continue opening and displaying
+- [x] **Keep existing layouts compatible.** Continue opening and displaying
   saved `desktop.json` layouts that reference legacy `shell-<hex>-…` names,
   and simplify [sidebar](crates/teatime/src/gui/sidebar.rs) and tab labels
   for short `shell-<N>` names.
 
 ### 4. Session renaming (`SESSION_RENAME`)
 
-- [ ] **Add `RenameSession` to protocol and daemon.** Negotiate
+See [ADR 0042](docs/adr/0042-session-naming-and-rename.md).
+
+- [x] **Add `RenameSession` to protocol and daemon.** Negotiate
   `SESSION_RENAME` on the owner socket and add `RenameSession(old, new)`
   returning `Ok` (including `old == new`), `Missing`, `Exists` or `Invalid`.
   Validate `new` with `Name`, update the session map and every `PaneEntry`
   atomically under the registry lock and preserve `SessionEntry.generation` so
   active attachments and verified `ResumePane` / `ResumeView` identities keep
   working uninterrupted.
-- [ ] **Preserve [P15](#p15-protocol-security) grant invariants.** Reject
+- [x] **Preserve [P15](#p15-protocol-security) grant invariants.** Reject
   renaming any session bound to an active `--agent-capture` or `--viewer`
   grant in [grants.rs](crates/teatimed/src/grants.rs) (`Invalid`), and never
   let a rename consume `pending_captures` or `pending_views` for the target
   name. Reject `RenameSession` on restricted sockets.
-- [ ] **Expose rename in CLI and GUI.** Add `teatime rename <OLD|HOST/OLD> <NEW>`
+- [x] **Expose rename in CLI and GUI.** Add `teatime rename <OLD|HOST/OLD> <NEW>`
   (with `-S/--server`, `--json` and `--timeout`) in [main.rs](crates/teatime/src/main.rs)
   and wire a `session.rename` action in the desktop that updates the open
   layout, terminal map, focus and persisted `desktop.json` after daemon

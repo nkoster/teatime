@@ -6,7 +6,7 @@ use eframe::egui::{self, Ui, ViewportCommand, ViewportId};
 
 use super::{
     App, FindState, Popup, ReadJob, ResultEvent, SettingsView,
-    layout::{Axis, RESIZE_STEP, new_session},
+    layout::{Axis, RESIZE_STEP},
     terminal::{Launch, Terminal},
     window_viewport,
 };
@@ -25,8 +25,7 @@ impl App {
                 if !self.room_for_pane() {
                     return;
                 }
-                self.serial += 1;
-                let session = new_session(host, self.serial);
+                let session = self.desktop.next_shell_session(host);
                 self.desktop.windows[index].add(session.clone());
                 self.focused.insert(window_id, session.clone());
                 self.new_terminal(ctx, session, previous_active.as_ref());
@@ -97,6 +96,28 @@ impl App {
                     ResultEvent::Sessions(job, result)
                 });
             }
+            Action::SessionRename { name } => {
+                if let Some(active) = previous_active.as_ref() {
+                    if let Some(raw) = name {
+                        match raw.parse::<teatime_protocol::Name>() {
+                            Ok(new_name) => {
+                                self.request_session_rename(ctx, active.clone(), new_name)
+                            }
+                            Err(error) => {
+                                self.notice = Some((error.to_string(), Instant::now()));
+                            }
+                        }
+                    } else {
+                        let draft = active.name.clone();
+                        self.popup = Some(Popup::RenameSession {
+                            session: active.clone(),
+                            draft,
+                            error: None,
+                            focus: true,
+                        });
+                    }
+                }
+            }
             Action::PaneSplit { direction, host } => {
                 if let Some(current) = &previous_active
                     && self.room_for_pane()
@@ -106,6 +127,8 @@ impl App {
                         .get(&window_id)
                         .copied()
                         .unwrap_or(self.desktop.windows[index].geometry.size);
+                    let target_host = host.or_else(|| current.host.clone());
+                    let session = self.desktop.next_shell_session(target_host);
                     let window = &mut self.desktop.windows[index];
                     if let Some(tab) = window.tabs.get_mut(window.active) {
                         let axis = match direction {
@@ -115,9 +138,6 @@ impl App {
                                 tab.root.auto_split_axis(current, canvas[0], canvas[1])
                             }
                         };
-                        self.serial += 1;
-                        let target_host = host.or_else(|| current.host.clone());
-                        let session = new_session(target_host, self.serial);
                         tab.zoomed = None;
                         if tab.root.split(current, session.clone(), axis) {
                             self.new_terminal(ctx, session.clone(), Some(current));

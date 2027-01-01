@@ -2,7 +2,7 @@ use std::io;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use teatime_protocol::invalid;
+use teatime_protocol::{Name, invalid};
 
 use crate::config::valid_remote_endpoint;
 
@@ -114,6 +114,11 @@ pub enum Action {
         #[serde(default)]
         host: Option<String>,
     },
+    #[serde(rename = "session.rename")]
+    SessionRename {
+        #[serde(default)]
+        name: Option<String>,
+    },
     #[serde(rename = "clipboard.copy")]
     ClipboardCopy,
     #[serde(rename = "clipboard.paste")]
@@ -153,6 +158,7 @@ impl Action {
             Self::WindowClose => "client.window.close",
             Self::WindowFullscreen => "client.window.fullscreen",
             Self::SessionsPick { .. } => "client.sessions.pick",
+            Self::SessionRename { .. } => "session.rename",
             Self::ClipboardCopy => "clipboard.copy",
             Self::ClipboardPaste => "clipboard.paste",
         }
@@ -193,6 +199,10 @@ impl Action {
                 if title.len() > 64 || title.chars().any(char::is_control) =>
             {
                 Err(invalid("tab title must be <= 64 non-control characters"))
+            }
+            Self::SessionRename { name: Some(name) } => {
+                let _: Name = name.parse()?;
+                Ok(())
             }
             Self::PaneSendKey { key } => {
                 crate::keybind::encode_key_spec(key)?;

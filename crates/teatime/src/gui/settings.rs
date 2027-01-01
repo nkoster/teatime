@@ -1972,6 +1972,7 @@ fn selectable_actions() -> Vec<(&'static str, Action)> {
         ("client.tab.new", Action::TabNew { host: None }),
         ("client.tab.close", Action::TabClose),
         ("client.tab.rename", Action::TabRename { title: None }),
+        ("session.rename", Action::SessionRename { name: None }),
         ("client.tab.next", Action::TabNext),
         ("client.tab.previous", Action::TabPrevious),
         ("client.tab.last", Action::TabLast),

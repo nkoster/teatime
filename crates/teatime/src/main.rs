@@ -28,7 +28,7 @@ use teatime_protocol::{
     AGENT_IO, ANSI_DISPLAY, ATTACH_CAPABILITIES, EXTENDED_SGR, ErrorCode, HISTORY, HISTORY_STREAM,
     LayoutNode, MAX_HISTORY, MAX_INPUT, MULTI_ATTACH, MULTIPLEX, Message, Name, PaneTarget,
     READ_ONLY, SCROLLBACK, SCROLLBACK_PAGE, SEARCH_CASE_SENSITIVE, SEARCH_REGEX, SESSION_INFO,
-    SessionLayout, SplitAxis, VERSION, invalid,
+    SESSION_RENAME, SessionLayout, SplitAxis, VERSION, invalid,
 };
 use teatime_unix::{default_socket, is_terminal, terminal_size};
 use tokio::{
@@ -502,6 +502,36 @@ async fn run_session_command(
                 )?;
             }
             Ok(0)
+        }
+        Command::Rename { target, new_name } => {
+            let (scoped, old_name) = match target {
+                SessionTarget::Name(name) => (None, name),
+                SessionTarget::Scoped { server, name } => (Some(server), name),
+            };
+            let target = resolve_scoped_target(options, config, scoped.as_deref())?;
+            let mut client = Client::connect_with_timeout(
+                &target,
+                ANSI_DISPLAY | SESSION_RENAME,
+                options.timeout,
+            )
+            .await?;
+            client
+                .send(Message::RenameSession {
+                    old: old_name.clone(),
+                    new: new_name.clone(),
+                })
+                .await?;
+            match client.receive().await? {
+                Message::Ok => acknowledge(
+                    options.json,
+                    json!({
+                        "ok": true,
+                        "old": old_name.to_string(),
+                        "session": new_name.to_string(),
+                    }),
+                ),
+                _ => Err(invalid("unexpected daemon response")),
+            }
         }
         Command::Kill(target_arg) => {
             let (scoped, name) = match target_arg {

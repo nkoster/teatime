@@ -60,6 +60,9 @@ capacity, retention and frame sizes.
 | 46 | C → S | ResumeView: the 24 bytes of AttachedIdentity, no size |
 | 47 | C → S | ListDetails: empty |
 | 48 | S → C | SessionDetails: session count u8 (0–16), then entries (name length u8, name, active PID u32, windows u8, panes u8, attachments u16, monotonic age_secs u64, title length u8 (0–64), sanitized UTF-8 OSC 2 title, cwd length u16 (0–256), sanitized UTF-8 working directory) |
+| 49 | C → S | RenameSession: old name length u8, old name, new name length u8, new name |
+| 50 | C → S | NewAuto: has_source u8 (0 none, 1 followed by PaneTarget) |
+| 51 | S → C | SessionCreated: assigned session name (1–64 ASCII bytes) |
 
 ## Capability negotiation
 
@@ -99,7 +102,9 @@ is mandatory for all attachments**, including the initial attachment.
 - bit 14 (`ALTERNATE_SCREEN`) for clients that rebuild a fresh display on every snapshot (tag 13),
 - bit 15 (`RESUME_PANE`) for attachment identity and verified recovery (tags 5, 27, 43–44),
 - bit 16 (`READ_ONLY`) for live viewing and verified viewer recovery (tags 45–46),
-- bit 17 (`SESSION_INFO`) for bounded session metadata listing (tags 47–48).
+- bit 17 (`SESSION_INFO`) for bounded session metadata listing (tags 47–48),
+- bit 18 (`SESSION_RENAME`) for atomic session renaming on the owner socket (tag 49),
+- bit 19 (`AUTO_SESSION_NAME`) for server-assigned short shell names (tags 50–51).
 
 Welcome advertises supported requested bits. Unknown bits are
 ignored. Error codes are 1 invalid request, 2 incompatible version or
@@ -130,6 +135,25 @@ uses the default directory if the source is missing or the directory is
 unavailable. Working-directory lookup currently uses Linux procfs. On other
 platforms the daemon uses its default directory. Clients can use `New` with
 older daemons.
+
+`NewAuto` (tag 50) uses a single-request connection and requires bit 19
+(`AUTO_SESSION_NAME`). It creates a new session with the lowest unused short
+name (`shell-1`, `shell-2`, …), skipping names reserved by pending
+`--agent-capture` or `--viewer` grants, inherits the optional source pane's
+working directory like `NewFrom` and returns `SessionCreated` (tag 51) with
+the assigned name.
+
+`RenameSession` (tag 49) uses a single-request connection and requires bit 18
+(`SESSION_RENAME`). It validates both names, atomically renames the session
+and its panes under the registry lock and returns `Ok` (including when
+`old == new`), `Missing`, `Exists` or `Invalid`. The session keeps its
+`generation` so active attachments and verified `ResumePane` / `ResumeView`
+recovery continue uninterrupted, and concurrent pane additions publish under
+the updated name. Sessions bound to an active `--agent-capture` or `--viewer`
+grant reject renaming with `Invalid`, and renaming never consumes pending
+grants for the target name. Restricted sockets never negotiate `SESSION_RENAME`
+or `AUTO_SESSION_NAME` and reject both requests with `Invalid`. See
+[ADR 0042](adr/0042-session-naming-and-rename.md).
 
 Status and Shutdown use single-request connections and require bit 2
 (`SERVER_CONTROL`). Status returns the daemon PID, monotonic uptime in seconds,

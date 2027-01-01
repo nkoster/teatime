@@ -1986,3 +1986,142 @@ async fn list_details_reports_windows_panes_attachments_title_and_cwd() {
         }]
     );
 }
+
+#[tokio::test]
+async fn rename_session_preserves_attachments_resume_and_concurrent_splits() {
+    use teatime_protocol::{MULTIPLEX, SESSION_RENAME};
+
+    let daemon = Daemon::start().await;
+    let old: Name = "old-box".parse().unwrap();
+    let renamed: Name = "new-box".parse().unwrap();
+    let other: Name = "other".parse().unwrap();
+    daemon.create(&old).await;
+    daemon.create(&other).await;
+
+    // Requesting RenameSession without negotiating SESSION_RENAME fails.
+    assert_error(
+        daemon
+            .request(Message::RenameSession {
+                old: old.clone(),
+                new: renamed.clone(),
+            })
+            .await,
+        ErrorCode::Invalid,
+    );
+
+    let rename_req = |from: &Name, to: &Name| {
+        let socket = daemon.socket.clone();
+        let from = from.clone();
+        let to = to.clone();
+        async move {
+            let mut peer = Peer::connect_with(&socket, ANSI_DISPLAY | SESSION_RENAME).await;
+            peer.send(Message::RenameSession { old: from, new: to })
+                .await;
+            peer.receive().await
+        }
+    };
+
+    // Attach to `old`, capture its verified identity, and rename while attached.
+    let mut attached = Peer::connect_with(&daemon.socket, ATTACH_CAPABILITIES).await;
+    attached
+        .send(Message::Attach {
+            name: old.clone(),
+            size: Size::DEFAULT,
+        })
+        .await;
+    let Message::AttachedIdentity(identity) = attached.receive().await else {
+        panic!("expected attached identity");
+    };
+    let mut display = Display {
+        terminal: vt100::Parser::new(Size::DEFAULT.rows(), Size::DEFAULT.cols(), 0),
+        seq: None,
+    };
+    display.apply(attached.receive().await);
+    attached
+        .input(b"RENAME_STATE=kept; printf 'before-%s\\n' ok\r")
+        .await;
+    display.until(&mut attached, "before-ok").await;
+
+    assert_eq!(rename_req(&old, &renamed).await, Message::Ok);
+    // Idempotent self-rename succeeds; duplicate target and missing source fail cleanly.
+    assert_eq!(rename_req(&renamed, &renamed).await, Message::Ok);
+    assert_error(rename_req(&renamed, &other).await, ErrorCode::Exists);
+    assert_error(rename_req(&old, &other).await, ErrorCode::Missing);
+
+    // Existing attachment stays alive and verified ResumePane continues working by generation.
+    attached
+        .input(b"printf 'after-%s\\n' \"$RENAME_STATE\"\r")
+        .await;
+    display.until(&mut attached, "after-kept").await;
+    attached.detach().await;
+
+    let mut resumed = Peer::connect_with(&daemon.socket, ATTACH_CAPABILITIES).await;
+    resumed
+        .send(Message::ResumePane {
+            identity,
+            size: Size::DEFAULT,
+        })
+        .await;
+    assert_eq!(resumed.receive().await, Message::AttachedIdentity(identity));
+    assert!(matches!(
+        resumed.receive().await,
+        Message::Snapshot { seq: 0, .. }
+    ));
+    resumed.detach().await;
+
+    // Layout query works under the new name and split panes publish cleanly under it.
+    let mut ctl = Peer::connect_with(&daemon.socket, ANSI_DISPLAY | MULTIPLEX).await;
+    ctl.send(Message::LayoutQuery(renamed.clone())).await;
+    let Message::Layout(layout) = ctl.receive().await else {
+        panic!("expected layout for renamed session");
+    };
+    assert_eq!(layout.session, renamed);
+    let pane_id = layout.windows[0].active_pane;
+
+    let mut split = Peer::connect_with(&daemon.socket, ANSI_DISPLAY | MULTIPLEX).await;
+    split
+        .send(Message::SplitPane {
+            session: renamed.clone(),
+            pane_id,
+            axis: SplitAxis::Horizontal,
+        })
+        .await;
+    assert!(matches!(split.receive().await, Message::PaneCreated { .. }));
+}
+
+#[tokio::test]
+async fn new_auto_assigns_lowest_unused_short_shell_names_and_inherits_cwd() {
+    use teatime_protocol::AUTO_SESSION_NAME;
+
+    let daemon = Daemon::start().await;
+
+    // Without AUTO_SESSION_NAME negotiation, NewAuto is rejected.
+    assert_error(
+        daemon.request(Message::NewAuto { source: None }).await,
+        ErrorCode::Invalid,
+    );
+
+    let create_auto = |source: Option<PaneTarget>| {
+        let socket = daemon.socket.clone();
+        async move {
+            let mut peer = Peer::connect_with(&socket, ANSI_DISPLAY | AUTO_SESSION_NAME).await;
+            peer.send(Message::NewAuto { source }).await;
+            match peer.receive().await {
+                Message::SessionCreated(name) => name,
+                other => panic!("expected SessionCreated, got {other:?}"),
+            }
+        }
+    };
+
+    let s1 = create_auto(None).await;
+    let s2 = create_auto(None).await;
+    let s3 = create_auto(None).await;
+    assert_eq!(s1.to_string(), "shell-1");
+    assert_eq!(s2.to_string(), "shell-2");
+    assert_eq!(s3.to_string(), "shell-3");
+
+    // Killing shell-2 frees that slot so the next NewAuto reuses shell-2.
+    assert_eq!(daemon.request(Message::Kill(s2.clone())).await, Message::Ok);
+    let reused = create_auto(Some(PaneTarget::Session(s1.clone()))).await;
+    assert_eq!(reused.to_string(), "shell-2");
+}

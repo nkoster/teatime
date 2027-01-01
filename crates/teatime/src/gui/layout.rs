@@ -1,9 +1,4 @@
-use std::{
-    collections::BTreeSet,
-    io,
-    path::Path,
-    time::{SystemTime, UNIX_EPOCH},
-};
+use std::{collections::BTreeSet, io, path::Path};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -154,6 +149,19 @@ impl Pane {
             Self::Split { first, second, .. } => {
                 first.collect(output);
                 second.collect(output);
+            }
+        }
+    }
+
+    pub fn rename_session(&mut self, old: &Session, new: &Session) -> bool {
+        match self {
+            Self::Terminal(session) if session == old => {
+                *session = new.clone();
+                true
+            }
+            Self::Terminal(_) => false,
+            Self::Split { first, second, .. } => {
+                first.rename_session(old, new) | second.rename_session(old, new)
             }
         }
     }
@@ -550,6 +558,14 @@ impl Tab {
         }
     }
 
+    pub fn rename_session(&mut self, old: &Session, new: &Session) -> bool {
+        let changed = self.root.rename_session(old, new);
+        if self.zoomed.as_ref() == Some(old) {
+            self.zoomed = Some(new.clone());
+        }
+        changed
+    }
+
     fn validate(&self, seen: &mut BTreeSet<Session>) -> io::Result<()> {
         if let Some(title) = &self.title
             && (title.len() > 64 || title.chars().any(char::is_control))
@@ -747,6 +763,14 @@ impl Window {
         self.add(session.clone());
         true
     }
+
+    pub fn rename_session(&mut self, old: &Session, new: &Session) -> bool {
+        let mut changed = false;
+        for tab in &mut self.tabs {
+            changed |= tab.rename_session(old, new);
+        }
+        changed
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -797,6 +821,33 @@ impl Desktop {
             tab.root.collect(&mut output);
         }
         output
+    }
+
+    pub fn next_shell_session(&self, host: Option<String>) -> Session {
+        let existing: BTreeSet<&str> = self
+            .sessions()
+            .into_iter()
+            .filter(|session| session.host == host)
+            .map(|session| session.name.as_str())
+            .collect();
+        for n in 1..=(MAX_SESSIONS * 2 + 1) {
+            let name = format!("shell-{n}");
+            if !existing.contains(name.as_str()) {
+                return Session { name, host };
+            }
+        }
+        Session {
+            name: "shell-1".into(),
+            host,
+        }
+    }
+
+    pub fn rename_session(&mut self, old: &Session, new: &Session) -> bool {
+        let mut changed = false;
+        for window in &mut self.windows {
+            changed |= window.rename_session(old, new);
+        }
+        changed
     }
 
     fn validate(&self) -> io::Result<()> {
@@ -859,16 +910,10 @@ fn migrate_desktop_v1(object: &mut serde_json::Map<String, Value>) -> io::Result
     Ok(())
 }
 
+#[cfg(test)]
 pub fn new_session(host: Option<String>, serial: u64) -> Session {
-    let elapsed = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default();
     Session {
-        name: format!(
-            "shell-{:x}-{:x}-{serial:x}",
-            elapsed.as_millis(),
-            std::process::id()
-        ),
+        name: format!("shell-{}", serial.max(1)),
         host,
     }
 }
@@ -1284,5 +1329,53 @@ mod tests {
         assert!(win.tabs.is_empty());
         assert_eq!(win.active, 0);
         assert!(!win.remove_session(&a));
+    }
+
+    #[test]
+    fn next_shell_session_and_rename_preserve_splits_zoom_and_legacy_layouts() {
+        let mut desktop = Desktop::default();
+        let first = desktop.next_shell_session(None);
+        assert_eq!(first.name, "shell-1");
+        desktop.windows[0].add(first.clone());
+
+        let second = desktop.next_shell_session(None);
+        assert_eq!(second.name, "shell-2");
+        assert!(
+            desktop.windows[0].tabs[0]
+                .root
+                .split(&first, second.clone(), Axis::Horizontal)
+        );
+        assert!(desktop.windows[0].tabs[0].toggle_zoom(&second));
+
+        // Remote hosts allocate independently from local shell numbers.
+        let remote = desktop.next_shell_session(Some("box".into()));
+        assert_eq!(remote.name, "shell-1");
+        desktop.windows[0].add(remote.clone());
+
+        // Renaming a zoomed pane updates both the split tree and zoomed pointer.
+        let renamed = Session {
+            name: "backend".into(),
+            host: None,
+        };
+        assert!(desktop.rename_session(&second, &renamed));
+        assert_eq!(desktop.windows[0].tabs[0].zoomed.as_ref(), Some(&renamed));
+        assert!(desktop.windows[0].tabs[0].root.contains(&renamed));
+        assert!(!desktop.windows[0].tabs[0].root.contains(&second));
+        // Freed `shell-2` is immediately reusable for local sessions.
+        assert_eq!(desktop.next_shell_session(None).name, "shell-2");
+
+        // Legacy hex session names remain valid on save/reload.
+        let legacy = Session {
+            name: "shell-1a2d2f0d4a3-1d323-1".into(),
+            host: None,
+        };
+        desktop.windows[0].add(legacy.clone());
+        let dir = Temp::new();
+        let file = dir.0.join("desktop.json");
+        desktop.save(&file).unwrap();
+        let loaded = Desktop::load(&file).unwrap().unwrap();
+        assert_eq!(loaded.windows[0].tabs, desktop.windows[0].tabs);
+        assert_eq!(loaded.windows[0].active, desktop.windows[0].active);
+        assert_eq!(loaded.windows[0].tabs[2].display_title(2), "Shell 3");
     }
 }

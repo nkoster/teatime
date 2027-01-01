@@ -4,10 +4,11 @@ use std::{io, path::PathBuf, sync::Arc};
 
 use eframe::egui;
 use teatime_protocol::{
-    ALTERNATE_SCREEN, ANSI_DISPLAY, ATTACH_CAPABILITIES, EXTENDED_SGR, ErrorCode, HISTORY_STREAM,
-    KEYBOARD_MODES, MAX_INPUT, MAX_SCROLLBACK_SLICE, MULTI_ATTACH, Message, Name, PaneTarget,
-    SCROLLBACK, SCROLLBACK_PAGE, SCROLLBACK_WRAPS, SEARCH_CASE_SENSITIVE, SEARCH_REGEX,
-    ScrollbackPage, Size, TERMINAL_META, WORKING_DIRECTORY, invalid,
+    ALTERNATE_SCREEN, ANSI_DISPLAY, ATTACH_CAPABILITIES, AUTO_SESSION_NAME, EXTENDED_SGR,
+    ErrorCode, HISTORY_STREAM, KEYBOARD_MODES, MAX_INPUT, MAX_SCROLLBACK_SLICE, MAX_SESSIONS,
+    MULTI_ATTACH, Message, Name, PaneTarget, SCROLLBACK, SCROLLBACK_PAGE, SCROLLBACK_WRAPS,
+    SEARCH_CASE_SENSITIVE, SEARCH_REGEX, ScrollbackPage, Size, TERMINAL_META, WORKING_DIRECTORY,
+    invalid,
 };
 use tokio::{
     runtime::Handle,
@@ -36,7 +37,13 @@ pub struct Connection {
 
 pub enum Launch {
     Attach,
-    New { source: Option<PaneTarget> },
+    #[cfg(test)]
+    New {
+        source: Option<PaneTarget>,
+    },
+    NewAuto {
+        source: Option<PaneTarget>,
+    },
 }
 
 impl Connection {
@@ -192,6 +199,7 @@ impl Terminal {
             title: String::new(),
             hyperlinks: Vec::new(),
         });
+        let (name_tx, resolved_name) = watch::channel(None);
         let (size, sizes) = watch::channel(Size::DEFAULT);
         let (input, inbox) = mpsc::channel(INPUT_QUEUE);
         let (scroll_req, scroll_rx) = watch::channel(None);
@@ -206,7 +214,16 @@ impl Terminal {
                 ctx: &ctx_attach,
                 viewport,
             };
-            let result = drive(conn_attach, &session_attach, launch, sizes, inbox, &updates).await;
+            let result = drive(
+                conn_attach,
+                &session_attach,
+                launch,
+                sizes,
+                inbox,
+                &updates,
+                &name_tx,
+            )
+            .await;
             let mut missing_on_attach = false;
             display_tx.send_modify(|display| {
                 display.status = match result {
@@ -236,6 +253,7 @@ impl Terminal {
             #[cfg(target_os = "linux")]
             glyph_cache: None,
             display,
+            resolved_name,
             size,
             input,
             generation: 0,
@@ -323,36 +341,113 @@ async fn drive(
     sizes: watch::Receiver<Size>,
     input: mpsc::Receiver<(u64, Vec<u8>)>,
     updates: &Updates<'_>,
+    name_tx: &watch::Sender<Option<String>>,
 ) -> io::Result<i32> {
-    let name = session.name.parse::<Name>()?;
+    let mut name = session.name.parse::<Name>()?;
     connection.prepare().await?;
-    if let Launch::New { source } = launch {
-        let mut client = Client::connect_negotiated(
-            &connection.target,
-            ATTACH_CAPABILITIES,
-            WORKING_DIRECTORY,
-            IO_TIMEOUT,
-        )
-        .await?;
-        let request = match source {
-            Some(source) if client.supports(WORKING_DIRECTORY) => Message::NewFrom {
-                name: name.clone(),
-                source,
-            },
-            _ => Message::New(name.clone()),
-        };
-        client.send(request).await?;
-        match client.reply().await? {
-            Some(
-                Message::Ok
-                | Message::Error {
-                    code: ErrorCode::Exists,
-                    ..
+    match launch {
+        Launch::Attach => {}
+        #[cfg(test)]
+        Launch::New { source } => {
+            let mut client = Client::connect_negotiated(
+                &connection.target,
+                ATTACH_CAPABILITIES,
+                WORKING_DIRECTORY,
+                IO_TIMEOUT,
+            )
+            .await?;
+            let request = match source {
+                Some(source) if client.supports(WORKING_DIRECTORY) => Message::NewFrom {
+                    name: name.clone(),
+                    source,
                 },
-            ) => {}
-            response => {
-                require_response(response)?;
-                return Err(invalid("unexpected new-session response"));
+                _ => Message::New(name.clone()),
+            };
+            client.send(request).await?;
+            match client.reply().await? {
+                Some(
+                    Message::Ok
+                    | Message::Error {
+                        code: ErrorCode::Exists,
+                        ..
+                    },
+                ) => {}
+                response => {
+                    require_response(response)?;
+                    return Err(invalid("unexpected new-session response"));
+                }
+            }
+        }
+        Launch::NewAuto { source } => {
+            let mut client = Client::connect_negotiated(
+                &connection.target,
+                ATTACH_CAPABILITIES,
+                WORKING_DIRECTORY | AUTO_SESSION_NAME,
+                IO_TIMEOUT,
+            )
+            .await?;
+            if client.supports(AUTO_SESSION_NAME) {
+                client.send(Message::NewAuto { source }).await?;
+                match client.reply().await? {
+                    Some(Message::SessionCreated(created)) => {
+                        name = created;
+                        name_tx.send_replace(Some(name.to_string()));
+                        updates.ctx.request_repaint_of(egui::ViewportId::ROOT);
+                    }
+                    response => {
+                        require_response(response)?;
+                        return Err(invalid("unexpected auto-session response"));
+                    }
+                }
+            } else {
+                let start_num = name
+                    .to_string()
+                    .strip_prefix("shell-")
+                    .and_then(|s| s.parse::<usize>().ok())
+                    .unwrap_or(1);
+                let mut candidate = name.clone();
+                let mut created = None;
+                for step in 0..=MAX_SESSIONS {
+                    if step > 0 {
+                        let n = ((start_num - 1 + step) % (MAX_SESSIONS + 1)) + 1;
+                        candidate = format!("shell-{n}").parse()?;
+                        client = Client::connect_negotiated(
+                            &connection.target,
+                            ATTACH_CAPABILITIES,
+                            WORKING_DIRECTORY,
+                            IO_TIMEOUT,
+                        )
+                        .await?;
+                    }
+                    let request = match &source {
+                        Some(source) if client.supports(WORKING_DIRECTORY) => Message::NewFrom {
+                            name: candidate.clone(),
+                            source: source.clone(),
+                        },
+                        _ => Message::New(candidate.clone()),
+                    };
+                    client.send(request).await?;
+                    match client.reply().await? {
+                        Some(Message::Ok) => {
+                            created = Some(candidate);
+                            break;
+                        }
+                        Some(Message::Error {
+                            code: ErrorCode::Exists,
+                            ..
+                        }) => continue,
+                        response => {
+                            require_response(response)?;
+                            return Err(invalid("unexpected new-session response"));
+                        }
+                    }
+                }
+                let Some(actual) = created else {
+                    return Err(io::Error::other("could not allocate an unused shell name"));
+                };
+                name = actual;
+                name_tx.send_replace(Some(name.to_string()));
+                updates.ctx.request_repaint_of(egui::ViewportId::ROOT);
             }
         }
     }

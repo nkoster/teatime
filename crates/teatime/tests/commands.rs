@@ -566,7 +566,14 @@ fn cli_remote_ssh_transport_relays_commands_and_surfaces_stderr() {
     let rows: serde_json::Value = serde_json::from_slice(&list.stdout).unwrap();
     assert_eq!(rows[0]["name"], "remote-one");
 
-    let captured = call_with_ssh(&["-S", "lab", "capture", "remote-one", "-n", "4", "--json"]);
+    let renamed = call_with_ssh(&["rename", "lab/remote-one", "remote-two", "--json"]);
+    assert!(renamed.status.success(), "{renamed:?}");
+    let rename_json: serde_json::Value = serde_json::from_slice(&renamed.stdout).unwrap();
+    assert_eq!(rename_json["ok"], true);
+    assert_eq!(rename_json["old"], "remote-one");
+    assert_eq!(rename_json["session"], "remote-two");
+
+    let captured = call_with_ssh(&["-S", "lab", "capture", "remote-two", "-n", "4", "--json"]);
     assert!(captured.status.success(), "{captured:?}");
     let rows: serde_json::Value = serde_json::from_slice(&captured.stdout).unwrap();
     assert_eq!(rows["rows"].as_array().unwrap().len(), 4);
@@ -578,7 +585,7 @@ fn cli_remote_ssh_transport_relays_commands_and_surfaces_stderr() {
     assert_eq!(status_json["server"], "ssh://tester@lab.local");
 
     // Scoped `HOST/NAME` kill works cleanly over SSH.
-    let kill = call_with_ssh(&["kill", "lab/remote-one"]);
+    let kill = call_with_ssh(&["kill", "lab/remote-two"]);
     assert!(kill.status.success(), "{kill:?}");
 
     // Failed SSH handshake surfaces bounded stderr diagnostics.
@@ -2224,4 +2231,30 @@ async fn list_falls_back_to_legacy_sessions_on_older_daemons() {
         String::from_utf8_lossy(&tsv_out.stdout),
         "legacy-box\t7777\n"
     );
+}
+
+#[test]
+fn cli_rename_updates_session_name_and_rejects_conflicts() {
+    let fixture = Fixture::new();
+    assert!(fixture.call(&["server", "start"]).status.success());
+    assert!(fixture.call(&["new", "alpha"]).status.success());
+    assert!(fixture.call(&["new", "beta"]).status.success());
+
+    let conflict = fixture.call(&["rename", "alpha", "beta"]);
+    assert!(!conflict.status.success());
+
+    let renamed = fixture.call(&["rename", "alpha", "gamma", "--json"]);
+    assert!(renamed.status.success(), "{renamed:?}");
+    let payload: serde_json::Value = serde_json::from_slice(&renamed.stdout).unwrap();
+    assert_eq!(payload["ok"], true);
+    assert_eq!(payload["old"], "alpha");
+    assert_eq!(payload["session"], "gamma");
+
+    let listed = fixture.call(&["list"]);
+    let text = String::from_utf8_lossy(&listed.stdout);
+    assert!(!text.contains("alpha\t"), "{text}");
+    assert!(text.contains("beta\t"), "{text}");
+    assert!(text.contains("gamma\t"), "{text}");
+
+    assert!(fixture.call(&["server", "stop"]).status.success());
 }

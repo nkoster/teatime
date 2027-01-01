@@ -14,13 +14,13 @@ use std::{
 };
 
 use teatime_protocol::{
-    AGENT_IO, ALTERNATE_SCREEN, ALTERNATE_SCREEN_PREFIX, ANSI_DISPLAY, DEFAULT_SCROLLBACK_LINES,
-    EXTENDED_SGR, ErrorCode, FrameReader, HISTORY, HISTORY_STREAM, Incoming, KEYBOARD_MODES,
-    MAX_PANES, MAX_SCROLLBACK_LINES, MAX_SESSIONS, MULTI_ATTACH, MULTIPLEX, Message, Name,
-    PaneIdentity, PaneInput, PaneTarget, READ_ONLY, RESUME_PANE, SCROLLBACK, SCROLLBACK_PAGE,
-    SCROLLBACK_WRAPS, SERVER_CONTROL, SESSION_INFO, ScrollbackPosition, ServerStatus,
-    SessionDetail, SessionInfo, SessionLayout, Size, SplitAxis, TERMINAL_META, VERSION,
-    WORKING_DIRECTORY, invalid, write_frame,
+    AGENT_IO, ALTERNATE_SCREEN, ALTERNATE_SCREEN_PREFIX, ANSI_DISPLAY, AUTO_SESSION_NAME,
+    DEFAULT_SCROLLBACK_LINES, EXTENDED_SGR, ErrorCode, FrameReader, HISTORY, HISTORY_STREAM,
+    Incoming, KEYBOARD_MODES, MAX_PANES, MAX_SCROLLBACK_LINES, MAX_SESSIONS, MULTI_ATTACH,
+    MULTIPLEX, Message, Name, PaneIdentity, PaneInput, PaneTarget, READ_ONLY, RESUME_PANE,
+    SCROLLBACK, SCROLLBACK_PAGE, SCROLLBACK_WRAPS, SERVER_CONTROL, SESSION_INFO, SESSION_RENAME,
+    ScrollbackPosition, ServerStatus, SessionDetail, SessionInfo, SessionLayout, Size, SplitAxis,
+    TERMINAL_META, VERSION, WORKING_DIRECTORY, invalid, write_frame,
 };
 use tokio::{
     io::AsyncWrite,
@@ -134,16 +134,31 @@ impl Sessions {
             .ok_or_else(Fault::gone)
     }
 
-    fn open_generation(
+    fn open_generation_by_id(
         &mut self,
-        name: &Name,
         generation: u32,
-    ) -> Result<&mut SessionEntry, Fault> {
-        let session = self.open_session(name)?;
-        if session.generation != generation {
-            return Err(Fault::gone());
+    ) -> Result<(Name, &mut SessionEntry), Fault> {
+        self.sessions
+            .iter_mut()
+            .find(|(_, session)| session.generation == generation && !session.closing)
+            .map(|(name, session)| (name.clone(), session))
+            .ok_or_else(Fault::gone)
+    }
+
+    fn alloc_auto_name(&self) -> Result<Name, Fault> {
+        // Active sessions plus pending capture/viewer grants are each bounded by MAX_SESSIONS.
+        for n in 1..=(MAX_SESSIONS * 3 + 1) {
+            let candidate: Name = format!("shell-{n}")
+                .parse()
+                .map_err(|_| Fault::new(ErrorCode::System, "could not format session name"))?;
+            if !self.sessions.contains_key(&candidate)
+                && !self.pending_captures.contains(&candidate)
+                && !self.pending_views.contains(&candidate)
+            {
+                return Ok(candidate);
+            }
         }
-        Ok(session)
+        Err(Fault::new(ErrorCode::Capacity, "session limit reached"))
     }
 
     fn active_pane(&self, name: &Name) -> Result<PaneEntry, Fault> {
@@ -477,7 +492,7 @@ pub async fn serve_with_grants(
 async fn spawn_pty<'a>(
     registry: &'a Registry,
     shutdown: &mut watch::Receiver<bool>,
-    session_name: &Name,
+    session_name: &str,
     precheck: impl FnOnce(&mut Sessions) -> Result<Option<PaneEntry>, Fault>,
 ) -> Result<(tokio::sync::MutexGuard<'a, ()>, Pty), Fault> {
     let spawn_guard = tokio::select! {
@@ -586,7 +601,7 @@ async fn create(
     registry: Shared,
     mut shutdown: watch::Receiver<bool>,
 ) -> Result<(), Fault> {
-    let (_spawn_guard, pty) = spawn_pty(&registry, &mut shutdown, &name, |state| {
+    let (_spawn_guard, pty) = spawn_pty(&registry, &mut shutdown, &name.to_string(), |state| {
         if state.sessions.contains_key(&name) {
             return Err(Fault::new(ErrorCode::Exists, "session already exists"));
         }
@@ -620,6 +635,70 @@ async fn create(
     Ok(())
 }
 
+async fn create_auto(
+    source: Option<PaneTarget>,
+    registry: Shared,
+    mut shutdown: watch::Receiver<bool>,
+) -> Result<Name, Fault> {
+    let (_spawn_guard, pty) = spawn_pty(&registry, &mut shutdown, "auto", |state| {
+        if state.sessions.len() >= MAX_SESSIONS {
+            return Err(Fault::new(ErrorCode::Capacity, "session limit reached"));
+        }
+        let _ = state.alloc_auto_name()?;
+        Ok(source.as_ref().and_then(|target| state.target(target).ok()))
+    })
+    .await?;
+
+    let (name, window_id, pane_id, pid) = {
+        let mut state = registry.lock();
+        let name = state.alloc_auto_name()?;
+        let window_id = state.alloc_window_id()?;
+        let pane_id = state.alloc_pane_id()?;
+        let pid = publish_pane(
+            &mut state,
+            &name,
+            pane_id,
+            pty,
+            shutdown,
+            registry.scrollback_lines,
+        );
+        let session = SessionEntry::new(window_id, pane_id);
+        state.sessions.insert(name.clone(), session);
+        (name, window_id, pane_id, pid)
+    };
+    registry.spawned.notify_one();
+    tracing::info!(session = %name, window = window_id, pane = pane_id, pid, "session created");
+    Ok(name)
+}
+
+fn rename_session(registry: &Registry, old: Name, new: Name) -> Result<(), Fault> {
+    {
+        let mut state = registry.lock();
+        let session = state.open_session(&old)?;
+        if session.agent_capture || session.viewer {
+            return Err(Fault::new(
+                ErrorCode::Invalid,
+                "cannot rename a session with an active access grant",
+            ));
+        }
+        if old == new {
+            return Ok(());
+        }
+        if state.sessions.contains_key(&new) {
+            return Err(Fault::new(ErrorCode::Exists, "session already exists"));
+        }
+        let entry = state.sessions.remove(&old).ok_or_else(Fault::gone)?;
+        for pane_id in entry.layout.all_pane_ids() {
+            if let Some(pane) = state.panes.get_mut(&pane_id) {
+                pane.session = new.clone();
+            }
+        }
+        state.sessions.insert(new.clone(), entry);
+    }
+    tracing::info!(old = %old, new = %new, "session renamed");
+    Ok(())
+}
+
 enum Addition {
     Split { target: u32, axis: SplitAxis },
     Window { title: String },
@@ -628,27 +707,26 @@ enum Addition {
 impl Sessions {
     fn apply_addition(
         &mut self,
-        name: &Name,
         generation: u32,
         addition: Addition,
-    ) -> Result<(u32, u32), Fault> {
+    ) -> Result<(Name, u32, u32), Fault> {
         let pane_id = self.alloc_pane_id()?;
-        let (session, window_id) = match addition {
+        let (name, session, window_id) = match addition {
             Addition::Split { target, axis } => {
-                let session = self.open_generation(name, generation)?;
+                let (name, session) = self.open_generation_by_id(generation)?;
                 let window_id = session.layout.apply_split(target, pane_id, axis)?;
-                (session, window_id)
+                (name, session, window_id)
             }
             Addition::Window { title } => {
                 let window_id = self.alloc_window_id()?;
-                let session = self.open_generation(name, generation)?;
+                let (name, session) = self.open_generation_by_id(generation)?;
                 session.layout.add_window(window_id, title, pane_id)?;
-                (session, window_id)
+                (name, session, window_id)
             }
         };
         // Kill will now wait on the published pane's own completion.
         session.pending = None;
-        Ok((window_id, pane_id))
+        Ok((name, window_id, pane_id))
     }
 }
 
@@ -665,8 +743,8 @@ async fn add_pane(
     // Bind even a name-only NewWindow before queueing for the spawn lock.
     let generation = registry.lock().open_session(&name)?.generation;
     let (finished, pending) = watch::channel(None);
-    let spawned = spawn_pty(&registry, &mut shutdown, &name, |state| {
-        let session = state.open_generation(&name, generation)?;
+    let spawned = spawn_pty(&registry, &mut shutdown, &name.to_string(), |state| {
+        let (_, session) = state.open_generation_by_id(generation)?;
         let source = match &addition {
             Addition::Split { target, .. } => {
                 session.layout.can_split(*target)?;
@@ -694,11 +772,11 @@ async fn add_pane(
         let mut state = registry.lock();
         // Mutate the layout and install the pane task in one critical section.
         // On any failure we still own the PTY and must wait for its leader.
-        match state.apply_addition(&name, generation, addition) {
-            Ok((window_id, pane_id)) => {
+        match state.apply_addition(generation, addition) {
+            Ok((current_name, window_id, pane_id)) => {
                 let pid = publish_pane(
                     &mut state,
-                    &name,
+                    &current_name,
                     pane_id,
                     pty,
                     shutdown,
@@ -706,7 +784,7 @@ async fn add_pane(
                 );
                 drop(state);
                 registry.spawned.notify_one();
-                tracing::info!(session = %name, window = window_id, pane = pane_id, pid, "{event}");
+                tracing::info!(session = %current_name, window = window_id, pane = pane_id, pid, "{event}");
                 return Ok(Message::PaneCreated {
                     window_id,
                     pane_id,
@@ -890,7 +968,9 @@ async fn connection(
         | ALTERNATE_SCREEN
         | RESUME_PANE
         | READ_ONLY
-        | SESSION_INFO;
+        | SESSION_INFO
+        | SESSION_RENAME
+        | AUTO_SESSION_NAME;
     let supported = match access {
         Access::Owner => supported,
         Access::Capture(_) => ANSI_DISPLAY | AGENT_IO,
@@ -994,6 +1074,14 @@ async fn connection(
             create(name, Some(source), registry, shutdown)
                 .await
                 .map(|()| Message::Ok)
+        }
+        Message::NewAuto { source } if capabilities & AUTO_SESSION_NAME != 0 => {
+            create_auto(source, registry, shutdown)
+                .await
+                .map(Message::SessionCreated)
+        }
+        Message::RenameSession { old, new } if capabilities & SESSION_RENAME != 0 => {
+            rename_session(&registry, old, new).map(|()| Message::Ok)
         }
         Message::List => {
             let state = registry.lock();
@@ -1796,5 +1884,64 @@ mod tests {
             ErrorCode::Missing
         );
         assert_eq!(registry.reap().await, None);
+    }
+
+    #[tokio::test]
+    async fn rename_and_auto_name_preserve_grant_invariants() {
+        let (stop, _) = watch::channel(false);
+        let registry = Registry::new(stop, DEFAULT_SCROLLBACK_LINES as usize).unwrap();
+        let granted: Name = "shared".parse().unwrap();
+        let pending_name: Name = "shell-1".parse().unwrap();
+        let plain: Name = "work".parse().unwrap();
+        {
+            let mut state = registry.lock();
+            state.pending_captures.insert(pending_name.clone());
+            // Auto-naming skips pending grant names.
+            assert_eq!(state.alloc_auto_name().unwrap().to_string(), "shell-2");
+
+            for (idx, (name, active_grant)) in [(granted.clone(), true), (plain.clone(), false)]
+                .into_iter()
+                .enumerate()
+            {
+                let id = (idx as u32) + 1;
+                let task = state.tasks.spawn(pending()).id();
+                state.panes.insert(
+                    id,
+                    PaneEntry {
+                        session: name.clone(),
+                        pane_id: id,
+                        pid: id,
+                        task,
+                        commands: mpsc::channel(1).0,
+                        stop: watch::channel(()).0,
+                        finished: watch::channel(None).0,
+                        attachments: Arc::new(AtomicU16::new(0)),
+                        title: watch::channel(String::new()).1,
+                    },
+                );
+                let mut entry = SessionEntry::new(id, id);
+                entry.agent_capture = active_grant;
+                state.sessions.insert(name, entry);
+            }
+        }
+
+        // Active grant sessions cannot be renamed.
+        assert_eq!(
+            rename_session(&registry, granted.clone(), "other".parse().unwrap())
+                .unwrap_err()
+                .code,
+            ErrorCode::Invalid
+        );
+
+        // Renaming an ungranted session into a pending-grant name never consumes the pending grant.
+        rename_session(&registry, plain, pending_name.clone()).unwrap();
+        {
+            let state = registry.lock();
+            assert!(state.pending_captures.contains(&pending_name));
+            let renamed = state.sessions.get(&pending_name).unwrap();
+            assert!(!renamed.agent_capture);
+            assert!(!renamed.viewer);
+            assert_eq!(state.panes.get(&2).unwrap().session, pending_name);
+        }
     }
 }

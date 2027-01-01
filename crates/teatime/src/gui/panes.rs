@@ -253,6 +253,16 @@ impl PaneView<'_> {
                                 self.context_action = Some(Action::PaneReconnect);
                                 ui.close();
                             }
+                            let rename_cmd = Action::SessionRename { name: None };
+                            if menu_item(
+                                ui,
+                                chrome,
+                                "Rename session…",
+                                hint_for(hints, &rename_cmd),
+                            ) {
+                                self.context_action = Some(rename_cmd);
+                                ui.close();
+                            }
                             let detach_cmd = Action::PaneClose { kill: false };
                             if menu_item(ui, chrome, "Detach pane", hint_for(hints, &detach_cmd)) {
                                 self.context_action = Some(detach_cmd);
