@@ -230,16 +230,26 @@ migration and remote setup, or pass `--agent` for `claude`, `copilot`, `gemini`,
 
 ### Installation and configuration
 
-On Linux, `make release` builds the workspace in release mode and installs both
-binaries under `~/.local/bin`. `make static-release` builds statically linked
-headless binaries for `$(uname -m)-unknown-linux-musl` (overridable via
-`STATIC_TARGET`) under `target/<target>/release/`.
-`make install-desktop` installs the launcher and icon under the XDG data
-directory. A headless build is available with
+On Linux, `make release` builds the workspace in release mode, installs
+`teatime` and `teatimed` under `~/.local/bin`, and builds and installs the
+native static musl remote payload under
+`~/.local/libexec/teatime/teatime-linux-$(uname -m)` (plus the other
+architecture when already built or supplied via `TEATIME_MUSL_*`). Static musl
+builds require `musl-tools` and `rustup target add "$(uname -m)-unknown-linux-musl"`.
+`make static-release` builds statically linked headless binaries for
+`$(uname -m)-unknown-linux-musl` (overridable via `STATIC_TARGET`) under
+`target/<target>/release/`. `make install-desktop` installs the launcher and
+icon under the XDG data directory. Linux release packages bundle both `x86_64`
+and `aarch64` static payloads under `libexec/teatime/` so
+`teatime remote install HOST --yes` selects the destination's binary
+automatically over SSH; headless servers can also be installed directly with
+`install.sh --headless` or the standalone `-musl.tar.gz` archives. A glibc
+headless build is available with
 `cargo build --release -p teatime --no-default-features`. The independent
 `teatimed --foreground` entry point is also available.
 Run `make package` for host-specific distribution artifacts. See the
-[packaging guide](docs/packaging.md) for build and runtime requirements.
+[packaging guide](docs/packaging.md) and [remote guide](docs/remote.md) for
+build, deployment and runtime requirements.
 
 `teatime config paths` shows the XDG storage locations. Preferences live in
 `config.json` and each server socket has a `desktop-*.json` layout under the

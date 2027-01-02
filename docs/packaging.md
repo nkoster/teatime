@@ -16,21 +16,37 @@ for the commit and architecture you plan to use.
 
 ## Build packages
 
-Run `make package` on the build host. It builds both release
-executables with the locked dependency graph and writes host-specific
-artifacts to `target/packages`. For an existing release build, use
-`sh packaging/package.sh PATH_TO_RELEASE_DIR OUTPUT_DIR`. The package
-script expects a GUI-enabled build of `teatime` alongside `teatimed`.
+Run `make package` on the build host. It builds the desktop release
+executables with the locked dependency graph, builds the native static
+headless musl target on Linux (`$(uname -m)-unknown-linux-musl`, requiring
+`musl-tools` and `rustup target add "$(uname -m)-unknown-linux-musl"`), and
+writes host-specific artifacts to `target/packages`. For an existing release
+build, use `sh packaging/package.sh PATH_TO_RELEASE_DIR OUTPUT_DIR`. The
+package script expects a GUI-enabled build of `teatime` alongside `teatimed`.
 
 | Build host | Artifacts |
 | --- | --- |
-| Linux x86_64 or aarch64 | Tarball with a separate SHA-256 file and a Debian package. Both packages contain both binaries, desktop entry and icon |
+| Linux x86_64 or aarch64 | Desktop tarball + `.sha256`, Debian package (both containing native `bin/teatime` and `bin/teatimed`, desktop entry, icons and bundled static remote payloads under `libexec/teatime/`), and standalone static headless tarball `teatime-VERSION-linux-ARCH-musl.tar.gz` + `.sha256` |
 | macOS Intel or Apple Silicon | ZIP containing an ad-hoc-signed `Teatime.app` with both executables |
 | FreeBSD amd64 or aarch64 | Binary tarball with desktop files, source distfile, and ports collection metadata |
 
-The Linux CI packages are built on Ubuntu 22.04 and target glibc 2.35 or
+Linux CI packages are assembled in two stages: parallel native builders on
+Ubuntu 22.04 (`x86_64` and `aarch64`) build and verify their desktop and
+static musl binaries, then downstream packaging runners collect both musl
+binaries and bundle both `libexec/teatime/teatime-linux-x86_64` and
+`libexec/teatime/teatime-linux-aarch64` into every desktop tarball and `.deb`
+(`TEATIME_REQUIRE_ALL_MUSL=1`). Local `make package` and `make release` runs
+include the native musl binary and include the other architecture when already
+built under `target/<arch>-unknown-linux-musl/release/teatime` or supplied via
+`TEATIME_MUSL_X86_64` / `TEATIME_MUSL_AARCH64` (or `*_DIR`), without requiring
+a cross-C toolchain for vendored Lua 5.4 on developer hosts. See
+[ADR 0043](adr/0043-portable-remote-deployment.md).
+
+The desktop binaries target glibc 2.35 or
 newer with the required X11 and Wayland runtime libraries. Linux packaging
-uses `readelf` from `binutils` to read the requirements of both binaries.
+uses `readelf` from `binutils` to read the requirements of both desktop
+binaries and to verify that every static musl binary matches its expected ELF
+architecture with zero `PT_INTERP` or `NEEDED` entries.
 The Debian package declares glibc 2.35 as its minimum and raises it if the
 binaries require a newer version. Install it with
 `sudo apt install ./teatime_VERSION_ARCH.deb`. The tarball layout can be copied
@@ -55,8 +71,10 @@ on macOS.
 ## Linux installer
 
 The [installer](../www/install.sh) uses GitHub's latest stable release by
-default. It requests `teatime-linux-ARCH.tar.gz` and its `.sha256` file.
-An explicit tag selects `teatime-VERSION-linux-ARCH.tar.gz` and its checksum.
+default. It requests `teatime-linux-ARCH.tar.gz` and its `.sha256` file
+(or `teatime-linux-ARCH-musl.tar.gz` and its `.sha256` file with `--headless`).
+An explicit tag selects `teatime-VERSION-linux-ARCH.tar.gz` (or
+`teatime-VERSION-linux-ARCH-musl.tar.gz` with `--headless`) and its checksum.
 A failed download or verification stops installation without switching channels.
 For versions through v0.1.5, use the [direct tarball or Debian package](https://github.com/nkoster/teatime/releases).
 Those releases lack the checksum file and daemon version command.
@@ -64,27 +82,33 @@ Those releases lack the checksum file and daemon version command.
 ```sh
 sh www/install.sh --dry-run
 sh www/install.sh
+sh www/install.sh --headless
 sh www/install.sh --version "$TAG" --prefix "$HOME/.local" --no-desktop
 ```
 
-Set `TAG` to an exact release tag before using the third command. A pre-release
+Set `TAG` to an exact release tag before using the last command. A pre-release
 requires an explicit tag via `--version` or `TEATIME_VERSION`. The script needs
 curl or wget, tar, GNU coreutils and flock. It installs programs under
-`~/.local/bin` by default. Desktop files follow `XDG_DATA_HOME`, which defaults
+`~/.local/bin` by default and installs bundled static remote payloads under
+`~/.local/libexec/teatime/` when present in the desktop archive. `--headless`
+installs the standalone static musl `teatime` and `teatimed` binaries without
+desktop assets. Desktop files follow `XDG_DATA_HOME`, which defaults
 to `~/.local/share` independently of the prefix. The dry run prints the URLs
 and prefix without checking availability.
 
 The installer checks the archive digest before extraction, then runs
-`--version` on both staged programs. Both must report the release version
-and agree on the protocol. On replacement errors it restores previous files
-and removes newly installed files. If restoration itself fails, keep the
+`--version` on both staged programs (and on the native bundled payload in
+`libexec/teatime/` when present). All checked executables must report the
+release version and agree on the protocol. On replacement errors it restores
+previous files (including bundled `libexec/teatime/` payloads) and removes
+newly installed files. If restoration itself fails, keep the
 backup at the reported path for manual recovery. A running daemon keeps its
 existing sessions and executable until it exits. Stopping it ends those sessions.
 
 Run `python3 packaging/linux/test_installer.py` for offline regression tests.
-Set `TEATIME_TEST_PACKAGE` to the path of a freshly built versioned tarball to
-include a real package install. See [ADR 0020](adr/0020-linux-installer.md)
-for limits on rollback.
+Set `TEATIME_TEST_PACKAGE` and `TEATIME_TEST_MUSL_PACKAGE` to freshly built
+versioned desktop and standalone musl tarballs to include real package
+installs. See [ADR 0020](adr/0020-linux-installer.md) for limits on rollback.
 
 ## Upgrade and rollback
 
@@ -195,10 +219,14 @@ a release.
 Only a manual run assembles a candidate. It requires the following checks on
 the same commit.
 
-- Linux x86_64 and aarch64 each pass [verify.sh](../.github/workflows/verify.sh)
-  with the locked workspace, default and headless configurations, packaging
-  and installer tests. Each runner checks Debian metadata, compares both
-  binaries with the tarball and checks the client and daemon versions.
+- Linux x86_64 and aarch64 each pass the native build/test stage
+  ([verify.sh](../.github/workflows/verify.sh) `build`) with the locked
+  workspace, default, glibc headless and static musl configurations, followed
+  by the downstream packaging stage (`verify.sh package`) which verifies both
+  native artifacts, bundles both static musl payloads into each desktop tarball
+  and `.deb`, builds standalone musl archives, runs installer and candidate
+  tests, and verifies hashes, static linkage and versions with
+  `candidate.py record`.
 - [Fuzz smoke](../.github/workflows/fuzz-smoke.yml) passes for frames and terminal.
 - [Dependency audit](../.github/workflows/dependency-audit.yml) passes for
   both the main and fuzz workspaces.
@@ -206,14 +234,16 @@ the same commit.
 Download the single `candidate-<commit>-<run ID>-<attempt>` artifact from that
 run and extract it into a fresh `candidate/` directory. Keep this bundle and
 the logs together before CI retention expires. Its `manifest.json` records the
-run, commit, release and protocol versions, check results and SHA-256 digests
-of both tarballs, their checksum files and both Debian packages.
+run, commit, release and protocol versions, check results, standalone and
+cross-architecture bundled musl hashes, and SHA-256 digests of all ten
+versioned files (for each architecture: desktop tarball, desktop `.sha256`,
+`.deb`, standalone musl tarball and musl `.sha256`).
 
 ### Review and decide
 
 1. Compare `sha256sum candidate/manifest.json` with the run summary. Check
    the commit, versions and results against the selected run and compare
-   `sha256sum candidate/teatime*` with the six hashes in the manifest.
+   `sha256sum candidate/teatime*` with the ten hashes in the manifest.
 2. Test the downloaded packages on both target architectures. Record the
    agreed support scope, manual test results, accepted limitations and
    release notes alongside the run link and manifest digest.
@@ -236,9 +266,11 @@ python3 packaging/linux/candidate.py stage candidate dist "$TAG" "$APPROVED_SHA2
 ```
 
 Staging checks the local annotated tag, its commit, the approved manifest
-and the package hashes. It copies only the six versioned files and the four
-stable installer aliases. Each checksum alias retains the versioned filename.
-Inspect the draft, tag, notes and ten assets. The maintainer publishes the
+and the package hashes without executing any downloaded binary. It copies only
+the ten versioned files and the eight stable installer aliases (desktop and
+`-musl` tarballs and checksums for `x86_64` and `aarch64`). Each checksum alias
+retains its versioned filename.
+Inspect the draft, tag, notes and eighteen assets. The maintainer publishes the
 draft as the stable release after this final check. No rebuild is involved.
 
 Run `python3 -B packaging/linux/test_candidate.py` for the offline rehearsal

@@ -27,7 +27,7 @@ are complete. Executable protocol examples and latency measurements remain open.
 | [P14](#p14-terminal-font-rendering) | X11 matrix verified | Physical display transitions, readability and rendering performance still to test |
 | [P15](#p15-protocol-security) | Complete on Linux | SSH agent forwarding disabled, verified pane recovery, two-account isolation tests, restricted captures and live read-only attachments |
 | [P16](#p16-session-discoverability-and-naming) | Complete | Human-friendly `teatime list`, `SESSION_INFO` metadata, short default GUI names (`AUTO_SESSION_NAME`) and `teatime rename` (`SESSION_RENAME`) |
-| [P17](#p17-portable-remote-deployment) | Proposed | Ship both x86_64 and aarch64 static headless binaries in each Linux desktop package and select the right one over SSH |
+| [P17](#p17-portable-remote-deployment) | Implemented (live cross-arch SSH checks open) | Static musl CI builds, two-stage cross-arch bundling, standalone musl archives, automatic SSH payload selection, ADR and docs complete; live Debian/Alpine cross-arch checks remain under acceptance criteria |
 
 [PROJECT.md](PROJECT.md) describes the design goals and the
 [development phases](docs/roadmap.md) give the high-level sequence.
@@ -69,11 +69,13 @@ macOS and FreeBSD have packaging scripts and remain unsupported.
 ### Candidate checklist
 
 - [ ] **Build one candidate.** Run [Platform validation](.github/workflows/platforms.yml)
-  manually on the selected commit. Check both native Linux builds, desktop
-  and headless tests, installer and documentation checks, both fuzz targets
-  and both dependency audits. Verify the [candidate manifest](docs/packaging.md#build-a-candidate)
-  against the run summary, then check all six files against the manifest.
-  Use those files throughout the review.
+  manually on the selected commit. Check both native Linux builds and
+  downstream packaging stages, desktop, glibc headless and static musl checks,
+  installer and documentation checks, both fuzz targets and both dependency
+  audits. Verify the [candidate manifest](docs/packaging.md#build-a-candidate)
+  against the run summary, then check all ten versioned files (desktop
+  tarballs, `.deb` packages, standalone musl tarballs and checksum sidecars)
+  against the manifest. Use those files throughout the review.
 - [ ] **Install, upgrade and roll back.** Test the tarball and Debian package
   on clean systems for both architectures. Check runtime libraries, launcher,
   configuration and both executable versions. Follow the
@@ -852,19 +854,19 @@ every Linux desktop package. From either desktop architecture,
 `--binary`, a separate download or a local Rust toolchain. Preserve explicit
 `--binary PATH` overrides, SHA-256
 verification and the [candidate review trust boundary](docs/adr/0021-linux-release-candidates.md).
-Record the packaging layout and payload discovery rules in an
-[architecture decision record](docs/adr/).
+See [ADR 0043](docs/adr/0043-portable-remote-deployment.md) for the packaging
+layout and payload discovery rules.
 
 ### 1. Build and verify static headless musl binaries
 
-- [ ] **Enable musl builds on both Linux runners.** Install `musl-tools` and
+- [x] **Enable musl builds on both Linux runners.** Install `musl-tools` and
   add the native `<arch>-unknown-linux-musl` Rust target in
   [platforms.yml](.github/workflows/platforms.yml) for `linux-x86_64` and
   `linux-aarch64`.
-- [ ] **Keep the glibc headless release check.** Retain
+- [x] **Keep the glibc headless release check.** Retain
   `cargo build --locked --release -p teatime --no-default-features` and the
   existing headless workspace tests in [verify.sh](.github/workflows/verify.sh).
-- [ ] **Add a separate musl release check.** On each Linux runner, build the
+- [x] **Add a separate musl release check.** On each Linux runner, build the
   locked workspace with `--release --no-default-features --target
   <arch>-unknown-linux-musl`. Use `readelf` to check the ELF architecture and
   absence of `PT_INTERP` and `NEEDED` entries. Run the native binaries with
@@ -872,7 +874,7 @@ Record the packaging layout and payload discovery rules in an
 
 ### 2. Bundle both remote architectures in every Linux desktop package
 
-- [ ] **Split CI build/test and packaging into two stages.** Update
+- [x] **Split CI build/test and packaging into two stages.** Update
   [platforms.yml](.github/workflows/platforms.yml) and
   [verify.sh](.github/workflows/verify.sh) so the parallel native jobs
   (`linux-x86_64` and `linux-aarch64`) build, test and verify their native
@@ -883,7 +885,7 @@ Record the packaging layout and payload discovery rules in an
   release and protocol versions, then runs packaging, installer tests and
   `candidate.py record`. Fail CI packaging if either binary is missing or
   mismatched.
-- [ ] **Install the headless binaries beside the desktop binary.** Update
+- [x] **Install the headless binaries beside the desktop binary.** Update
   [package.sh](packaging/package.sh), [Makefile](Makefile) and
   [install.sh](www/install.sh) so CI Linux desktop tarballs and `.deb` packages
   always include both `libexec/teatime/teatime-linux-x86_64` and
@@ -892,7 +894,7 @@ Record the packaging layout and payload discovery rules in an
   and include the other architecture when provided or already built, without
   requiring a cross-C toolchain for vendored Lua 5.4 on developer hosts. Keep
   the desktop client and daemon native to the installation host.
-- [ ] **Publish standalone musl archives in the candidate workflow.** Add
+- [x] **Publish standalone musl archives in the candidate workflow.** Add
   `teatime-<version>-linux-<arch>-musl.tar.gz`, its `.sha256` sidecar and
   stable `teatime-linux-<arch>-musl.tar.gz` aliases to
   [candidate.py](packaging/linux/candidate.py) so headless servers can also be
@@ -903,32 +905,32 @@ Record the packaging layout and payload discovery rules in an
 
 ### 3. Default `teatime remote install` to the bundled static payload
 
-- [ ] **Identify the destination over SSH.** When `--binary` is omitted in
+- [x] **Identify the destination over SSH.** When `--binary` is omitted in
   [remote.rs](crates/teatime/src/remote.rs), check `uname -s` and `uname -m`
   before upload. Accept only Linux on `x86_64` or `aarch64`, map the result to
   a fixed local filename and retain the remote architecture check at install
   time. Skip this pre-upload probe when `--binary PATH` is supplied so explicit
   overrides keep a single SSH round-trip, and enforce `--timeout` consistently
   across the probe and upload steps.
-- [ ] **Select the matching binary.** Give `--binary PATH` precedence.
+- [x] **Select the matching binary.** Give `--binary PATH` precedence.
   Otherwise resolve `../libexec/teatime/teatime-linux-<arch>` relative to the
   directory containing `current_exe()`, then try the checkout build at
   `target/<arch>-unknown-linux-musl/release/teatime`. Fall back to
   `current_exe()` only if it is statically linked and matches the destination.
   Check the selected ELF architecture before uploading only that binary.
-- [ ] **Keep the remote install script POSIX/BusyBox-compatible.** Replace the
+- [x] **Keep the remote install script POSIX/BusyBox-compatible.** Replace the
   GNU-specific `mv -fT` in [remote.rs](crates/teatime/src/remote.rs) with a
   portable replacement sequence (refusing a directory at `$dir/teatime` before
   `mv -f -- "$staged" "$dir/teatime"`) so atomic replacement works on Alpine
   Linux (BusyBox) as well as GNU/Debian hosts.
-- [ ] **Surface clear diagnostics for incompatible dynamic binaries.** Detect
+- [x] **Surface clear diagnostics for incompatible dynamic binaries.** Detect
   dynamically linked ELF images or annotate remote `GLIBC_` / missing
   shared-library failures with a hint pointing to the bundled static payload,
   `make static-release` or `--binary PATH`.
 
 ### 4. Documentation and release checklist
 
-- [ ] **Update remote and packaging documentation.** Document both bundled
+- [x] **Update remote and packaging documentation.** Document both bundled
   binaries, SSH selection, local build prerequisites, standalone musl archives
   and the updated candidate asset set in
   [docs/remote.md](docs/remote.md), [docs/packaging.md](docs/packaging.md),

@@ -2066,6 +2066,80 @@ exec "$TEST_TEATIME" proxy
     target_os = "linux",
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
+fn build_static_version_elf(arch: &str, version_line: &str) -> Vec<u8> {
+    let msg = format!("{version_line}\n");
+    let msg_bytes = msg.as_bytes();
+    let (machine, code): (u16, Vec<u8>) = match arch {
+        "x86_64" => {
+            let mut c = Vec::new();
+            c.extend_from_slice(&[0x48, 0xc7, 0xc0, 0x01, 0x00, 0x00, 0x00]); // mov rax, 1
+            c.extend_from_slice(&[0x48, 0xc7, 0xc7, 0x01, 0x00, 0x00, 0x00]); // mov rdi, 1
+            c.extend_from_slice(&[0x48, 0x8d, 0x35, 0x15, 0x00, 0x00, 0x00]); // lea rsi, [rip+21]
+            c.extend_from_slice(&[0x48, 0xc7, 0xc2]);
+            c.extend_from_slice(&(msg_bytes.len() as u32).to_le_bytes()); // mov rdx, len
+            c.extend_from_slice(&[0x0f, 0x05]); // syscall
+            c.extend_from_slice(&[0x48, 0xc7, 0xc0, 0x3c, 0x00, 0x00, 0x00]); // mov rax, 60
+            c.extend_from_slice(&[0x48, 0x31, 0xff]); // xor rdi, rdi
+            c.extend_from_slice(&[0x0f, 0x05]); // syscall
+            (62, c)
+        }
+        "aarch64" => {
+            let len_imm = u32::try_from(msg_bytes.len()).unwrap();
+            let insns: [u32; 8] = [
+                0xd280_0020,                  // mov x0, #1
+                0x1000_00e1,                  // adr x1, #28
+                0xd280_0002 | (len_imm << 5), // mov x2, #len
+                0xd280_0808,                  // mov x8, #64 (SYS_write)
+                0xd400_0001,                  // svc #0
+                0xd280_0000,                  // mov x0, #0
+                0xd280_0ba8,                  // mov x8, #93 (SYS_exit)
+                0xd400_0001,                  // svc #0
+            ];
+            let mut c = Vec::with_capacity(32);
+            for insn in insns {
+                c.extend_from_slice(&insn.to_le_bytes());
+            }
+            (183, c)
+        }
+        other => panic!("unsupported test arch: {other}"),
+    };
+    let vaddr = 0x0040_0000u64;
+    let entry = vaddr + 64 + 56;
+    let total_size = (64 + 56 + code.len() + msg_bytes.len()) as u64;
+
+    let mut ehdr = [0u8; 64];
+    ehdr[0..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
+    ehdr[16..18].copy_from_slice(&2u16.to_le_bytes()); // ET_EXEC
+    ehdr[18..20].copy_from_slice(&machine.to_le_bytes());
+    ehdr[20..24].copy_from_slice(&1u32.to_le_bytes());
+    ehdr[24..32].copy_from_slice(&entry.to_le_bytes());
+    ehdr[32..40].copy_from_slice(&64u64.to_le_bytes()); // e_phoff
+    ehdr[52..54].copy_from_slice(&64u16.to_le_bytes()); // e_ehsize
+    ehdr[54..56].copy_from_slice(&56u16.to_le_bytes()); // e_phentsize
+    ehdr[56..58].copy_from_slice(&1u16.to_le_bytes()); // e_phnum
+
+    let mut phdr = [0u8; 56];
+    phdr[0..4].copy_from_slice(&1u32.to_le_bytes()); // PT_LOAD
+    phdr[4..8].copy_from_slice(&5u32.to_le_bytes()); // PF_R | PF_X
+    phdr[8..16].copy_from_slice(&0u64.to_le_bytes()); // p_offset
+    phdr[16..24].copy_from_slice(&vaddr.to_le_bytes()); // p_vaddr
+    phdr[24..32].copy_from_slice(&vaddr.to_le_bytes()); // p_paddr
+    phdr[32..40].copy_from_slice(&total_size.to_le_bytes()); // p_filesz
+    phdr[40..48].copy_from_slice(&total_size.to_le_bytes()); // p_memsz
+    phdr[48..56].copy_from_slice(&0x1000u64.to_le_bytes()); // p_align
+
+    let mut out = Vec::with_capacity(total_size as usize);
+    out.extend_from_slice(&ehdr);
+    out.extend_from_slice(&phdr);
+    out.extend_from_slice(&code);
+    out.extend_from_slice(msg_bytes);
+    out
+}
+
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 #[test]
 fn remote_install_requires_consent_and_checks_the_upload_before_replacing_the_binary() {
     use std::os::unix::fs::PermissionsExt as _;
@@ -2075,6 +2149,24 @@ fn remote_install_requires_consent_and_checks_the_upload_before_replacing_the_bi
     let remote_home = fixture.0.join("remote-home");
     fs::create_dir(&directory).unwrap();
     fs::create_dir(&remote_home).unwrap();
+
+    // BusyBox-strict `mv` wrapper that rejects GNU `-T`.
+    let mv_tool = directory.join("mv");
+    fs::write(
+        &mv_tool,
+        r#"#!/bin/sh
+set -eu
+for arg do
+    case "$arg" in
+        -T|-*T*) echo 'mv: unrecognized option -T' >&2; exit 1 ;;
+    esac
+done
+exec /bin/mv "$@"
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&mv_tool, fs::Permissions::from_mode(0o700)).unwrap();
+
     let tool = directory.join("ssh");
     fs::write(
         &tool,
@@ -2095,20 +2187,37 @@ shift
 [ "$1" = 'tester@remote.test' ]
 shift
 export HOME="$TEST_HOME"
-if [ "$TEST_CORRUPT" = yes ]; then
-    printf corrupted | /bin/sh -c "$1"
-else
-    exec /bin/sh -c "$1"
-fi
+case "$TEST_MODE" in
+    corrupt)
+        printf corrupted | /bin/sh -c "$1"
+        ;;
+    interrupt)
+        # Send partial upload then fail mid-stream, simulating a dropped connection.
+        head -c 32 | /bin/sh -c "$1"
+        ;;
+    glibc)
+        echo "/lib/x86_64-linux-gnu/libc.so.6: version 'GLIBC_2.39' not found" >&2
+        echo 'Failed to execute uploaded Teatime executable' >&2
+        exit 1
+        ;;
+    *)
+        exec /bin/sh -c "$1"
+        ;;
+esac
 "#,
     )
     .unwrap();
     fs::set_permissions(&tool, fs::Permissions::from_mode(0o700)).unwrap();
+
     let small_binary = fixture.0.join("teatime");
     let source = fixture.0.join("version.c");
-    fs::write(&source, format!(
-        "#include <stdio.h>\nint main(void) {{ puts(\"teatime fixture protocol {VERSION}\"); }}\n",
-    )).unwrap();
+    fs::write(
+        &source,
+        format!(
+            "#include <stdio.h>\nint main(void) {{ puts(\"teatime fixture protocol {VERSION}\"); }}\n",
+        ),
+    )
+    .unwrap();
     let compiler = Command::new("cc")
         .arg(&source)
         .arg("-o")
@@ -2116,42 +2225,70 @@ fi
         .output()
         .unwrap();
     assert!(compiler.status.success(), "{compiler:?}");
+
+    let bad_proto_binary = fixture.0.join("teatime-bad-proto");
+    let host_arch = if cfg!(target_arch = "x86_64") {
+        "x86_64"
+    } else {
+        "aarch64"
+    };
+    fs::write(
+        &bad_proto_binary,
+        build_static_version_elf(host_arch, "teatime fixture protocol 999"),
+    )
+    .unwrap();
+    fs::set_permissions(&bad_proto_binary, fs::Permissions::from_mode(0o755)).unwrap();
+
     let path = format!(
         "{}:{}",
         directory.display(),
         std::env::var("PATH").unwrap_or_default()
     );
-    let call = |options: &[&str], corrupt: &str| {
+    let call = |bin: &PathBuf, options: &[&str], mode: &str| {
         fixture
             .command(&[
                 "remote",
                 "install",
                 "tester@remote.test",
                 "--binary",
-                small_binary.to_str().unwrap(),
+                bin.to_str().unwrap(),
             ])
             .args(options)
             .env("PATH", &path)
             .env("TEST_HOME", &remote_home)
-            .env("TEST_CORRUPT", corrupt)
+            .env("TEST_MODE", mode)
             .output()
             .unwrap()
     };
 
-    let denied = call(&[], "no");
+    // Consent required before any SSH call.
+    let denied = call(&small_binary, &[], "normal");
     assert!(!denied.status.success() && String::from_utf8_lossy(&denied.stderr).contains("--yes"));
     assert!(!remote_home.join("ssh.log").exists());
-    let output = call(&["--yes", "--json"], "no");
+
+    // Explicit --binary succeeds in a single SSH round-trip (no pre-upload probe)
+    // and passes BusyBox-strict `mv` (no `-T`).
+    let output = call(&small_binary, &["--yes", "--json"], "normal");
     assert!(output.status.success(), "{output:?}");
     let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(report["installed"], true);
+    assert_eq!(report["arch"], host_arch);
     assert_eq!(report["sha256"].as_str().unwrap().len(), 64);
+    assert_eq!(
+        fs::read_to_string(remote_home.join("ssh.log"))
+            .unwrap()
+            .lines()
+            .count(),
+        1
+    );
     let installed = remote_home.join(".local/bin/teatime");
     assert_eq!(
         fs::read(&installed).unwrap(),
         fs::read(&small_binary).unwrap()
     );
-    let corrupted = call(&["--yes"], "yes");
+
+    // Checksum failure leaves previous executable intact and usable.
+    let corrupted = call(&small_binary, &["--yes"], "corrupt");
     assert!(!corrupted.status.success(), "{corrupted:?}");
     assert!(
         String::from_utf8_lossy(&corrupted.stderr).contains("checksum mismatch"),
@@ -2163,6 +2300,382 @@ fi
     );
     assert_eq!(
         fs::read_dir(installed.parent().unwrap()).unwrap().count(),
+        1
+    );
+    let still_works = Command::new(&installed).arg("--version").output().unwrap();
+    assert!(still_works.status.success());
+
+    // Interrupted upload leaves previous executable intact and usable with no stray temp files.
+    let interrupted = call(&small_binary, &["--yes"], "interrupt");
+    assert!(!interrupted.status.success(), "{interrupted:?}");
+    assert_eq!(
+        fs::read(&installed).unwrap(),
+        fs::read(&small_binary).unwrap()
+    );
+    assert_eq!(
+        fs::read_dir(installed.parent().unwrap()).unwrap().count(),
+        1
+    );
+
+    // Protocol mismatch leaves previous executable intact and usable.
+    let bad_proto = call(&bad_proto_binary, &["--yes"], "normal");
+    assert!(!bad_proto.status.success(), "{bad_proto:?}");
+    assert!(
+        String::from_utf8_lossy(&bad_proto.stderr).contains("Incompatible Teatime executable"),
+        "{bad_proto:?}"
+    );
+    assert_eq!(
+        fs::read(&installed).unwrap(),
+        fs::read(&small_binary).unwrap()
+    );
+    assert_eq!(
+        fs::read_dir(installed.parent().unwrap()).unwrap().count(),
+        1
+    );
+
+    // Remote GLIBC failure on a dynamic binary surfaces static-payload hint.
+    let glibc_err = call(&small_binary, &["--yes"], "glibc");
+    assert!(!glibc_err.status.success(), "{glibc_err:?}");
+    let glibc_stderr = String::from_utf8_lossy(&glibc_err.stderr);
+    assert!(glibc_stderr.contains("GLIBC_2.39"), "{glibc_stderr}");
+    assert!(
+        glibc_stderr.contains("make static-release"),
+        "{glibc_stderr}"
+    );
+    assert!(
+        glibc_stderr.contains("bundled static payload"),
+        "{glibc_stderr}"
+    );
+
+    // Refuses a directory at ~/.local/bin/teatime without leaving temp files behind.
+    fs::remove_file(&installed).unwrap();
+    fs::create_dir(&installed).unwrap();
+    let dir_err = call(&small_binary, &["--yes"], "normal");
+    assert!(!dir_err.status.success(), "{dir_err:?}");
+    assert!(
+        String::from_utf8_lossy(&dir_err.stderr).contains("Cannot replace directory"),
+        "{dir_err:?}"
+    );
+    assert!(installed.is_dir());
+    assert_eq!(
+        fs::read_dir(installed.parent().unwrap()).unwrap().count(),
+        1
+    );
+}
+
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+#[test]
+fn remote_install_auto_selects_bundled_and_checkout_static_payloads() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let fixture = Fixture::new();
+    let tools = fixture.0.join("tools");
+    let remote_home = fixture.0.join("remote-home");
+    let prefix = fixture.0.join("prefix");
+    let prefix_bin = prefix.join("bin");
+    let libexec = prefix.join("libexec/teatime");
+    fs::create_dir_all(&tools).unwrap();
+    fs::create_dir_all(&remote_home).unwrap();
+    fs::create_dir_all(&prefix_bin).unwrap();
+    fs::create_dir_all(&libexec).unwrap();
+
+    // Place a copy of the test binary outside `target/` so ../libexec/teatime/
+    // and checkout fallback paths are completely isolated from the repo target/.
+    let installed_cli = prefix_bin.join("teatime");
+    fs::copy(env!("CARGO_BIN_EXE_teatime"), &installed_cli).unwrap();
+    fs::set_permissions(&installed_cli, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let host_arch = if cfg!(target_arch = "x86_64") {
+        "x86_64"
+    } else {
+        "aarch64"
+    };
+    let foreign_arch = if host_arch == "x86_64" {
+        "aarch64"
+    } else {
+        "x86_64"
+    };
+
+    let x64_bytes =
+        build_static_version_elf("x86_64", &format!("teatime 0.1.15 protocol {VERSION}"));
+    let arm_bytes =
+        build_static_version_elf("aarch64", &format!("teatime 0.1.15 protocol {VERSION}"));
+    fs::write(libexec.join("teatime-linux-x86_64"), &x64_bytes).unwrap();
+    fs::write(libexec.join("teatime-linux-aarch64"), &arm_bytes).unwrap();
+
+    // Fake uname returns controlled OS/machine for both probe and install checks.
+    let uname_tool = tools.join("uname");
+    fs::write(
+        &uname_tool,
+        r#"#!/bin/sh
+set -eu
+case "$1" in
+    -s) printf '%s\n' "$TEST_UNAME_S" ;;
+    -m) printf '%s\n' "$TEST_UNAME_M" ;;
+    *) exec /bin/uname "$@" ;;
+esac
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&uname_tool, fs::Permissions::from_mode(0o700)).unwrap();
+
+    // BusyBox-strict mv wrapper.
+    let mv_tool = tools.join("mv");
+    fs::write(
+        &mv_tool,
+        r#"#!/bin/sh
+set -eu
+for arg do
+    case "$arg" in
+        -T|-*T*) echo 'mv: unrecognized option -T' >&2; exit 1 ;;
+    esac
+done
+exec /bin/mv "$@"
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&mv_tool, fs::Permissions::from_mode(0o700)).unwrap();
+
+    // Fake ssh that records every invocation and simulates native or foreign execution.
+    let ssh_tool = tools.join("ssh");
+    fs::write(
+        &ssh_tool,
+        format!(
+            r#"#!/bin/sh
+set -eu
+echo called >> "$TEST_HOME/ssh.log"
+while [ "$1" != -- ]; do
+    case "$1" in
+        -a|-T) shift ;;
+        -o) shift 2 ;;
+        *) exit 2 ;;
+    esac
+done
+shift
+[ "$1" = 'tester@remote.test' ]
+shift
+export HOME="$TEST_HOME"
+if [ "$1" = 'uname -s && uname -m' ]; then
+    exec /bin/sh -c "$1"
+fi
+if [ "$TEST_UNAME_M" = "{host_arch}" ]; then
+    exec /bin/sh -c "$1"
+fi
+# Foreign architecture cannot be executed natively on this test host; run the
+# real install checks up to --version and simulate a valid foreign --version.
+script=$(printf '%s\n' "$1" | sed 's|description=\$("\$staged" --version)|description="teatime 0.1.15 protocol {VERSION}"|')
+exec /bin/sh -c "$script"
+"#
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&ssh_tool, fs::Permissions::from_mode(0o700)).unwrap();
+
+    let path = format!(
+        "{}:{}",
+        tools.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let run_cli = |args: &[&str], uname_s: &str, uname_m: &str| {
+        let _ = fs::remove_file(remote_home.join("ssh.log"));
+        Command::new(&installed_cli)
+            .args(args)
+            .env("XDG_CONFIG_HOME", fixture.0.join("config"))
+            .env("XDG_STATE_HOME", fixture.0.join("state"))
+            .env("XDG_CACHE_HOME", fixture.0.join("cache"))
+            .env("XDG_RUNTIME_DIR", &fixture.0)
+            .env_remove("TEATIME_SOCKET")
+            .env_remove("CARGO_TARGET_DIR")
+            .env("PATH", &path)
+            .env("TEST_HOME", &remote_home)
+            .env("TEST_UNAME_S", uname_s)
+            .env("TEST_UNAME_M", uname_m)
+            .current_dir(&fixture.0)
+            .output()
+            .unwrap()
+    };
+
+    // 1. Native target arch: probes (1) + uploads matching bundled static payload (2).
+    let out = run_cli(
+        &["remote", "install", "tester@remote.test", "--yes", "--json"],
+        "Linux",
+        host_arch,
+    );
+    assert!(out.status.success(), "{out:?}");
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["arch"], host_arch);
+    assert_eq!(
+        fs::read_to_string(remote_home.join("ssh.log"))
+            .unwrap()
+            .lines()
+            .count(),
+        2
+    );
+    let expected_host_bytes = if host_arch == "x86_64" {
+        &x64_bytes
+    } else {
+        &arm_bytes
+    };
+    assert_eq!(
+        fs::read(remote_home.join(".local/bin/teatime")).unwrap(),
+        *expected_host_bytes
+    );
+
+    // 2. Foreign target arch: probes (1) + uploads ONLY the matching foreign bundled payload (2).
+    let out = run_cli(
+        &["remote", "install", "tester@remote.test", "--yes", "--json"],
+        "Linux",
+        foreign_arch,
+    );
+    assert!(out.status.success(), "{out:?}");
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["arch"], foreign_arch);
+    assert_eq!(
+        fs::read_to_string(remote_home.join("ssh.log"))
+            .unwrap()
+            .lines()
+            .count(),
+        2
+    );
+    let expected_foreign_bytes = if foreign_arch == "x86_64" {
+        &x64_bytes
+    } else {
+        &arm_bytes
+    };
+    assert_eq!(
+        fs::read(remote_home.join(".local/bin/teatime")).unwrap(),
+        *expected_foreign_bytes
+    );
+
+    // 3. Explicit --binary takes precedence over bundled payloads and skips the SSH probe.
+    let override_bin = fixture.0.join("override-teatime");
+    let override_bytes =
+        build_static_version_elf(host_arch, &format!("teatime override protocol {VERSION}"));
+    fs::write(&override_bin, &override_bytes).unwrap();
+    let out = run_cli(
+        &[
+            "remote",
+            "install",
+            "tester@remote.test",
+            "--binary",
+            override_bin.to_str().unwrap(),
+            "--yes",
+            "--json",
+        ],
+        "Linux",
+        host_arch,
+    );
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(
+        fs::read_to_string(remote_home.join("ssh.log"))
+            .unwrap()
+            .lines()
+            .count(),
+        1
+    );
+    assert_eq!(
+        fs::read(remote_home.join(".local/bin/teatime")).unwrap(),
+        override_bytes
+    );
+
+    // 4. Unsupported remote OS / arch fails clearly before upload (only 1 SSH probe call).
+    for (os, machine) in [("Darwin", "arm64"), ("Linux", "riscv64")] {
+        let err = run_cli(
+            &["remote", "install", "tester@remote.test", "--yes"],
+            os,
+            machine,
+        );
+        assert!(!err.status.success(), "{os}/{machine}: {err:?}");
+        assert_eq!(
+            fs::read_to_string(remote_home.join("ssh.log"))
+                .unwrap()
+                .lines()
+                .count(),
+            1
+        );
+    }
+
+    // 5. Wrong-architecture bundled payload fails clearly before upload (only 1 SSH probe call).
+    fs::write(
+        libexec.join(format!("teatime-linux-{foreign_arch}")),
+        expected_host_bytes,
+    )
+    .unwrap();
+    let wrong_bundled = run_cli(
+        &["remote", "install", "tester@remote.test", "--yes"],
+        "Linux",
+        foreign_arch,
+    );
+    assert!(!wrong_bundled.status.success(), "{wrong_bundled:?}");
+    assert!(
+        String::from_utf8_lossy(&wrong_bundled.stderr).contains("expected Linux"),
+        "{wrong_bundled:?}"
+    );
+    assert_eq!(
+        fs::read_to_string(remote_home.join("ssh.log"))
+            .unwrap()
+            .lines()
+            .count(),
+        1
+    );
+
+    // 6. Invalid --binary fails before any SSH call at all (0 SSH calls).
+    let not_elf = fixture.0.join("not-elf");
+    fs::write(&not_elf, b"#!/bin/sh\necho nope\n").unwrap();
+    let bad_bin = run_cli(
+        &[
+            "remote",
+            "install",
+            "tester@remote.test",
+            "--binary",
+            not_elf.to_str().unwrap(),
+            "--yes",
+        ],
+        "Linux",
+        host_arch,
+    );
+    assert!(!bad_bin.status.success(), "{bad_bin:?}");
+    assert!(!remote_home.join("ssh.log").exists());
+
+    // 7. Removing bundled payloads falls back to checkout musl build under target/.
+    fs::remove_dir_all(&libexec).unwrap();
+    let checkout_musl = fixture.0.join(format!(
+        "target/{host_arch}-unknown-linux-musl/release/teatime"
+    ));
+    fs::create_dir_all(checkout_musl.parent().unwrap()).unwrap();
+    let checkout_bytes =
+        build_static_version_elf(host_arch, &format!("teatime checkout protocol {VERSION}"));
+    fs::write(&checkout_musl, &checkout_bytes).unwrap();
+    let out = run_cli(
+        &["remote", "install", "tester@remote.test", "--yes", "--json"],
+        "Linux",
+        host_arch,
+    );
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(
+        fs::read(remote_home.join(".local/bin/teatime")).unwrap(),
+        checkout_bytes
+    );
+
+    // 8. Without bundled or checkout payloads, dynamic current_exe() fails before upload with hint.
+    fs::remove_file(&checkout_musl).unwrap();
+    let no_static = run_cli(
+        &["remote", "install", "tester@remote.test", "--yes"],
+        "Linux",
+        host_arch,
+    );
+    assert!(!no_static.status.success(), "{no_static:?}");
+    let stderr = String::from_utf8_lossy(&no_static.stderr);
+    assert!(stderr.contains("make static-release"), "{stderr}");
+    assert!(stderr.contains("--binary PATH"), "{stderr}");
+    assert_eq!(
+        fs::read_to_string(remote_home.join("ssh.log"))
+            .unwrap()
+            .lines()
+            .count(),
         1
     );
 }

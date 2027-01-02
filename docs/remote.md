@@ -35,16 +35,45 @@ Pass `--yes` to confirm replacement of `~/.local/bin/teatime` on the remote
 host.
 
 ```sh
-teatime remote install lab --yes --binary target/release/teatime --timeout 60s
+teatime remote install lab --yes --timeout 60s
 ```
 
-The installer defaults to the current Teatime binary and accepts a Linux
-x86-64 or AArch64 artifact built for the target. It streams the file over
-SSH, verifies SHA-256 on the destination, checks execution and protocol
-version, then atomically replaces the installed file. The proxy uses the
-managed installation when present. `--enable-service` also enables the
-remote systemd user service. Transfer verification checks correspondence to
-the selected local artifact, whose provenance is controlled by the operator.
+When `--binary` is omitted, Teatime checks `uname -s` and `uname -m` on the
+destination over SSH (accepting Linux `x86_64` or `aarch64`) and selects the
+matching statically linked headless binary in this order:
+
+1. `../libexec/teatime/teatime-linux-<arch>` relative to the running `teatime`
+   executable (bundled for both `x86_64` and `aarch64` in Linux release
+   packages).
+2. `target/<arch>-unknown-linux-musl/release/teatime` in a local checkout
+   (built with `make static-release`).
+3. The running `teatime` executable itself, only if it is statically linked
+   and matches the destination architecture.
+
+Passing `--binary PATH` skips the pre-upload probe and uploads that explicit
+Linux `x86_64` or `aarch64` ELF executable in a single SSH round-trip:
+
+```sh
+teatime remote install lab --yes --binary target/x86_64-unknown-linux-musl/release/teatime --timeout 60s
+```
+
+Teatime checks the selected ELF architecture before uploading, enforces
+`--timeout` across the probe and upload steps, streams the binary over SSH,
+verifies SHA-256 on the destination, runs `--version` to confirm execution and
+protocol version, refuses a directory at `~/.local/bin/teatime` and replaces
+the executable atomically with POSIX/BusyBox-compatible commands (supporting
+both GNU/Debian hosts and Alpine Linux). If a dynamically linked binary fails
+to run on an older glibc or musl server, the error notes the bundled static
+payload, `make static-release` and `--binary PATH`.
+
+The proxy uses `~/.local/bin/teatime` when present. `--enable-service` also
+enables the remote systemd user service. On hosts without systemd, the proxy
+starts the daemon on demand without `--enable-service`. You can also install
+the standalone static headless archive directly on a server with
+`install.sh --headless` (see the [packaging guide](packaging.md#linux-installer)).
+Transfer verification checks correspondence to the selected local artifact,
+whose provenance is controlled by the operator. See
+[ADR 0043](adr/0043-portable-remote-deployment.md).
 
 ## Test and attach
 

@@ -9,6 +9,7 @@ REPO="${TEATIME_REPO:-nkoster/teatime}"
 VERSION="${TEATIME_VERSION:-latest}"
 PREFIX="${TEATIME_PREFIX:-$HOME/.local}"
 INSTALL_DESKTOP=1
+HEADLESS=0
 DRY_RUN=0
 
 usage() {
@@ -21,6 +22,7 @@ Usage:
 Options:
   --version TAG   Select a tag, including a pre-release (default: latest stable)
   --prefix DIR    Install prefix (binaries go in DIR/bin). Default: ~/.local
+  --headless      Install the static headless musl archive (no desktop files)
   --no-desktop    Skip installing the Linux desktop entry and icon
   --dry-run       Print URLs and prefix without downloading or modifying files
   -h, --help      Show this help message
@@ -69,6 +71,11 @@ while [ "$#" -gt 0 ]; do
             ;;
         --prefix=*)
             PREFIX="${1#--prefix=}"
+            shift
+            ;;
+        --headless)
+            HEADLESS=1
+            INSTALL_DESKTOP=0
             shift
             ;;
         --no-desktop)
@@ -124,18 +131,24 @@ download_file() {
     fi
 }
 
+ARCHIVE_SUFFIX=""
+if [ "$HEADLESS" -eq 1 ]; then
+    ARCHIVE_SUFFIX="-musl"
+fi
+
 if [ "$VERSION" = "latest" ]; then
-    ARCHIVE="teatime-linux-${ARCH}.tar.gz"
+    ARCHIVE="teatime-linux-${ARCH}${ARCHIVE_SUFFIX}.tar.gz"
     URL="https://github.com/${REPO}/releases/latest/download/${ARCHIVE}"
 else
     CLEAN_VER="${VERSION#v}"
     validate_version "$CLEAN_VER" || die "Invalid version string: $VERSION"
-    ARCHIVE="teatime-${CLEAN_VER}-linux-${ARCH}.tar.gz"
+    ARCHIVE="teatime-${CLEAN_VER}-linux-${ARCH}${ARCHIVE_SUFFIX}.tar.gz"
     URL="https://github.com/${REPO}/releases/download/v${CLEAN_VER}/${ARCHIVE}"
 fi
 
 [ -n "$PREFIX" ] || die "Empty install prefix"
 BIN_DIR="${PREFIX}/bin"
+LIBEXEC_DIR="${PREFIX}/libexec/teatime"
 DATA_DIR="${XDG_DATA_HOME:-$HOME/.local/share}"
 DESKTOP="$DATA_DIR/applications/io.teatime.Terminal.desktop"
 ICON="$DATA_DIR/icons/hicolor/128x128/apps/io.teatime.Terminal.png"
@@ -214,6 +227,8 @@ cleanup() {
     fi
     finish_file "$ICON_STAGE" "$ICON" || status=1
     finish_file "$DESKTOP_STAGE" "$DESKTOP" || status=1
+    finish_file "$REMOTE_AARCH64_STAGE" "$LIBEXEC_DIR/teatime-linux-aarch64" || status=1
+    finish_file "$REMOTE_X86_64_STAGE" "$LIBEXEC_DIR/teatime-linux-x86_64" || status=1
     finish_file "$DAEMON_STAGE" "$BIN_DIR/teatimed" || status=1
     finish_file "$CLIENT_STAGE" "$BIN_DIR/teatime" || status=1
     rm -rf -- "$TMP_DIR"
@@ -223,6 +238,8 @@ cleanup() {
 COMMITTING=0
 CLIENT_STAGE=
 DAEMON_STAGE=
+REMOTE_X86_64_STAGE=
+REMOTE_AARCH64_STAGE=
 DESKTOP_STAGE=
 ICON_STAGE=
 TMP_DIR="$(mktemp -d)"
@@ -241,8 +258,8 @@ read -r expected filename < "$TMP_DIR/checksum" || die "Invalid SHA-256 file"
 actual=$(sha256sum < "$TMP_DIR/archive")
 [ "${actual%% *}" = "$expected" ] || die "Archive checksum mismatch"
 release=${filename#teatime-}
-release=${release%-linux-"$ARCH".tar.gz}
-validate_version "$release" && [ "$filename" = "teatime-$release-linux-$ARCH.tar.gz" ] \
+release=${release%-linux-"$ARCH""$ARCHIVE_SUFFIX".tar.gz}
+validate_version "$release" && [ "$filename" = "teatime-$release-linux-$ARCH$ARCHIVE_SUFFIX.tar.gz" ] \
     || die "Invalid release filename or architecture"
 if [ "$VERSION" = latest ]; then
     case "$release" in
@@ -278,6 +295,29 @@ esac
     [ "$daemon" = "teatimed $release protocol $wire" ] \
     || die "Client and daemon must match v$release and use the same protocol"
 
+if [ "$HEADLESS" -eq 0 ]; then
+    [ ! -L "$PKG_ROOT/libexec" ] && [ ! -L "$PKG_ROOT/libexec/teatime" ] \
+        || die "Unexpected archive layout"
+    for remote_arch in x86_64 aarch64; do
+        src="$PKG_ROOT/libexec/teatime/teatime-linux-$remote_arch"
+        if [ -e "$src" ] || [ -L "$src" ]; then
+            mkdir -p -- "$LIBEXEC_DIR"
+            stage_dir=$(mktemp -d "$LIBEXEC_DIR/.teatime.XXXXXXXX")
+            case "$remote_arch" in
+                x86_64) REMOTE_X86_64_STAGE="$stage_dir" ;;
+                aarch64) REMOTE_AARCH64_STAGE="$stage_dir" ;;
+            esac
+            prepare "$src" "$LIBEXEC_DIR/teatime-linux-$remote_arch" "$stage_dir" 755
+            if [ "$remote_arch" = "$ARCH" ]; then
+                remote_client=$("$stage_dir/new" --version </dev/null) \
+                    || die "Cannot run staged remote payload for $remote_arch"
+                [ "$remote_client" = "teatime $release protocol $wire" ] \
+                    || die "Bundled remote payload for $remote_arch must match v$release (protocol $wire)"
+            fi
+        fi
+    done
+fi
+
 if [ "$INSTALL_DESKTOP" -eq 1 ]; then
     mkdir -p -- "${DESKTOP%/*}" "${ICON%/*}"
     DESKTOP_STAGE=$(mktemp -d "${DESKTOP%/*}/.teatime.XXXXXXXX")
@@ -302,6 +342,12 @@ fi
     COMMITTING=1
     mv -fT -- "$CLIENT_STAGE/new" "$BIN_DIR/teatime"
     mv -fT -- "$DAEMON_STAGE/new" "$BIN_DIR/teatimed"
+    if [ -n "$REMOTE_X86_64_STAGE" ]; then
+        mv -fT -- "$REMOTE_X86_64_STAGE/new" "$LIBEXEC_DIR/teatime-linux-x86_64"
+    fi
+    if [ -n "$REMOTE_AARCH64_STAGE" ]; then
+        mv -fT -- "$REMOTE_AARCH64_STAGE/new" "$LIBEXEC_DIR/teatime-linux-aarch64"
+    fi
     if [ "$INSTALL_DESKTOP" -eq 1 ]; then
         mv -fT -- "$DESKTOP_STAGE/new" "$DESKTOP"
         mv -fT -- "$ICON_STAGE/new" "$ICON"

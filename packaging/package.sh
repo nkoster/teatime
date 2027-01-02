@@ -19,6 +19,110 @@ stage=$(mktemp -d)
 trap 'rm -rf "$stage"' EXIT
 trap 'exit 1' HUP INT TERM
 desktop="$repo/packaging/linux"
+target_dir="${CARGO_TARGET_DIR:-$repo/target}"
+musl_dir_x86_64="${TEATIME_MUSL_X86_64_DIR:-$target_dir/x86_64-unknown-linux-musl/release}"
+musl_dir_aarch64="${TEATIME_MUSL_AARCH64_DIR:-$target_dir/aarch64-unknown-linux-musl/release}"
+musl_bin_x86_64="${TEATIME_MUSL_X86_64:-$musl_dir_x86_64/teatime}"
+musl_bin_aarch64="${TEATIME_MUSL_AARCH64:-$musl_dir_aarch64/teatime}"
+require_all_musl="${TEATIME_REQUIRE_ALL_MUSL:-0}"
+
+verify_static_musl_elf() {
+    bin=$1
+    arch=$2
+    case "$arch" in
+        x86_64) expected_machine='Advanced Micro Devices X86-64' ;;
+        aarch64) expected_machine='AArch64' ;;
+        *) printf 'Unsupported musl architecture: %s\n' "$arch" >&2; exit 1 ;;
+    esac
+    if [ ! -f "$bin" ] || [ -L "$bin" ]; then
+        printf 'Missing or invalid musl binary: %s\n' "$bin" >&2
+        exit 1
+    fi
+    header=$(LC_ALL=C readelf --wide -h "$bin")
+    elf_machine=$(printf '%s\n' "$header" | awk -F: '/^[[:space:]]*Machine:/ { sub(/^[[:space:]]+/, "", $2); sub(/[[:space:]]+$/, "", $2); print $2 }')
+    if [ "$elf_machine" != "$expected_machine" ]; then
+        printf 'Unexpected ELF machine for %s: got %s, expected %s\n' "$bin" "$elf_machine" "$expected_machine" >&2
+        exit 1
+    fi
+    segments=$(LC_ALL=C readelf --wide -l "$bin")
+    if printf '%s\n' "$segments" | awk '$1 == "INTERP" { found = 1 } END { exit !found }'; then
+        printf 'Musl binary %s must not have a PT_INTERP segment\n' "$bin" >&2
+        exit 1
+    fi
+    dynamic=$(LC_ALL=C readelf --wide -d "$bin")
+    if printf '%s\n' "$dynamic" | awk '$2 == "(NEEDED)" { found = 1 } END { exit !found }'; then
+        printf 'Musl binary %s must not have NEEDED shared library entries\n' "$bin" >&2
+        exit 1
+    fi
+}
+
+stage_linux_musl_payloads() {
+    prefix=$1
+    for remote_arch in x86_64 aarch64; do
+        case "$remote_arch" in
+            x86_64) src="$musl_bin_x86_64" ;;
+            aarch64) src="$musl_bin_aarch64" ;;
+        esac
+        if [ -e "$src" ] || [ -L "$src" ]; then
+            verify_static_musl_elf "$src" "$remote_arch"
+            if [ "$remote_arch" = "$machine" ]; then
+                desktop_ver=$("$binaries/teatime" --version)
+                musl_ver=$("$src" --version)
+                if [ "$musl_ver" != "$desktop_ver" ]; then
+                    printf 'Musl client version mismatch: musl=%s desktop=%s\n' "$musl_ver" "$desktop_ver" >&2
+                    exit 1
+                fi
+            fi
+            install -d "$prefix/libexec/teatime"
+            install -m 755 "$src" "$prefix/libexec/teatime/teatime-linux-$remote_arch"
+        elif [ "$require_all_musl" = 1 ]; then
+            printf 'Missing required static musl binary for %s: %s\n' "$remote_arch" "$src" >&2
+            exit 1
+        fi
+    done
+}
+
+package_linux_musl() {
+    case "$machine" in
+        x86_64)
+            native_musl_dir="$musl_dir_x86_64"
+            native_musl_client="$musl_bin_x86_64"
+            ;;
+        aarch64)
+            native_musl_dir="$musl_dir_aarch64"
+            native_musl_client="$musl_bin_aarch64"
+            ;;
+    esac
+    native_musl_daemon="$native_musl_dir/teatimed"
+    if [ ! -e "$native_musl_client" ] && [ ! -L "$native_musl_client" ] && [ "$require_all_musl" != 1 ]; then
+        return 0
+    fi
+    if [ ! -e "$native_musl_daemon" ] && [ ! -L "$native_musl_daemon" ] && [ "$require_all_musl" != 1 ]; then
+        return 0
+    fi
+    verify_static_musl_elf "$native_musl_client" "$machine"
+    verify_static_musl_elf "$native_musl_daemon" "$machine"
+    for prog in teatime teatimed; do
+        case "$prog" in
+            teatime) mbin="$native_musl_client" ;;
+            teatimed) mbin="$native_musl_daemon" ;;
+        esac
+        desktop_ver=$("$binaries/$prog" --version)
+        musl_ver=$("$mbin" --version)
+        if [ "$musl_ver" != "$desktop_ver" ]; then
+            printf 'Musl %s version mismatch: musl=%s desktop=%s\n' "$prog" "$musl_ver" "$desktop_ver" >&2
+            exit 1
+        fi
+    done
+    musl_name="teatime-$version-linux-$machine-musl"
+    musl_root="$stage/$musl_name"
+    install -d "$musl_root/bin" "$musl_root/share/doc/teatime"
+    install -m 755 "$native_musl_client" "$musl_root/bin/teatime"
+    install -m 755 "$native_musl_daemon" "$musl_root/bin/teatimed"
+    install -m 644 "$repo/LICENSE" "$musl_root/share/doc/teatime/copyright"
+    tar -C "$stage" -czf "$output/$musl_name.tar.gz" "$musl_name"
+    (cd "$output" && sha256sum "$musl_name.tar.gz" > "$musl_name.tar.gz.sha256")
+}
 
 stage_unix() {
     prefix=$1
@@ -41,6 +145,9 @@ stage_unix() {
 package_unix() {
     name="teatime-$version-$1-$machine"
     stage_unix "$stage/$name"
+    if [ "$1" = linux ]; then
+        stage_linux_musl_payloads "$stage/$name"
+    fi
     tar -C "$stage" -czf "$output/$name.tar.gz" "$name"
 }
 
@@ -83,6 +190,7 @@ Description: Native terminal emulator and persistent session multiplexer
  to named sessions with terminal history and split panes.
 CONTROL
         dpkg-deb --root-owner-group --build "$root" "$output/teatime_${version}_${deb_arch}.deb"
+        package_linux_musl
         ;;
     Darwin)
         app="$stage/Teatime.app"
