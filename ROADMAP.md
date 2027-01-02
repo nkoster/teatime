@@ -1,6 +1,6 @@
 # Teatime roadmap
 
-**Latest pre-release · v0.1.15 · Roadmap updated 2027-01-01**
+**Latest pre-release · v0.1.15 · Roadmap updated 2027-01-02**
 
 **Next, build the [headless soak test](#headless-soak-test)** for `teatimed`
 to establish a baseline for resource use and input latency. The built-in
@@ -27,6 +27,7 @@ are complete. Executable protocol examples and latency measurements remain open.
 | [P14](#p14-terminal-font-rendering) | X11 matrix verified | Physical display transitions, readability and rendering performance still to test |
 | [P15](#p15-protocol-security) | Complete on Linux | SSH agent forwarding disabled, verified pane recovery, two-account isolation tests, restricted captures and live read-only attachments |
 | [P16](#p16-session-discoverability-and-naming) | Complete | Human-friendly `teatime list`, `SESSION_INFO` metadata, short default GUI names (`AUTO_SESSION_NAME`) and `teatime rename` (`SESSION_RENAME`) |
+| [P17](#p17-portable-remote-deployment) | Proposed | Bundle static musl headless binaries in Linux packages and default `teatime remote install` to them |
 
 [PROJECT.md](PROJECT.md) describes the design goals and the
 [development phases](docs/roadmap.md) give the high-level sequence.
@@ -832,6 +833,94 @@ See [ADR 0042](docs/adr/0042-session-naming-and-rename.md).
   piped TSV compatibility, additive `--json`, short default GUI names
   (`shell-1`, `shell-2`, …), legacy `desktop.json` compatibility and GUI
   rename persistence.
+
+## P17 Portable remote deployment
+
+Today `teatime remote install` defaults to `env::current_exe()` in
+[remote.rs](crates/teatime/src/remote.rs). On a Linux desktop host, that
+executable is dynamically linked against the local glibc version and graphical
+libraries (`libfontconfig`, `libfreetype`, `libharfbuzz`), so deploying it to
+an older or minimal Linux server fails during the remote `--version`
+verification step.
+
+Keep the remote architecture unchanged: one `~/.local/bin/teatime` executable
+on the destination provides `teatime proxy`, daemon autostart, `teatime server`
+service management and the full CLI (`list`, `attach`, `server logs`). Ship a
+statically linked headless musl binary alongside every Linux installation so
+`teatime remote install HOST --yes` works out of the box without `--binary` or
+a local Rust toolchain. Preserve explicit `--binary PATH` overrides, SHA-256
+verification and the [candidate review trust boundary](docs/adr/0021-linux-release-candidates.md).
+Record the packaging layout and payload discovery rules in an
+[architecture decision record](docs/adr/).
+
+### 1. Build and verify static headless musl binaries
+
+- [ ] **Enable musl builds on both Linux runners.** Install `musl-tools` and
+  add the native `<arch>-unknown-linux-musl` Rust target in
+  [platforms.yml](.github/workflows/platforms.yml) for `linux-x86_64` and
+  `linux-aarch64`.
+- [ ] **Verify static linkage in CI.** Replace the glibc headless build check
+  in [verify.sh](.github/workflows/verify.sh) with a locked static musl
+  workspace build (`--release --no-default-features --target
+  <arch>-unknown-linux-musl`). Check with `readelf` that the resulting
+  headless binaries have no `PT_INTERP` or `NEEDED` shared-library entries and
+  report the same release and wire protocol versions as the desktop build.
+
+### 2. Bundle the remote payload in Linux packages and installs
+
+- [ ] **Install the headless musl payload beside the desktop binary.** Update
+  [package.sh](packaging/package.sh), [Makefile](Makefile) and
+  [install.sh](www/install.sh) so Linux tarballs, `.deb` packages and local
+  `make release` installs place the static headless binary at a fixed helper
+  path under the installation prefix (such as
+  `libexec/teatime/teatime-linux-<arch>`).
+- [ ] **Publish standalone musl archives in the candidate workflow.** Add
+  `teatime-<version>-linux-<arch>-musl.tar.gz`, its `.sha256` sidecar and
+  stable `teatime-linux-<arch>-musl.tar.gz` aliases to
+  [candidate.py](packaging/linux/candidate.py) so headless servers can also be
+  installed directly (including an optional `--headless` flag in
+  [install.sh](www/install.sh)). Keep `candidate.py record` verifying static
+  linkage and versions on the native builder and keep `candidate.py stage`
+  strictly copy-only over manifest-verified hashes.
+
+### 3. Default `teatime remote install` to the bundled static payload
+
+- [ ] **Discover the static payload automatically.** When `--binary` is
+  omitted in [remote.rs](crates/teatime/src/remote.rs), look for the bundled
+  static headless binary relative to `current_exe()` (for example
+  `../libexec/teatime/teatime-linux-<arch>`), with a checkout fallback to
+  `target/<arch>-unknown-linux-musl/release/teatime` before falling back to
+  `current_exe()` if the running executable is itself statically linked. Keep
+  `--binary PATH` as an explicit override and structure the helper layout so
+  additional target architectures (`x86_64` and `aarch64`) can be resolved
+  cleanly later.
+- [ ] **Surface clear diagnostics for incompatible dynamic binaries.** Detect
+  dynamically linked ELF images or annotate remote `GLIBC_` / missing
+  shared-library failures with a hint pointing to the bundled static payload,
+  `make static-release` or `--binary PATH`.
+
+### 4. Documentation and release checklist
+
+- [ ] **Update remote and packaging documentation.** Document the bundled
+  static payload, standalone musl archives and updated candidate asset set in
+  [docs/remote.md](docs/remote.md), [docs/packaging.md](docs/packaging.md),
+  [README.md](README.md) and the [P10 candidate checklist](#candidate-checklist).
+
+**Acceptance criteria**
+
+- Native Linux CI on `x86_64` and `aarch64` produces static headless musl
+  binaries with zero `PT_INTERP` or `NEEDED` entries and identical version and
+  protocol strings to the desktop build.
+- Offline tests in [test_installer.py](packaging/linux/test_installer.py) and
+  [test_candidate.py](packaging/linux/test_candidate.py) cover bundled helper
+  installation and rollback, standalone musl archives, checksum sidecars and
+  manifest/stage integrity.
+- CLI tests in [commands.rs](crates/teatime/tests/commands.rs) cover automatic
+  static payload discovery, `--binary` override precedence, dynamic-binary
+  diagnostics and remote install verification.
+- Manual verification installs from a newer-glibc desktop host onto an
+  older-glibc Linux server using `teatime remote install HOST --yes` without
+  passing `--binary`.
 
 ## Engineering checks
 
